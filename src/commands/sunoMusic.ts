@@ -111,16 +111,20 @@ export type SunoOperation =
   | "stems"
   | "stems_all"
   | "mp4"
-  | "concat";
+  | "concat"
+  | "persona";
 
 /**
  * 顺序照抄 `param_schema.operation.enum`（2026-11-18 复核：19 个操作）。
  *
- * 本应用只登记**已落地 UI/链路的 9 个**；平台还支持
- * `persona / import / upload_extend / inspo / sample / add_vocals / add_instrumental /
- * add_stem / replace_section / mashup` —— 它们各自要额外字段（`persona_name`、
- * `audio_urls`、`start_s`/`end_s`、`infill_lyrics`、`second_clip_id`），
+ * 本应用登记**已落地 UI/链路的 10 个**；平台还支持
+ * `import / upload_extend / inspo / sample / add_vocals / add_instrumental /
+ * add_stem / replace_section / mashup` —— 它们各自要额外字段（`audio_urls`、
+ * `start_s`/`end_s`、`infill_lyrics`、`second_clip_id`），
  * 未接入前不要往这个数组里加，否则下拉会出现选了就必然失败的项。
+ *
+ * `persona`（存为歌手音色）产出的是 **persona_id 文本**，不产媒体 —— 它不在生成
+ * 下拉里出现（见 `SUNO_MEDIA_OPERATIONS`），由「存为歌手音色」按钮单独驱动。
  */
 export const SUNO_OPERATIONS: SunoOperation[] = [
   "generate",
@@ -132,6 +136,7 @@ export const SUNO_OPERATIONS: SunoOperation[] = [
   "stems_all",
   "mp4",
   "concat",
+  "persona",
 ];
 
 export const SUNO_DEFAULT_OPERATION: SunoOperation = "generate";
@@ -240,6 +245,16 @@ export const SUNO_OPERATION_SPECS: Record<SunoOperation, SunoOperationSpec> = {
     output: "video",
     multiTrack: false,
   },
+  // 存为歌手音色: 吃一条已生成的曲子, 产出 persona_id(在 texts[0])。
+  // 它不产生任何媒体, 也不需要主题/风格 —— 所以 usesSongParams=false。
+  persona: {
+    clipSource: "clip_id",
+    audioUrlSource: null,
+    needsPrompt: false,
+    usesSongParams: false,
+    output: "text",
+    multiTrack: false,
+  },
   concat: {
     clipSource: "clip_id",
     audioUrlSource: null,
@@ -273,6 +288,7 @@ export const SUNO_OPERATION_LABEL_KEYS: Record<SunoOperation, string> = {
   stems: "node.audioGen.suno.operations.stems",
   stems_all: "node.audioGen.suno.operations.stemsAll",
   mp4: "node.audioGen.suno.operations.mp4",
+  persona: "node.audioGen.suno.operations.persona",
   concat: "node.audioGen.suno.operations.concat",
 };
 
@@ -287,6 +303,7 @@ export const SUNO_OPERATION_HINT_KEYS: Record<SunoOperation, string> = {
   stems_all: "node.audioGen.suno.operationHints.stemsAll",
   mp4: "node.audioGen.suno.operationHints.mp4",
   concat: "node.audioGen.suno.operationHints.concat",
+  persona: "node.audioGen.suno.operationHints.persona",
 };
 
 /**
@@ -314,15 +331,54 @@ export function isSunoMusicModel(model: string | undefined): boolean {
 // ---------------------------------------------------------------------------
 
 /** `version` —— 官方自 2026-09-09 起只提供 V6 系列，v5/v4.5 是渠道专供旧引擎。 */
-export const SUNO_VERSIONS = ["chirp-v6", "chirp-v6-mini", "chirp-v5", "chirp-v4-5"] as const;
+export const SUNO_VERSIONS = ["chirp-v6", "chirp-v6-wild", "chirp-v6-mini", "chirp-v5", "chirp-v4-5"] as const;
 export const SUNO_DEFAULT_VERSION = "chirp-v6";
+
+/**
+ * 「稳定优先」对应的两档 —— 开 = 标准 v6（结构稳、少跑偏），关 = v6 Wild（更奔放）。
+ *
+ * 面板上那个盾牌按钮只是这两个版本的快捷开关，不另做一个平台不认的字段：
+ * `param_schema.version.options` 里 v6 写的是「标准」、v6 Wild 写的是「风格更奔放,
+ * 仅个别渠道支持」—— 正好对上「稳定优先」这个语义。
+ */
+export const SUNO_STABLE_VERSION = "chirp-v6";
+export const SUNO_WILD_VERSION = "chirp-v6-wild";
 
 export const SUNO_VERSION_LABEL_KEYS: Record<string, string> = {
   "chirp-v6": "node.audioGen.suno.versions.v6",
+  "chirp-v6-wild": "node.audioGen.suno.versions.v6Wild",
   "chirp-v6-mini": "node.audioGen.suno.versions.v6Mini",
   "chirp-v5": "node.audioGen.suno.versions.v5",
   "chirp-v4-5": "node.audioGen.suno.versions.v4_5",
 };
+
+/**
+ * `sample_rate` —— 输出采样率，两档（照抄 `param_schema.sample_rate.enum`）。
+ * 平台注明「仅部分渠道支持，其他渠道忽略此参数、按各自默认输出」，所以是个愿望值，
+ * 不支持也不会失败。
+ */
+export const SUNO_SAMPLE_RATES = ["44100", "48000"] as const;
+export type SunoSampleRate = (typeof SUNO_SAMPLE_RATES)[number];
+export const SUNO_DEFAULT_SAMPLE_RATE: SunoSampleRate = "48000";
+
+export const SUNO_SAMPLE_RATE_LABEL_KEYS: Record<SunoSampleRate, string> = {
+  "44100": "node.audioGen.suno.sampleRates.cd",
+  "48000": "node.audioGen.suno.sampleRates.hq",
+};
+
+/** `bitrate` —— 输出码率，三档（照抄 `param_schema.bitrate.enum`，平台值是字符串）。 */
+export const SUNO_BITRATES = ["128000", "192000", "256000"] as const;
+export type SunoBitrate = (typeof SUNO_BITRATES)[number];
+export const SUNO_DEFAULT_BITRATE: SunoBitrate = "256000";
+
+/** `persona_name` 的长度上限 —— `param_schema` 原文「1–50 个字符」。 */
+export const SUNO_PERSONA_NAME_MAX = 50;
+
+/** `duration` —— 目标时长(秒)，平台区间 10–360，且只在 `generate` 下有效。 */
+export const SUNO_DURATION_MIN = 10;
+export const SUNO_DURATION_MAX = 360;
+/** 下拉里的常用档；也允许手填任意 10–360 的整数。 */
+export const SUNO_DURATION_PRESETS = [30, 60, 90, 120, 180, 240] as const;
 
 /** `mode` —— 歌曲(含人声) / 纯音乐(器乐)。 */
 export const SUNO_MODES = ["song", "instrumental"] as const;
@@ -363,6 +419,41 @@ export function normalizeSunoVocalGender(value: string | undefined): SunoVocalGe
     : SUNO_DEFAULT_VOCAL_GENDER;
 }
 
+export function normalizeSunoSampleRate(value: string | number | undefined): SunoSampleRate {
+  const normalized = String(value ?? "").trim();
+  return (SUNO_SAMPLE_RATES as readonly string[]).includes(normalized)
+    ? (normalized as SunoSampleRate)
+    : SUNO_DEFAULT_SAMPLE_RATE;
+}
+
+export function normalizeSunoBitrate(value: string | number | undefined): SunoBitrate {
+  const normalized = String(value ?? "").trim();
+  return (SUNO_BITRATES as readonly string[]).includes(normalized)
+    ? (normalized as SunoBitrate)
+    : SUNO_DEFAULT_BITRATE;
+}
+
+/**
+ * 目标时长 → 可下发的整数秒；`null` = 「自动」（不下发这个字段）。
+ *
+ * 越界值**不在这里夹紧**：夹紧会把用户填的 500 悄悄变成 360，界面上却还写着 500。
+ * 由 `validateSunoMusicInput` 明确报 `durationOutOfRange`，让用户自己改。
+ */
+export function normalizeSunoDuration(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return null;
+  const rounded = Math.round(parsed);
+  if (rounded < SUNO_DURATION_MIN || rounded > SUNO_DURATION_MAX) return null;
+  return rounded;
+}
+
+/** 时长是否**填了但不合法** —— UI 与校验共用，避免两边判据不一致。 */
+export function isSunoDurationInvalid(value: string | number | null | undefined): boolean {
+  if (value === null || value === undefined || value === "") return false;
+  return normalizeSunoDuration(value) === null;
+}
+
 export function normalizeSunoOperation(value: string | undefined): SunoOperation {
   const normalized = (value ?? "").trim().toLowerCase();
   return (SUNO_OPERATIONS as readonly string[]).includes(normalized)
@@ -391,6 +482,19 @@ export interface SunoMusicBodyInput {
   coverClipId?: string;
   /** `upload_cover` 的源音频（公网直链；本地文件由链路层先上传换取）。 */
   coverAudioUrl?: string;
+  /** 输出采样率 —— 仅部分渠道生效，其余忽略。 */
+  sampleRate?: string | number;
+  /** 输出码率 —— 同上。 */
+  bitrate?: string | number;
+  /**
+   * 目标时长(秒) —— 只有 `generate` 认这个字段，且**必须有歌词或选纯音乐**，
+   * 否则平台会忽略并在回执里注明（不是报错）。
+   */
+  durationSeconds?: string | number | null;
+  /** 歌手音色（`operation=persona` 产出的 persona_id）。仅 song 模式 + 有歌词时有效。 */
+  personaId?: string;
+  /** `operation=persona` 必填：给这个音色起的名字（1–50 字符）。 */
+  personaName?: string;
 }
 
 /** 按 operation 决定必填的源 clip 字段名（`null` = 不需要）。 */
@@ -476,7 +580,24 @@ export function buildSunoInvokeBody(apiModel: string, input: SunoMusicBodyInput)
 
     // param_schema 原文: 「歌曲模式下控制演唱者声线 (纯音乐模式无效)」——
     // 纯器乐时不要发这个字段, 免得平台按「有人声」误判。
-    if (mode === "song") params.vocal_gender = normalizeSunoVocalGender(input.vocalGender);
+    if (mode === "song") {
+      params.vocal_gender = normalizeSunoVocalGender(input.vocalGender);
+      // 歌手音色同理: 原文「须同时给 lyrics, 不能是纯音乐」。
+      const personaId = input.personaId?.trim();
+      if (personaId) params.persona_id = personaId;
+    }
+
+    // 输出规格 —— 平台注明「仅部分渠道支持, 其他渠道忽略此参数、按各自默认输出」,
+    // 所以照发不误: 不支持的渠道会自己忽略, 不会因此失败。
+    params.sample_rate = normalizeSunoSampleRate(input.sampleRate);
+    params.bitrate = normalizeSunoBitrate(input.bitrate);
+  }
+
+  // 目标时长只对 `generate` 有效(平台原文: 「只在提供歌词或选择纯音乐时生效」),
+  // 其它操作发过去也是被忽略, 干脆不发。「自动」= 不发这个键。
+  if (input.operation === "generate") {
+    const duration = normalizeSunoDuration(input.durationSeconds);
+    if (duration !== null) params.duration = duration;
   }
 
   if (spec.clipSource === "clip_id") {
@@ -489,6 +610,10 @@ export function buildSunoInvokeBody(apiModel: string, input: SunoMusicBodyInput)
     const continueAt = input.continueAt?.trim();
     // 「不传默认从结尾续」，所以只在实际填了数值时才带。
     if (continueAt && Number.isFinite(Number(continueAt))) params.continue_at = continueAt;
+  }
+  if (input.operation === "persona") {
+    // param_schema 原文: "operation=persona 必填: 1–50 个字符"。
+    params.persona_name = input.personaName?.trim() ?? "";
   }
   if (spec.clipSource === "cover_clip_id") {
     const coverClipId = input.coverClipId?.trim();
@@ -536,6 +661,20 @@ export function validateSunoMusicInput(input: SunoMusicBodyInput): string | null
   }
   if (spec.needsPrompt && !input.prompt?.trim()) {
     return "needPrompt";
+  }
+  // 时长只在 generate 下有意义, 也只在这里校验 —— 别的操作即使节点里留着旧值也不该拦。
+  if (input.operation === "generate" && isSunoDurationInvalid(input.durationSeconds)) {
+    return "durationOutOfRange";
+  }
+  if (input.operation === "persona") {
+    const personaName = input.personaName?.trim() ?? "";
+    if (!personaName) return "needPersonaName";
+    if (personaName.length > SUNO_PERSONA_NAME_MAX) return "personaNameTooLong";
+  }
+  // 歌手音色: 平台要求「非纯音乐 + 必须有歌词」, 少了任何一条都会扣费后才报错。
+  if (spec.usesSongParams && input.personaId?.trim()) {
+    if (normalizeSunoMode(input.mode) !== "song") return "personaNeedsSong";
+    if (!input.lyrics?.trim()) return "personaNeedsLyrics";
   }
   return null;
 }
@@ -752,6 +891,54 @@ export function extractSunoLyricsText(payload: unknown): string | null {
 }
 
 /**
+ * 从 `operation=persona` 的回执里取 **persona_id**。
+ *
+ * 平台把结果放在 `texts[0]`（`param_schema.persona` 的 description 原文：
+ * 「结果 persona_id 在 texts[0]」），所以先按 `texts` 数组取，再退回通用文本字段。
+ * 与歌词不同，这里不能把「任意字符串」当成结果 —— 拿到一段说明文字当 ID 存进音色库，
+ * 下次生成会被平台拒，而且用户看不出问题出在哪。
+ */
+export function extractSunoPersonaId(payload: unknown): string | null {
+  /**
+   * 长得像不像一个 ID。
+   *
+   * Suno 的 persona_id 是 UUID 一族（字母数字加 `-` / `_`），据此收窄 —— 光判「没有空格」
+   * 挡不住中文：「任务已提交，请稍候」这种回执也会被当成 ID 存进音色库，下次生成必被拒。
+   */
+  const looksLikeId = (value: string): boolean => {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > 128) return false;
+    return /^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$/.test(trimmed);
+  };
+
+  const visit = (node: unknown): string | null => {
+    if (typeof node === "string") {
+      return looksLikeId(node) ? node.trim() : null;
+    }
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = visit(item);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    const record = node as Record<string, unknown>;
+    for (const key of ["persona_id", "personaId", "persona"]) {
+      const value = record[key];
+      if (typeof value === "string" && looksLikeId(value)) return value.trim();
+    }
+    for (const key of ["texts", "data", "result", "output", "task", "detail"]) {
+      const hit = visit(record[key]);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  return visit(payload);
+}
+
+/**
  * `validateSunoMusicInput` 语义 key 的中文兜底文案。
  *
  * UI 必须走 `SUNO_VALIDATION_MESSAGE_KEYS` 里的 i18n key（英文界面才不会混出中文）；
@@ -764,6 +951,11 @@ export const SUNO_VALIDATION_MESSAGES: Record<string, string> = {
   needCoverAudioUrl: "上传翻唱需要一段源音频 —— 请连一段音频（会自动上传）或填写公网音频地址",
   needCoverLyrics: "上传翻唱在歌曲模式下必须给歌词 —— 想让它自己唱就切到「纯音乐」",
   needPrompt: "请先填写主题或描述",
+  durationOutOfRange: `目标时长要填 ${SUNO_DURATION_MIN}–${SUNO_DURATION_MAX} 秒 —— 留空表示自动`,
+  needPersonaName: "存为歌手音色要给这个音色起个名字（1–50 字）",
+  personaNameTooLong: `歌手音色名最多 ${SUNO_PERSONA_NAME_MAX} 个字`,
+  personaNeedsSong: "用了歌手音色就不能选纯音乐 —— 音色需要人声才能唱出来",
+  personaNeedsLyrics: "用了歌手音色就必须给歌词 —— 平台不会替你作词",
 };
 
 /** 校验失败的中文兜底文案。 */
@@ -783,4 +975,9 @@ export const SUNO_VALIDATION_MESSAGE_KEYS: Record<string, string> = {
   needCoverAudioUrl: "node.audioGen.suno.needCoverAudioUrl",
   needCoverLyrics: "node.audioGen.suno.needCoverLyrics",
   needPrompt: "node.audioGen.suno.needPrompt",
+  durationOutOfRange: "node.audioGen.suno.durationOutOfRange",
+  needPersonaName: "node.audioGen.suno.needPersonaName",
+  personaNameTooLong: "node.audioGen.suno.personaNameTooLong",
+  personaNeedsSong: "node.audioGen.suno.personaNeedsSong",
+  personaNeedsLyrics: "node.audioGen.suno.personaNeedsLyrics",
 };

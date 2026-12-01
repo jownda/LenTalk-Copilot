@@ -5,6 +5,7 @@ import {
   generateAudio,
   generateAudioAsset,
   generateSunoLyrics as generateAudioLyrics,
+  generateSunoPersona as generateAudioPersona,
   generateImage,
   generateJimengCliVideo,
   generateRunningHubCliModel,
@@ -141,6 +142,7 @@ import type {
   AiGateway,
   GenerateAudioAssetPayload,
   GenerateAudioLyricsPayload,
+  GenerateAudioPersonaPayload,
   GenerateAudioPayload,
   GenerateImagePayload,
   GenerateVideoPayload,
@@ -1445,6 +1447,10 @@ export const tauriAiGateway: AiGateway = {
       suno_continue_at: payload.suno?.continueAt,
       suno_cover_clip_id: payload.suno?.coverClipId,
       suno_cover_audio_url: payload.suno?.coverAudioUrl,
+      suno_sample_rate: payload.suno?.sampleRate,
+      suno_bitrate: payload.suno?.bitrate,
+      suno_duration: payload.suno?.durationSeconds ?? undefined,
+      suno_persona_id: payload.suno?.personaId,
       extra_params: injected.extraParams,
     });
   },
@@ -1478,6 +1484,22 @@ export const tauriAiGateway: AiGateway = {
     return await generateAudioLyrics({
       prompt: payload.prompt,
       model: injected.model,
+      extra_params: injected.extraParams,
+    });
+  },
+  /**
+   * 把一首曲子的人声存成**歌手音色**。
+   *
+   * 与写词一样返回字符串(这里是 persona_id), 但请求体里带的是 `clip_id` +
+   * `persona_name` —— 所以不能复用 `generateAudio`(那条路会去下载媒体)。
+   */
+  generateAudioPersona: async (payload: GenerateAudioPersonaPayload) => {
+    const injected = injectCustomApiRequestMode(payload);
+    return await generateAudioPersona({
+      prompt: "",
+      model: injected.model,
+      suno_clip_id: payload.clipId,
+      suno_persona_name: payload.name,
       extra_params: injected.extraParams,
     });
   },

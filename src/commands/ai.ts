@@ -31,6 +31,7 @@ import {
   extractSunoFileUrls,
   extractSunoClipId,
   extractSunoLyricsText,
+  extractSunoPersonaId,
   extractSunoTaskId,
   isSunoFailureState,
   normalizeSunoOperation,
@@ -2570,6 +2571,16 @@ export interface GenerateAudioRequest {
    * `uploadZhiniaoReferenceAsset` 换成公网直链。不要在这一层要求调用方先转好。
    */
   suno_cover_audio_url?: string;
+  /** Suno 输出采样率(44100 / 48000)。部分渠道忽略。 */
+  suno_sample_rate?: string;
+  /** Suno 输出码率(128000 / 192000 / 256000)。部分渠道忽略。 */
+  suno_bitrate?: string;
+  /** Suno 目标时长(秒, 10–360)。仅 generate 有效; 缺省 = 自动。 */
+  suno_duration?: number;
+  /** Suno 歌手音色 persona_id(仅 song 模式 + 有歌词)。 */
+  suno_persona_id?: string;
+  /** `operation=persona`(存为歌手音色)必填: 音色名, 1–50 字符。 */
+  suno_persona_name?: string;
   /**
    * MiniMax 音色 ID。
    *
@@ -3864,6 +3875,11 @@ function collectSunoInput(request: GenerateAudioRequest): SunoMusicBodyInput {
     continueAt: request.suno_continue_at,
     coverClipId: request.suno_cover_clip_id,
     coverAudioUrl: request.suno_cover_audio_url,
+    sampleRate: request.suno_sample_rate,
+    bitrate: request.suno_bitrate,
+    durationSeconds: request.suno_duration ?? null,
+    personaId: request.suno_persona_id,
+    personaName: request.suno_persona_name,
   };
 }
 
@@ -4086,6 +4102,31 @@ export async function generateSunoLyrics(request: GenerateAudioRequest): Promise
   return await submitAndPollSunoTask(baseUrl, headers, body, "Suno AI 写词", (payload) =>
     extractSunoLyricsText(payload),
   );
+}
+
+/**
+ * `operation=persona` —— 把一条已生成的曲子的**人声**存成可复用的歌手音色。
+ *
+ * 产出是 **persona_id 文本**（平台放在 `texts[0]`），所以和 `generateSunoLyrics`
+ * 一样走「文本产出」这条路，而不是 `generateSunoMusic` 的媒体落地流程。
+ *
+ * 这一步同样按提交次数计费，因此名字长度、clips 是否齐全都先由
+ * `validateSunoMusicInput` 在客户端挡住。
+ */
+export async function generateSunoPersona(request: GenerateAudioRequest): Promise<string> {
+  const { baseUrl, apiModel, headers } = resolveAudioCallContext(request);
+  const input = collectSunoInput(request);
+  input.operation = "persona";
+  const invalid = validateSunoMusicInput(input);
+  if (invalid) throw new Error(`Suno 参数不完整: ${describeSunoValidation(invalid)}`);
+  const body = buildSunoInvokeBody(apiModel, input);
+  const personaId = await submitAndPollSunoTask(baseUrl, headers, body, "Suno 存为歌手音色", (payload) =>
+    extractSunoPersonaId(payload),
+  );
+  if (!personaId) {
+    throw new Error("Suno 存为歌手音色失败: 任务已完成但没有返回 persona_id");
+  }
+  return personaId;
 }
 
 /**

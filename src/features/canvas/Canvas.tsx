@@ -284,6 +284,7 @@ function resolveContextMenuMedia(node: CanvasNode): { url: string; mediaType: "i
   CANVAS_NODE_TYPES.imageEdit,
   CANVAS_NODE_TYPES.videoGen,
   CANVAS_NODE_TYPES.audioGen,
+  CANVAS_NODE_TYPES.musicGen,
   CANVAS_NODE_TYPES.storyboardGen,
   CANVAS_NODE_TYPES.motionControl,
   CANVAS_NODE_TYPES.runningHubWorkflow,

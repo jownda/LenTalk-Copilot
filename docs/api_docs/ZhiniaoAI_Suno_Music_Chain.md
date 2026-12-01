@@ -128,6 +128,30 @@ POST {base}/api/v1/model-runtime/dry-run     ← 同一个信封, 返回 wire.bo
 | `cover_clip_id` | string | — | `cover` **必填** |
 | `cover_audio_url` | string | — | `upload_cover` **必填**：公网可下载的音频（mp3/wav/m4a，建议 ≤8 分钟）；非纯音乐模式须同时给 `lyrics` |
 
+### 4.1 2026-12 补充接入：输出规格 + 目标时长 + 歌手音色
+
+音乐台改版时对着 `GET /v1/logical-models` 的**现行** `param_schema` 复核了一遍，
+以下四个字段是真实存在、且已接进 UI 与请求体的（不是设计稿里编出来的控件）：
+
+| 字段 | 类型/取值 | 默认 | 生效条件 | 说明 |
+|---|---|---|---|---|
+| `sample_rate` | enum `44100` / `48000` | `44100` | 生成类操作 | 平台原文「仅部分渠道支持，其他渠道忽略此参数」——照发，不支持的渠道自己忽略 |
+| `bitrate` | enum `128000` / `192000` / `256000` | `256000` | 生成类操作 | 同上 |
+| `duration` | int 10–360 | — | 仅 `generate`，且**有歌词或纯音乐** | 不给歌词时会被忽略并在回执 `param_adjustments` 里注明；成品有秒级误差 |
+| `persona_id` | string | — | 生成类操作 **+ song 模式 + 有歌词** | 由 `operation=persona`（存为歌手音色）产出；纯音乐下无效 |
+| `persona_name` | string 1–50 | — | 仅 `operation=persona` | 存音色时给它起的名字；结果 `persona_id` 在 `texts[0]` |
+| `persona_name` | string 1–50 | — | 仅 `operation=persona` | 存音色时给它起的名字；结果 `persona_id` 在 `texts[0]` |
+
+两条实做约束：
+
+- `duration` 只随 `generate` 发送。别的操作即使节点上留着旧值也不发 —— 平台同样会忽略，
+  但少一个无用字段就少一次「参数被悄悄改掉」的可能。
+- `persona_id` 在纯音乐模式下**不发**（与 `vocal_gender` 同一处理），否则平台会按
+  「有人声」误判。
+
+面板上「稳定优先」不是一个新字段：它只是 `version` 的快捷开关 —— 开 = `chirp-v6`
+（标准，结构稳），关 = `chirp-v6-wild`（更奔放，仅个别渠道支持）。
+
 字段总数为 **25**，`operation` 的 `enum` 有 **19** 项。本应用只落地 9 项，其余
 （`persona` / `import` / `upload_extend` / `inspo` / `sample` / `add_vocals` /
 `add_instrumental` / `add_stem` / `replace_section` / `mashup`）各自还需额外字段
@@ -153,6 +177,8 @@ POST {base}/api/v1/model-runtime/dry-run     ← 同一个信封, 返回 wire.bo
 | `stems_all` | clip: `clip_id` | — | — | 音频（多轨，12 路） |
 | `mp4` | clip: `clip_id` | — | — | **视频** |
 | `concat` | clip: `clip_id` | — | — | 音频 |
+| `persona` | clip: `clip_id` + `persona_name` | — | — | **文本（persona_id）** |
+| `persona` | clip: `clip_id` + `persona_name` | — | — | **文本（persona_id）** |
 
 这里的「生成类字段」= `version` / `mode` / `style` / `lyrics` / `title` /
 `vocal_gender` / `negative_tags`。
@@ -201,7 +227,7 @@ dry-run 本身失败也拦（付费操作，没有证据就不替平台担保）
 | 端口 | `application/ports.ts` | `SunoMusicPayload`、`GenerateAudioLyricsPayload`、`generateAudioLyrics` |
 | 网关 | `infrastructure/tauriAiGateway.ts` | 字段透传（含 `suno_cover_audio_url`） |
 | 模型 | `models/registry.ts` | `musicProtocol: 'suno' \| 'generic'`（与链路层同源判定） |
-| 节点 | `nodes/audio/SunoMusicStudio.tsx` | 一个 operation 下拉驱动的表单（含「源音频」选择） |
+| 节点 | `nodes/audio/SunoMusicStudio.tsx` | 音乐台：操作/上传音色/歌词/标题/排除风格/风格标签/风格描述 + 参数栏（稳定优先·歌手音色·版本·采样率·码率·模式·时长·声线） |
 | 节点 | `nodes/audio/SunoTagPicker.tsx` | 风格/排除标签的点选面板（收起态一行） |
 | 节点 | `nodes/audio/sunoTagLibrary.ts` | 446 个风格标签 + 89 个排除标签，按分组维护 |
 | 节点 | `domain/canvasNodes.ts` | `sunoOperation` / `sunoVersion` / … / `sunoCoverClipId` / `sunoCoverAudioUrl` |

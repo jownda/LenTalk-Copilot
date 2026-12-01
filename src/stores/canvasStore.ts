@@ -370,14 +370,39 @@ function applyCinematicStudioPromptToTarget(
   });
 }
 
+/**
+ * 旧画布迁移: 「AI 音频」曾在自己的家族分页里收着音乐页(2026-12 之前)。
+ *
+ * 拆出「AI 音乐」节点之后, 那些旧节点如果原样留着, 重开工程会因为音乐模型被过滤掉
+ * 而掉进 TTS 面板 —— 数据还在, 界面上却没地方显示。这里就地换个节点类型,
+ * **字段一个不动**, 画布上的位置/连线也不受影响。
+ *
+ * 判定看两处, 任一亮起即算音乐节点:
+ *   - `audioKind === 'music'` —— 建节点/换模型时写入的产物类型, 最可靠;
+ *   - `audioFamily === 'suno'` —— 用户停在过音乐家族页的留下标记(老数据可能没有
+ *     audioKind, 只有这个)。
+ * 不用 `musicProtocol` 判: 字子动画 `music-2.6` 走的是通用协议, 但它同样是音乐,
+ * 同样该搬过去 —— 否则它在 AI 音频里连模型都会被过滤掉。
+ */
+function migrateLegacyAudioGenNodeType(node: CanvasNode): CanvasNodeType {
+  const type = node.type as CanvasNodeType;
+  if (type !== CANVAS_NODE_TYPES.audioGen) {
+    return type;
+  }
+  const data = node.data as { audioFamily?: unknown; audioKind?: unknown };
+  const looksLikeMusic = data.audioKind === 'music' || data.audioFamily === 'suno';
+  return looksLikeMusic ? CANVAS_NODE_TYPES.musicGen : type;
+}
+
 function normalizeNodes(rawNodes: CanvasNode[]): CanvasNode[] {
   return rawNodes
     .map((node) => {
-      if (!Object.values(CANVAS_NODE_TYPES).includes(node.type as CanvasNodeType)) {
+      const resolvedType = migrateLegacyAudioGenNodeType(node);
+      if (!Object.values(CANVAS_NODE_TYPES).includes(resolvedType)) {
         return null;
       }
 
-      const definition = nodeCatalog.getDefinition(node.type as CanvasNodeType);
+      const definition = nodeCatalog.getDefinition(resolvedType);
       const mergedData = {
         ...definition.createDefaultData(),
         ...(node.data as Partial<CanvasNodeData>),
@@ -455,7 +480,7 @@ function normalizeNodes(rawNodes: CanvasNode[]): CanvasNode[] {
       const { extent: _ignoredExtent, ...nodeWithoutExtent } = node;
       return {
         ...nodeWithoutExtent,
-        type: node.type as CanvasNodeType,
+        type: resolvedType,
         data: mergedData,
       };
     })

@@ -33,7 +33,7 @@ import {
   isExportImageNode,
   isGroupNode,
   isImageEditNode,
-  isAudioGenNode,
+  isAudioFamilyGenNode,
   isAudioNode,
   isStoryboardGenNode,
   isStoryboardSplitNode,
@@ -329,7 +329,7 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
    * 而拖动节点不会，避免工具栏跟着每帧重算。
    */
   const audioGenUpstreamSources = useMemo(() => {
-    if (!isAudioGenNode(node)) return [] as string[];
+    if (!isAudioFamilyGenNode(node)) return [] as string[];
     const { nodes, edges } = useCanvasStore.getState();
     try {
       return graphImageResolver.collectInputAudio(node.id, nodes, edges);
@@ -687,7 +687,7 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
        * 要填的东西。只填空字段 —— 用户已经写过的一律不动，否则点一下按钮就把
        * 自己写的风格覆盖掉了，比不给填更糟。
        */
-      if (isAudioGenNode(node)) {
+      if (isAudioFamilyGenNode(node)) {
         // 只有音乐家族（Suno）有「风格 / 歌词」两栏可填；TTS 页填进去也没地方显示。
         const family = typeof node.data.audioFamily === 'string' ? node.data.audioFamily : '';
         const isSunoPage = family === 'suno' || typeof node.data.sunoOperation === 'string';

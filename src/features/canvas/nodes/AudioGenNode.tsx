@@ -19,6 +19,7 @@ import {
   CANVAS_NODE_TYPES,
   DEFAULT_ASPECT_RATIO,
   type AudioGenNodeData,
+  type CanvasNodeType,
 } from "@/features/canvas/domain/canvasNodes";
 import { resolveNodeDisplayName } from "@/features/canvas/domain/nodeDisplay";
 import { canvasAiGateway } from "@/features/canvas/application/canvasServices";
@@ -38,6 +39,7 @@ import {
   type AudioModelFamily,
   getAudioModel,
   getDefaultAudioModelId,
+  isMusicKindModel,
   listAudioModels,
   resolveAudioFamilyLayout,
 } from "@/features/canvas/models";
@@ -62,12 +64,26 @@ import { useCanvasStore } from "@/stores/canvasStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { registerNodeGenerationHandler } from "@/features/canvas/application/nodeGenerationRegistry";
 
-type AudioGenNodeProps = {
+/** React Flow 交给节点组件的 props —— 两个音频节点(AI 音频 / AI 音乐)共用。 */
+export type AudioGenNodeProps = {
   id: string;
   data: AudioGenNodeData;
   selected?: boolean;
   width?: number;
   height?: number;
+};
+
+/**
+ * 同一个组件被两个节点复用, 靠这两个字段区分身份。
+ *
+ * - `familyScope` 决定**接收哪批模型**: `voice`(默认)收语音, `music` 只收 Suno 那批。
+ *   过滤放在组件内而不是各自复制一份组件, 是因为两边除了模型清单之外的一切
+ *   (提交、轮询、错误报告、上游素材)都必须一模一样 —— 复制迟早漂移。
+ * - `nodeType` 只用于默认标题与错误报告里的来源标识。
+ */
+type AudioGenNodeInternalProps = AudioGenNodeProps & {
+  familyScope?: "voice" | "music";
+  nodeType?: CanvasNodeType;
 };
 
 /**
@@ -115,6 +131,16 @@ type FamilyGroup = { family: AudioModelFamily; models: AudioModelDefinition[] };
  */
 function resolveNodeAudioKind(layout: AudioFamilyLayout): "speech" | "sound-effects" | "music" {
   return layout === "music" ? "music" : "speech";
+}
+
+/**
+ * 错误报告里的「生成来源」标识 —— 让后台能区分请求是 AI 音频节点还是 AI 音乐节点发出的。
+ *
+ * 写成模块级纯函数(而不是组件内的常量): 它只依赖 props 里的 nodeType, 做成常量会被
+ * `exhaustive-deps` 要求在 handleGenerate 的依赖里再加上一项, 徒增无谓的重建。
+ */
+function resolveGenerationSourceType(nodeType?: CanvasNodeType): "audioGen" | "musicGen" {
+  return nodeType === CANVAS_NODE_TYPES.musicGen ? "musicGen" : "audioGen";
 }
 
 /**
@@ -210,8 +236,19 @@ function AudioFamilyPicker({
  * 上一版是「按创作模式分页」(声音克隆/文字转语音/音乐创作) 并让所有平台共用一套字段,
  * 结果是给 OpenAI 显示「上传克隆样音」、给 Suno 显示「情绪强度」。按家族分页后,
  * 每个家族只出现自己真正支持的控件。
+ *
+ * 2026-12 起 Suno 整块搬到「AI 音乐」节点, 这里通过 `familyScope` 只收语音模型;
+ * AI 音乐节点是本组件的另一种挂载方式(`MusicGenNode`), 不是第二份实现。
  */
-export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGenNodeProps) => {
+export const AudioGenNode = memo(function AudioGenNode({
+  id,
+  data,
+  selected,
+  width,
+  height,
+  familyScope = "voice",
+  nodeType,
+}: AudioGenNodeInternalProps) {
   const { t, i18n } = useTranslation();
   const updateNodeInternals = useUpdateNodeInternals();
   const addNode = useCanvasStore((state) => state.addNode);
@@ -225,6 +262,9 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
   const saveSystemVoicePreview = useSettingsStore((state) => state.saveSystemVoicePreview);
   const rememberLastVoice = useSettingsStore((state) => state.rememberLastVoice);
   const voiceProfiles = useSettingsStore((state) => state.voiceProfiles);
+  const sunoPersonas = useSettingsStore((state) => state.sunoPersonas);
+  const saveSunoPersona = useSettingsStore((state) => state.saveSunoPersona);
+  const removeSunoPersona = useSettingsStore((state) => state.removeSunoPersona);
   const showNodePrice = useSettingsStore((state) => state.showNodePrice);
   const priceDisplayCurrencyMode = useSettingsStore((state) => state.priceDisplayCurrencyMode);
   const usdToCnyRate = useSettingsStore((state) => state.usdToCnyRate);
@@ -238,7 +278,7 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
   >({});
   const [error, setError] = useState<string | null>(null);
   /** Suno 音乐页正在跑哪个动作 —— 让「生成」和「AI 写词」各自只转自己的圈。 */
-  const [sunoAction, setSunoAction] = useState<"generate" | "lyrics" | null>(null);
+  const [sunoAction, setSunoAction] = useState<"generate" | "lyrics" | "persona" | null>(null);
   const [sunoMessage, setSunoMessage] = useState<{ tone: "error" | "success"; text: string } | undefined>();
   const rootRef = useRef<HTMLDivElement>(null);
   const [promptDraft, setPromptDraft] = useState(() => data.prompt ?? "");
@@ -255,10 +295,23 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const models = useMemo(() => listAudioModels(), [customApis]);
 
+  /**
+   * 本节点能用的模型 —— 语音节点与音乐节点的**唯一分歧**。
+   *
+   * 分界按「是不是音乐模型」(`audioKind === "music"`)而不是按家族名: 家族名把所有
+   * 名字里带 `music` 的模型都算成 `suno`, 按家族切会让 AI 音频里留下一个叫
+   * 「Suno 音乐」、内容却是字子动画的分组。表单渲染哪一套另由 `showsSunoStudio`
+   * 按**协议**决定(见下)。
+   */
+  const scopedModels = useMemo(
+    () => models.filter((model) => isMusicKindModel(model) === (familyScope === "music")),
+    [familyScope, models],
+  );
+
   /** 家族分组 —— 只保留真正有模型的家族, 顺序按 AUDIO_FAMILY_ORDER。 */
   const familyGroups = useMemo<FamilyGroup[]>(() => {
     const buckets = new Map<AudioModelFamily, AudioModelDefinition[]>();
-    for (const model of models) {
+    for (const model of scopedModels) {
       const family = model.family ?? "other";
       const bucket = buckets.get(family);
       if (bucket) bucket.push(model);
@@ -268,13 +321,19 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
       family,
       models: buckets.get(family) ?? [],
     }));
-  }, [models]);
+  }, [scopedModels]);
 
   const storedFamily = (typeof data.audioFamily === "string" ? data.audioFamily : "") as AudioModelFamily | "";
   const family = familyGroups.some((group) => group.family === storedFamily)
     ? (storedFamily as AudioModelFamily)
     : (familyGroups[0]?.family ?? "other");
-  const layout = resolveAudioFamilyLayout(family);
+  /**
+   * 音乐节点**恒定**按音乐布局渲染: 它收的本来就是音乐模型, 而万一一个都没配置
+   * (用户还没接入任何音乐平台), 家族会退化成 `other` —— 那时若跟着家族走就会
+   * 渲染出一张 TTS 面板, 与节点名字对不上。语音节点仍按家族走。
+   */
+  const layout =
+    familyScope === "music" ? ("music" as AudioFamilyLayout) : resolveAudioFamilyLayout(family);
   const familyModels = useMemo(
     () => familyGroups.find((group) => group.family === family)?.models ?? [],
     [family, familyGroups],
@@ -289,11 +348,20 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
 
   const audioKind = resolveNodeAudioKind(layout);
   const KindIcon = KIND_ICON[audioKind] ?? Volume2;
-  const title = useMemo(() => resolveNodeDisplayName(CANVAS_NODE_TYPES.audioGen, data), [data]);
+  const resolvedNodeType = nodeType ?? CANVAS_NODE_TYPES.audioGen;
+  const title = useMemo(() => resolveNodeDisplayName(resolvedNodeType, data), [data, resolvedNodeType]);
 
   const isMmxStudio = layout === "mmx-studio";
   /** 音乐家族里走 Suno 协议的模型(知鸟的 `music`)。协议标记与链路层同源。 */
   const isSunoMusic = selectedModel?.musicProtocol === "suno";
+  /**
+   * 是否渲染 Suno 那张表单 —— 按**协议**判, 不是按节点身份。
+   *
+   * AI 音乐节点同样可能装着通用音乐模型(字子动画 `music-2.6`: 只有歌词 + 时长),
+   * 那种情况要走下面的通用音乐面板。唯一例外是模型清单为空(还没接平台的音乐节点):
+   * 这时仍渲染 Suno 表单 —— 空表单至少说明「这里该放的是音乐」, 掉回 TTS 面板才叫误导。
+   */
+  const showsSunoStudio = Boolean(isSunoMusic) || (familyScope === "music" && !selectedModel);
   const sunoOperationOptions = selectedModel?.sunoSupportedOperations;
   const effectiveSunoOperation =
     typeof data.sunoOperation === "string" && (!sunoOperationOptions || sunoOperationOptions.includes(data.sunoOperation))
@@ -530,7 +598,18 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
       const prompt = isPreview
         ? t("node.audioGen.previewSentence", { voice: voice || "default" })
         : promptDraftRef.current.trim();
-      if (!prompt) {
+      /**
+       * 提示词是否必填。
+       *
+       * Suno 的后处理操作(续写 / 分离 / 拼接 / 出片 / 上传翻唱)只吃源 clip 或源音频,
+       * 平台不要求 `prompt` —— 按通用规则拦在这里, 会让用户在「分离人声」这种操作上
+       * 被要求先写一句主题, 白卡一步。是否需要由 `SUNO_OPERATION_SPECS.needsPrompt`
+       * 说了算, 与校验函数同源。
+       */
+      const promptRequired = isSunoMusic
+        ? SUNO_OPERATION_SPECS[normalizeSunoOperation(effectiveSunoOperation)].needsPrompt
+        : true;
+      if (!prompt && promptRequired) {
         const message = t("node.audioGen.needPrompt");
         setError(message);
         void showErrorDialog(message, t("common.error"));
@@ -567,6 +646,8 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
           continueClipId: typeof data.sunoContinueClipId === "string" ? data.sunoContinueClipId : "",
           coverClipId: typeof data.sunoCoverClipId === "string" ? data.sunoCoverClipId : "",
           coverAudioUrl: typeof data.sunoCoverAudioUrl === "string" ? data.sunoCoverAudioUrl : "",
+          durationSeconds: typeof data.sunoDurationSeconds === "number" ? data.sunoDurationSeconds : null,
+          personaId: typeof data.sunoPersonaId === "string" ? data.sunoPersonaId : "",
         });
         if (failure) {
           setSunoMessage({ tone: "error", text: describeSunoValidation(failure) });
@@ -689,6 +770,11 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
                 continueAt: typeof data.sunoContinueAt === "string" ? data.sunoContinueAt : undefined,
                 coverClipId: typeof data.sunoCoverClipId === "string" ? data.sunoCoverClipId : undefined,
                 coverAudioUrl: typeof data.sunoCoverAudioUrl === "string" ? data.sunoCoverAudioUrl : undefined,
+                sampleRate: typeof data.sunoSampleRate === "string" ? data.sunoSampleRate : undefined,
+                bitrate: typeof data.sunoBitrate === "string" ? data.sunoBitrate : undefined,
+                // 「自动」= 不发这个字段; 协议层还会再按 generate 过滤一次。
+                durationSeconds: typeof data.sunoDurationSeconds === "number" ? data.sunoDurationSeconds : null,
+                personaId: typeof data.sunoPersonaId === "string" ? data.sunoPersonaId : undefined,
               }
             : undefined,
           mmxParams: isMmxStudio
@@ -771,7 +857,7 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
         });
         const runtimeDiagnostics = await getRuntimeDiagnostics().catch(() => null);
         const generationDebugContext: GenerationDebugContext = {
-          sourceType: "audioGen",
+          sourceType: resolveGenerationSourceType(nodeType),
           providerId: selectedModel.providerId,
           requestModel: selectedModel.id,
           prompt,
@@ -855,8 +941,12 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
       data.sunoClipId,
       data.sunoContinueAt,
       data.sunoContinueClipId,
+      data.sunoBitrate,
       data.sunoCoverClipId,
+      data.sunoDurationSeconds,
       data.sunoMode,
+      data.sunoPersonaId,
+      data.sunoSampleRate,
       data.sunoNegativeTags,
       data.sunoOperation,
       effectiveSunoOperation,
@@ -882,6 +972,7 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
       layout,
       lyrics,
       musicLengthMs,
+      nodeType,
       referenceAudio,
       resolveProviderContext,
       saveSystemVoicePreview,
@@ -947,6 +1038,69 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
       setSunoAction(null);
     }
   }, [flushCommit, id, resolveProviderContext, selectedModel, t, updateNodeData]);
+
+  /**
+   * `operation=persona` —— 把一条已生成的曲子的人声存成**歌手音色**。
+   *
+   * 和写词一样是「产出一段文本」的动作（这里产出 persona_id），不走 `handleGenerate`：
+   * 那条路的契约是「落一个媒体节点」，混进去会让「生成」按钮发出语义完全不同的请求。
+   *
+   * 拿到 ID 后立刻做两件事：写进本机歌手音色库（下次可以直接选）、并设为当前节点
+   * 要用的音色 —— 用户点这个按钮的意图就是「用这个声音继续唱」。
+   */
+  const handleSavePersona = useCallback(
+    async (input: { name: string; clipId: string }) => {
+      const model = selectedModel;
+      if (!model) return;
+      const name = input.name.trim();
+      const clipId = input.clipId.trim();
+      if (!clipId) {
+        setSunoMessage({ tone: "error", text: t("node.audioGen.suno.needClipId") });
+        return;
+      }
+      if (!name) {
+        setSunoMessage({ tone: "error", text: t("node.audioGen.suno.needPersonaName") });
+        return;
+      }
+      const { apiKey } = resolveProviderContext(model);
+      if (!apiKey && model.providerId !== RUNNINGHUB_CLI_PROVIDER_ID) {
+        setSunoMessage({ tone: "error", text: t("node.audioGen.needApiKey") });
+        return;
+      }
+      setSunoAction("persona");
+      setSunoMessage(undefined);
+      try {
+        if (model.providerId !== RUNNINGHUB_CLI_PROVIDER_ID) {
+          await canvasAiGateway.setApiKey(model.providerId, apiKey);
+        }
+        const personaId = await canvasAiGateway.generateAudioPersona({
+          clipId,
+          name,
+          model: model.id,
+        });
+        const resolvedPersonaId = personaId.trim();
+        if (!resolvedPersonaId) {
+          setSunoMessage({ tone: "error", text: t("node.audioGen.suno.personaEmpty") });
+          return;
+        }
+        // 先入库再写回节点: 入库会去重（同一 persona_id 覆盖），写回只是「当前用哪个」。
+        saveSunoPersona({
+          id: resolvedPersonaId,
+          name,
+          providerId: model.providerId,
+          sourceClipId: clipId,
+        });
+        updateNodeData(id, { sunoPersonaId: resolvedPersonaId });
+        setSunoMessage({ tone: "success", text: t("node.audioGen.suno.personaSaved", { name }) });
+      } catch (personaError) {
+        const resolved = resolveErrorContent(personaError, t("node.audioGen.suno.savePersonaFailed"));
+        setSunoMessage({ tone: "error", text: resolved.message });
+      } finally {
+        setSunoAction(null);
+      }
+    },
+    [id, resolveProviderContext, saveSunoPersona, selectedModel, t, updateNodeData],
+  );
 
   // 把「生成」登记给 AI Agent：它按节点名触发时走的就是这个函数 ——
   // 与用户亲手点按钮完全同一条路径，计费/取消/错误处理都不会被绕开。
@@ -1084,7 +1238,7 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
             errorMessage: resolved.message,
             errorDetails: resolved.details,
             context: {
-              sourceType: "audioGen",
+              sourceType: resolveGenerationSourceType(nodeType),
               providerId: target.providerId,
               requestModel: target.id,
               prompt: isClone ? name : typeof data.voiceDesignPrompt === "string" ? data.voiceDesignPrompt : "",
@@ -1123,6 +1277,7 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
       familyModels,
       format,
       id,
+      nodeType,
       referenceAudio,
       resolveProviderContext,
       saveVoiceProfile,
@@ -1247,10 +1402,25 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
   /** 全节点唯一的试听控制器 —— 通用 TTS 面板与海螺三卡片共用, 保证同时只响一条。 */
   const audioPreview = useAudioPreview();
 
+  /**
+   * 音乐台里那块「风格描述」输入框的回写。
+   *
+   * 它绑的仍是节点的 `prompt` 字段(与 AI 音频共用一个数据位), 只是控件搬到面板内部
+   * —— 所以提交节奏与顶部提示词框完全一致: 打字时防抖落库, 失焦立即 flush。
+   */
+  const handleDescriptionChange = useCallback(
+    (next: string) => {
+      promptDraftRef.current = next;
+      setPromptDraft(next);
+      scheduleCommit();
+    },
+    [scheduleCommit],
+  );
+
   // Suno 页的这个框是「歌曲主题/描述」, 不是通用提示词 —— 用专门的例子说清楚。
   const promptPlaceholder = isMmxStudio
     ? t("node.audioGen.mmx.speechPlaceholder")
-    : isSunoMusic
+    : showsSunoStudio
       ? t("node.audioGen.suno.promptPlaceholder")
       : t("node.audioGen.placeholder");
 
@@ -1269,36 +1439,44 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
         rightSlot={
           <div className="flex items-center gap-1.5">
             {nodePrice ? <NodePriceBadge label={nodePrice.label} title={nodePrice.nativeLabel} /> : null}
-            <AudioFamilyPicker
-              groups={familyGroups}
-              value={family}
-              onChange={selectFamily}
-              label={t("modelParams.model")}
-            />
+            {/* 只有一个家族时不显示选择器 —— AI 音乐节点只有 Suno 一家, 摆一个只有
+                单一选项的下拉反而让人以为还有别的可切。 */}
+            {familyGroups.length > 1 && (
+              <AudioFamilyPicker
+                groups={familyGroups}
+                value={family}
+                onChange={selectFamily}
+                label={t("modelParams.model")}
+              />
+            )}
           </div>
         }
       />
 
-      {/* 顶部提示词框: 固定默认高度(所有音频页一致), 剩余空间给下面的面板。 */}
-      <div
-        className="relative shrink-0 rounded-md border border-border-dark bg-bg-dark/60"
-        style={{ height: `${AUDIO_PROMPT_DEFAULT_HEIGHT}px` }}
-      >
-        <textarea
-          value={promptDraft}
-          onChange={(event) => {
-            const nextValue = event.target.value;
-            promptDraftRef.current = nextValue;
-            setPromptDraft(nextValue);
-            scheduleCommit();
-          }}
-          onBlur={flushCommit}
-          onMouseDown={(event) => event.stopPropagation()}
-          placeholder={promptPlaceholder}
-          title={isSunoMusic ? t("node.audioGen.suno.promptHint") : undefined}
-          className="ui-scrollbar nodrag nowheel h-full w-full resize-none overflow-y-auto border-none bg-transparent p-2 text-xs leading-5 text-text-dark outline-none placeholder:text-text-muted/80 [font-family:inherit]"
-        />
-      </div>
+      {/* 顶部提示词框: 固定默认高度(所有音频页一致), 剩余空间给下面的面板。
+          AI 音乐节点不在这里放 —— 它的「风格描述」是音乐台内部的最后一块大输入区,
+          放在节点顶部会把歌词与标题挤到看不见(见 SunoMusicStudio 的布局)。 */}
+      {familyScope !== "music" && (
+        <div
+          className="relative shrink-0 rounded-md border border-border-dark bg-bg-dark/60"
+          style={{ height: `${AUDIO_PROMPT_DEFAULT_HEIGHT}px` }}
+        >
+          <textarea
+            value={promptDraft}
+            onChange={(event) => {
+              const nextValue = event.target.value;
+              promptDraftRef.current = nextValue;
+              setPromptDraft(nextValue);
+              scheduleCommit();
+            }}
+            onBlur={flushCommit}
+            onMouseDown={(event) => event.stopPropagation()}
+            placeholder={promptPlaceholder}
+            title={isSunoMusic ? t("node.audioGen.suno.promptHint") : undefined}
+            className="ui-scrollbar nodrag nowheel h-full w-full resize-none overflow-y-auto border-none bg-transparent p-2 text-xs leading-5 text-text-dark outline-none placeholder:text-text-muted/80 [font-family:inherit]"
+          />
+        </div>
+      )}
 
       {/* 上游输入素材: 与 AI 视频节点同构 —— 连上就有一格图标, 点开能听, 一眼确认
           「到底收到了什么」。以前这里什么都没有, 用户只能靠猜。 */}
@@ -1403,14 +1581,17 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
             onGenerateSpeech={() => void handleGenerate()}
           />
         </div>
-      ) : isSunoMusic ? (
-        /* 知鸟 Suno: 一个下拉驱动的表单 —— 12 个 param_schema 字段, 按 operation 显隐。
+      ) : showsSunoStudio ? (
+        /* Suno 音乐台(AI 音乐节点的主体, 或旧画布里仍停在 Suno 家族的 AI 音频节点):
+           一个下拉驱动的表单 —— 12 个 param_schema 字段, 按 operation 显隐。
            通用音乐面板(歌词 + 时长)对它不成立: Suno 没有时长字段, 而它有 8 种操作。 */
         <SunoMusicStudio
           models={familyModels}
           data={data}
           onChange={(patch) => updateNodeData(id, patch)}
           description={promptDraft}
+          onDescriptionChange={handleDescriptionChange}
+          onDescriptionCommit={flushCommit}
           isBusy={isGenerating}
           clipCandidates={sunoClipCandidates}
           audioCandidates={upstreamAudioTiles}
@@ -1418,6 +1599,13 @@ export const AudioGenNode = memo(({ id, data, selected, width, height }: AudioGe
           message={sunoMessage}
           onGenerate={() => void handleGenerate()}
           onWriteLyrics={() => void handleWriteLyrics()}
+          personas={sunoPersonas}
+          onSavePersona={(input) => void handleSavePersona(input)}
+          onRemovePersona={(personaId) => {
+            removeSunoPersona(personaId);
+            // 删掉的正是当前用的那个，就把节点上的引用一起清掉 —— 留着会指向一条不存在的音色。
+            if (data.sunoPersonaId === personaId) updateNodeData(id, { sunoPersonaId: "" });
+          }}
         />
       ) : (
         <>

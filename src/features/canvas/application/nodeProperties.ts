@@ -138,6 +138,7 @@ const GENERATION_SOURCE_LABEL: Record<string, string> = {
   imageEdit: "AI 图片节点",
   videoGen: "AI 视频节点",
   audioGen: "AI 音频节点",
+  musicGen: "AI 音乐节点",
   storyboardGen: "分镜生成节点",
 };
 
@@ -146,6 +147,7 @@ const SOURCE_TYPE_BY_NODE_TYPE: Record<string, string> = {
   imageNode: "imageEdit",
   videoGenNode: "videoGen",
   audioGenNode: "audioGen",
+  musicGenNode: "musicGen",
   storyboardGenNode: "storyboardGen",
   motionControlNode: "videoGen",
   // 工作流产物类型由 Save* 节点决定（图片/视频/音频都可能有），来源归类统一按最重的

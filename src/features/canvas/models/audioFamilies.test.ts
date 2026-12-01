@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest';
 
 import {
   AUDIO_FAMILY_ORDER,
+  isMusicKindModel,
+  isMusicNodeModel,
   resolveAudioFamilyLayout,
   resolveAudioModelFamily,
 } from './audioFamilies';
+import type { AudioModelDefinition } from './types';
 
 /**
  * 家族判定的回归 —— 这一层错了不会报错, 只会让节点渲染出**别的家族的 UI**:
@@ -71,5 +74,38 @@ describe('resolveAudioFamilyLayout', () => {
     expect(AUDIO_FAMILY_ORDER[0]).toBe('minimax');
     expect(AUDIO_FAMILY_ORDER).toContain('suno');
     expect(new Set(AUDIO_FAMILY_ORDER).size).toBe(AUDIO_FAMILY_ORDER.length);
+  });
+});
+
+/**
+ * 「AI 音频 ↔ AI 音乐」的分工判据。
+ *
+ * 两者的区别必须分清: 家族名是**界面分组**, `audioKind` 是**产物类型**, `musicProtocol`
+ * 是**请求协议**。按家族切会让字子动画 `music-2.6`(家族落 `suno`、协议是通用)夹在中间 ——
+ * 所以节点分工看 `audioKind`(isMusicKindModel), 表单渲染看协议(isMusicNodeModel)。
+ */
+describe('音乐节点分工判据', () => {
+  const audioModel = (patch: Partial<AudioModelDefinition>): AudioModelDefinition => ({
+    id: 'demo/model',
+    mediaType: 'audio',
+    displayName: 'demo',
+    providerId: 'custom:demo',
+    description: '',
+    audioKind: 'music',
+    ...patch,
+  });
+
+  it('isMusicKindModel 认所有音乐模型, 不看协议', () => {
+    expect(isMusicKindModel(audioModel({ musicProtocol: 'suno' }))).toBe(true);
+    // 字子动画 music-2.6: 通用协议, 但仍然是音乐 → 归 AI 音乐节点。
+    expect(isMusicKindModel(audioModel({ musicProtocol: 'generic' }))).toBe(true);
+    expect(isMusicKindModel(audioModel({ audioKind: 'speech' }))).toBe(false);
+    expect(isMusicKindModel(audioModel({ audioKind: 'sound-effects' }))).toBe(false);
+  });
+
+  it('isMusicNodeModel 只认 Suno 协议 —— 决定渲染哪套表单', () => {
+    expect(isMusicNodeModel(audioModel({ musicProtocol: 'suno' }))).toBe(true);
+    expect(isMusicNodeModel(audioModel({ musicProtocol: 'generic' }))).toBe(false);
+    expect(isMusicNodeModel(audioModel({ musicProtocol: undefined }))).toBe(false);
   });
 });

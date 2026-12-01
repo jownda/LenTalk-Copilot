@@ -6,6 +6,7 @@ import {
   DEFAULT_ASPECT_RATIO,
   type AudioNodeData,
   type AudioGenNodeData,
+  type MusicGenNodeData,
   type MotionControlNodeData,
   type RunningHubWorkflowNodeData,
   type CinematicStudioNodeData,
@@ -33,6 +34,9 @@ import {
   getDefaultVideoModelId,
   getImageModel,
   getVideoModel,
+  isMusicKindModel,
+  isMusicNodeModel,
+  listAudioModels,
   resolveAudioModelFamily,
 } from "../models";
 import { resolveVideoNodeDuration, resolveVideoNodeModelId, resolveVideoNodeParams } from "./videoNodeDefaults";
@@ -546,6 +550,57 @@ const seamlessMosaicNodeDefinition: CanvasNodeDefinition<SeamlessMosaicNodeData>
   defaultSize: { width: 260, height: 200 },
 };
 
+/**
+ * Suno 的默认档位(照抄 param_schema 的 default): operation=generate、version=chirp-v6、
+ * mode=song、vocal_gender=auto。
+ *
+ * 两个节点共用一份: 「AI 音乐」节点建出来就是能直接写主题点生成的状态, 而「AI 音频」
+ * 节点保留这几个字段只是为了旧工程回读时不丢数据(它已经不接收 Suno 模型了)。
+ */
+function createSunoMusicDefaults(): Pick<
+  AudioGenNodeData,
+  | "sunoOperation"
+  | "sunoVersion"
+  | "sunoMode"
+  | "sunoVocalGender"
+  | "sunoStyle"
+  | "sunoTitle"
+  | "sunoNegativeTags"
+  | "sunoClipId"
+  | "sunoContinueClipId"
+  | "sunoContinueAt"
+  | "sunoCoverClipId"
+  | "sunoCoverAudioUrl"
+  | "sunoSampleRate"
+  | "sunoBitrate"
+  | "sunoDurationSeconds"
+  | "sunoPersonaId"
+  | "sunoStablePriority"
+> {
+  return {
+    sunoOperation: "generate",
+    sunoVersion: "chirp-v6",
+    sunoMode: "song",
+    sunoVocalGender: "auto",
+    sunoStyle: "",
+    sunoTitle: "",
+    sunoNegativeTags: "",
+    sunoClipId: "",
+    sunoContinueClipId: "",
+    sunoContinueAt: "",
+    sunoCoverClipId: "",
+    sunoCoverAudioUrl: "",
+    // 输出规格取 param_schema 里的推荐档: 48000 Hz(高品质) + 256 kbps(平台默认)。
+    // 平台对这两项的态度是「不支持的渠道忽略」，所以默认即最清晰。
+    sunoSampleRate: "48000",
+    sunoBitrate: "256000",
+    // 自动 = 不指定时长，交给模型。
+    sunoDurationSeconds: null,
+    sunoPersonaId: "",
+    sunoStablePriority: true,
+  };
+}
+
 const audioGenNodeDefinition: CanvasNodeDefinition<AudioGenNodeData> = {
   type: CANVAS_NODE_TYPES.audioGen,
   menuLabelKey: "node.menu.aiAudioGeneration",
@@ -555,7 +610,10 @@ const audioGenNodeDefinition: CanvasNodeDefinition<AudioGenNodeData> = {
   connectivity: { sourceHandle: true, targetHandle: true, connectMenu: { fromSource: true, fromTarget: false } },
   createDefaultData: () => {
     // 与「AI 图片」节点同构:默认选中第一个可用音频模型,模型失效时下拉会提示重选。
-    const modelId = getDefaultAudioModelId();
+    // **必须排掉音乐那一批**: 它们已经整批搬到「AI 音乐」节点, 留在这里会建出一个
+    // 只有 TTS 面板、模型却对不上的节点。
+    const modelId =
+      listAudioModels().find((model) => !isMusicKindModel(model))?.id ?? getDefaultAudioModelId();
     const model = modelId ? getAudioModel(modelId) : undefined;
     return {
       displayName: DEFAULT_NODE_DISPLAY_NAME[CANVAS_NODE_TYPES.audioGen],
@@ -573,25 +631,55 @@ const audioGenNodeDefinition: CanvasNodeDefinition<AudioGenNodeData> = {
       durationSeconds: 5,
       musicLengthMs: model?.defaultMusicLengthMs ?? 30000,
       lyrics: "",
-      // Suno 的默认档位(照抄 param_schema 的 default): operation=generate、
-      // version=chirp-v6、mode=song、vocal_gender=auto。等用户切到音乐家族再消费。
-      sunoOperation: "generate",
-      sunoVersion: "chirp-v6",
-      sunoMode: "song",
-      sunoVocalGender: "auto",
-      sunoStyle: "",
-      sunoTitle: "",
-      sunoNegativeTags: "",
-      sunoClipId: "",
-      sunoContinueClipId: "",
-      sunoContinueAt: "",
-      sunoCoverClipId: "",
-      sunoCoverAudioUrl: "",
+      ...createSunoMusicDefaults(),
     };
   },
   // 尺寸跟着 MINIMAX 页走(520×620): 所有音频页共用同一份默认画布,
   // 顶部提示词框的宽高才会一致 —— 见 AudioGenNode 的 AUDIO_PROMPT_DEFAULT_HEIGHT。
   defaultSize: { width: 520, height: 620 },
+};
+
+/**
+ * AI 音乐节点 —— 从「AI 音频」里拆出来的 Suno 音乐台。
+ *
+ * 为什么单独立一个节点: Suno 的 8 种 operation 与 12 个 param_schema 字段, 和
+ * 「选个音色念一段话」在交互上没有一处相通。此前挤在同一个节点的家族分页里,
+ * 换家族等于换了一整个工作区, 用户很难意识到它们其实是两条流水线。
+ *
+ * 收的是**所有音乐模型**(`audioKind === "music"`, 见 `isMusicKindModel`), 不限于 Suno:
+ * 字子动画 `music-2.6` 这类「歌词 + 时长」的通用音乐模型也在这里 —— 它们同样是
+ * 「写主题 → 出成曲」, 只是表单比 Suno 少得多, 由 `AudioGenNode` 按协议分派。
+ */
+const musicGenNodeDefinition: CanvasNodeDefinition<MusicGenNodeData> = {
+  type: CANVAS_NODE_TYPES.musicGen,
+  menuLabelKey: "node.menu.aiMusicGeneration",
+  menuIcon: "music",
+  visibleInMenu: true,
+  capabilities: { toolbar: true, promptInput: false },
+  connectivity: { sourceHandle: true, targetHandle: true, connectMenu: { fromSource: true, fromTarget: false } },
+  createDefaultData: () => {
+    // 默认优先 Suno(这个节点的主力), 退而求其次选其它音乐模型; 都没有时留空,
+    // 面板会提示「未配置音乐模型」。
+    const musicModels = listAudioModels().filter((model) => isMusicKindModel(model));
+    const modelId = (musicModels.find((model) => isMusicNodeModel(model)) ?? musicModels[0])?.id ?? "";
+    const model = modelId ? getAudioModel(modelId) : undefined;
+    return {
+      displayName: DEFAULT_NODE_DISPLAY_NAME[CANVAS_NODE_TYPES.musicGen],
+      prompt: "",
+      model: modelId,
+      // 音乐节点只有 music 一种产物 —— audioKind 直接定死, 不跟着模型猜。
+      audioKind: "music" as const,
+      creativeMode: "music" as const,
+      audioFamily: modelId ? resolveAudioModelFamily(modelId) : "suno",
+      format: model?.defaultFormat ?? "mp3",
+      musicLengthMs: model?.defaultMusicLengthMs ?? 30000,
+      lyrics: "",
+      ...createSunoMusicDefaults(),
+    };
+  },
+  // 比 AI 音频更宽更高: 音乐台是「歌词 + 标题/排除风格 + 风格描述 + 一整条参数栏」,
+  // 520 宽会把底部那排胶囊挤成三行。640×760 刚好让参数栏折成两行、歌词框保持可见。
+  defaultSize: { width: 640, height: 760 },
 };
 
 const motionControlNodeDefinition: CanvasNodeDefinition<MotionControlNodeData> = {
@@ -664,6 +752,13 @@ const runningHubWorkflowNodeDefinition: CanvasNodeDefinition<RunningHubWorkflowN
   defaultSize: { width: 420, height: 640 },
 };
 
+/**
+ * 节点定义表 —— **插入顺序就是双击菜单里的排列顺序**(`getMenuNodeDefinitions`
+ * 直接按它过滤)。改顺序时只挪这里的行, 不要另建一份排序表。
+ *
+ * 当前顺序里有一处是刻意排的: 「提示词工作室 → AI 音频 → AI 音乐」连成一排 ——
+ * 写提示词、配音、配乐是画布上最常连着做的三步, 放在相邻位置可以少找一轮菜单。
+ */
 export const canvasNodeDefinitions: Record<CanvasNodeType, CanvasNodeDefinition> = {
   [CANVAS_NODE_TYPES.upload]: uploadNodeDefinition,
   [CANVAS_NODE_TYPES.imageEdit]: imageEditNodeDefinition,
@@ -673,11 +768,12 @@ export const canvasNodeDefinitions: Record<CanvasNodeType, CanvasNodeDefinition>
   [CANVAS_NODE_TYPES.group]: groupNodeDefinition,
   [CANVAS_NODE_TYPES.storyboardSplit]: storyboardSplitDefinition,
   [CANVAS_NODE_TYPES.cinematicStudio]: cinematicStudioNodeDefinition,
+  [CANVAS_NODE_TYPES.audioGen]: audioGenNodeDefinition,
+  [CANVAS_NODE_TYPES.musicGen]: musicGenNodeDefinition,
   [CANVAS_NODE_TYPES.storyboardGen]: storyboardGenNodeDefinition,
   [CANVAS_NODE_TYPES.panorama]: panoramaNodeDefinition,
   [CANVAS_NODE_TYPES.directorDesk]: directorDeskNodeDefinition,
   [CANVAS_NODE_TYPES.audio]: audioNodeDefinition,
-  [CANVAS_NODE_TYPES.audioGen]: audioGenNodeDefinition,
   [CANVAS_NODE_TYPES.motionControl]: motionControlNodeDefinition,
   [CANVAS_NODE_TYPES.runningHubWorkflow]: runningHubWorkflowNodeDefinition,
   [CANVAS_NODE_TYPES.promptOptimizer]: promptOptimizerNodeDefinition,

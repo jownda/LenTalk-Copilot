@@ -344,6 +344,24 @@ export interface SavedVoiceProfile {
   createdAt: number;
 }
 
+/**
+ * 本地保存的「歌手音色」—— 知鸟 Suno 的 `persona_id`。
+ *
+ * 与 `SavedVoiceProfile`（语音合成用的 sound profile）是**两套资产**:
+ * 那个给 TTS 念文本, 这个给 Suno 唱歌。混在一个列表里会让音乐台的歌手音色下拉
+ * 出现一堆念不出歌的 voice_id。所以单开一份, 随本机设置持久化。
+ */
+export interface SavedSunoPersona {
+  /** 平台返回的 persona_id。同时也是本列表的唯一键。 */
+  id: string;
+  name: string;
+  /** 产出它的渠道(便于换平台后提示不兼容)。 */
+  providerId?: string;
+  /** 来源曲子的 clip —— 留痕, 方便「这是从哪首存的」。 */
+  sourceClipId?: string;
+  createdAt: number;
+}
+
 export type CustomApiRequestMode = CustomApiProvider['requestMode'];
 export type CustomApiProtocol = CustomApiProvider['protocol'];
 export type CustomApiReferenceImageField = CustomApiProvider['referenceImageField'];
@@ -365,6 +383,8 @@ interface SettingsState {
   customApis: CustomApiProvider[];
   /** 用户保存的音色库，随本机设置持久化。 */
   voiceProfiles: SavedVoiceProfile[];
+  /** 用户保存的歌手音色库（Suno persona），随本机设置持久化。 */
+  sunoPersonas: SavedSunoPersona[];
   /**
    * 官方系统音色的本地试听缓存（voice_id → 音频路径）。
    *
@@ -472,6 +492,9 @@ interface SettingsState {
   /** 记下某模型最后一次选用的音色（选了非空音色时调用；空值不覆盖旧记忆）。 */
   rememberLastVoice: (modelId: string, voice: string) => void;
   removeVoiceProfile: (id: string) => void;
+  /** 记住一个歌手音色（同一个 persona_id 覆盖更新，不重复入列）。 */
+  saveSunoPersona: (persona: Omit<SavedSunoPersona, 'id' | 'createdAt'> & Partial<Pick<SavedSunoPersona, 'id' | 'createdAt'>>) => SavedSunoPersona;
+  removeSunoPersona: (id: string) => void;
   setCinematicAiSelection: (selection: CinematicAiSelection) => void;
   setTextNodeAiSelection: (selection: CinematicAiSelection) => void;
   setGrsaiNanoBananaProModel: (model: string) => void;
@@ -982,6 +1005,7 @@ export const useSettingsStore = create<SettingsState>()(
       apiKeys: {},
       customApis: [],
       voiceProfiles: [],
+      sunoPersonas: [],
       systemVoicePreviews: {},
       lastVoiceByModel: {},
       cinematicAiSelection: { provider: '', model: '', reasoningEffort: '' },
@@ -1187,6 +1211,28 @@ export const useSettingsStore = create<SettingsState>()(
       },
       removeVoiceProfile: (id) => set((state) => ({
         voiceProfiles: state.voiceProfiles.filter((item) => item.id !== id),
+      })),
+      saveSunoPersona: (persona) => {
+        const id = persona.id?.trim();
+        if (!id) {
+          throw new Error('歌手音色 ID 不能为空');
+        }
+        const name = persona.name.trim() || id;
+        const existing = get().sunoPersonas.find((item) => item.id === id);
+        const entry: SavedSunoPersona = {
+          id,
+          name,
+          providerId: persona.providerId?.trim() || existing?.providerId,
+          sourceClipId: persona.sourceClipId?.trim() || existing?.sourceClipId,
+          createdAt: persona.createdAt ?? existing?.createdAt ?? Date.now(),
+        };
+        set((state) => ({
+          sunoPersonas: [...state.sunoPersonas.filter((item) => item.id !== id), entry].slice(-100),
+        }));
+        return entry;
+      },
+      removeSunoPersona: (id) => set((state) => ({
+        sunoPersonas: state.sunoPersonas.filter((item) => item.id !== id),
       })),
       saveSystemVoicePreview: (voiceId, audio) => {
         const key = voiceId.trim();

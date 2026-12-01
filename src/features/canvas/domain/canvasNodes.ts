@@ -16,6 +16,7 @@ export const CANVAS_NODE_TYPES = {
   cinematicStudio: "cinematicStudioNode",
   audio: "audioNode",
   audioGen: "audioGenNode",
+  musicGen: "musicGenNode",
   motionControl: "motionControlNode",
   promptOptimizer: "promptOptimizerNode",
   seamlessMosaic: "seamlessMosaicNode",
@@ -631,8 +632,32 @@ export interface AudioGenNodeData extends NodeDisplayData {
    * 上传换成公网直链 —— 所以**不要**在这一层预先改写。
    */
   sunoCoverAudioUrl?: string;
+  /** Suno 输出采样率(44100 / 48000)。部分渠道忽略, 不支持的渠道按各自默认输出。 */
+  sunoSampleRate?: string;
+  /** Suno 输出码率(128000 / 192000 / 256000)。同上。 */
+  sunoBitrate?: string;
+  /**
+   * Suno 目标时长(秒, 10–360)。`null` / 缺省 = 「自动」，不下发 `duration`。
+   *
+   * 与 `musicLengthMs` 是两套东西: 后者是字子动画的 `music_length_ms`，
+   * 前者是 Suno 的 `duration`，只在 `generate` + 有歌词或纯音乐时生效。
+   */
+  sunoDurationSeconds?: number | null;
+  /** 歌手音色 —— `operation=persona` 产出的 persona_id，仅 song 模式 + 有歌词时可用。 */
+  sunoPersonaId?: string;
+  /** 「稳定优先」开关: 开 = v6 标准版(稳), 关 = v6 Wild(奔放)。 */
+  sunoStablePriority?: boolean;
   [key: string]: unknown;
 }
+
+/**
+ * AI 音乐节点(原「AI 音频」里的 Suno 页)。
+ *
+ * 字段与 `AudioGenNodeData` **完全同构** —— 两个节点共用同一套渲染组件, 只是各自
+ * 只接收自己那批模型(见 `isMusicNodeModel`)。刻意不另立一份字段表: 复制一份就会
+ * 漂移, 而 Suno 的 12 个字段本来就得跟着 `SUNO_OPERATION_SPECS` 走。
+ */
+export type MusicGenNodeData = AudioGenNodeData;
 
 export type MotionControlMode = "motion-control" | "lip-sync" | "character-swap";
 export type MotionControlOrientation = "image" | "video";
@@ -926,6 +951,19 @@ export function isAudioGenNode(
   node: CanvasNode | null | undefined,
 ): node is Node<AudioGenNodeData, typeof CANVAS_NODE_TYPES.audioGen> {
   return node?.type === CANVAS_NODE_TYPES.audioGen;
+}
+
+export function isMusicGenNode(
+  node: CanvasNode | null | undefined,
+): node is Node<MusicGenNodeData, typeof CANVAS_NODE_TYPES.musicGen> {
+  return node?.type === CANVAS_NODE_TYPES.musicGen;
+}
+
+/** 两个音频类生成节点(语音 / 音乐)共用同一套数据与交互, 需要一起判断时用它。 */
+export function isAudioFamilyGenNode(
+  node: CanvasNode | null | undefined,
+): node is Node<AudioGenNodeData, typeof CANVAS_NODE_TYPES.audioGen | typeof CANVAS_NODE_TYPES.musicGen> {
+  return isAudioGenNode(node) || isMusicGenNode(node);
 }
 
 export function isMotionControlNode(

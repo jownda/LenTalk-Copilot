@@ -1,11 +1,36 @@
-import { LoaderCircle, Music2, Sparkles, Wand2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  Check,
+  ChevronDown,
+  Eraser,
+  Info,
+  LoaderCircle,
+  Maximize2,
+  Minimize2,
+  Music2,
+  ShieldCheck,
+  Sparkles,
+  Upload,
+  Wand2,
+  X,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { persistLibraryAssetBinary, persistLibraryAssetFile } from "@/commands/assetLibrary";
 import {
+  isSunoDurationInvalid,
+  normalizeSunoBitrate,
   normalizeSunoMode,
   normalizeSunoOperation,
+  normalizeSunoSampleRate,
   normalizeSunoVersion,
   normalizeSunoVocalGender,
+  SUNO_BITRATES,
+  SUNO_DURATION_MAX,
+  SUNO_DURATION_MIN,
+  SUNO_DURATION_PRESETS,
   SUNO_MEDIA_OPERATIONS,
   SUNO_MODES,
   SUNO_MODE_LABEL_KEYS,
@@ -13,23 +38,27 @@ import {
   SUNO_OPERATION_HINT_KEYS,
   SUNO_OPERATION_LABEL_KEYS,
   SUNO_OPERATION_SPECS,
+  SUNO_PERSONA_NAME_MAX,
+  SUNO_SAMPLE_RATES,
+  SUNO_SAMPLE_RATE_LABEL_KEYS,
+  SUNO_STABLE_VERSION,
   SUNO_VERSIONS,
   SUNO_VERSION_LABEL_KEYS,
   SUNO_VOCAL_GENDERS,
   SUNO_VOCAL_GENDER_LABEL_KEYS,
+  SUNO_WILD_VERSION,
+  SUNO_VALIDATION_MESSAGE_KEYS,
   sunoClipNodeField,
   sunoAudioUrlNodeField,
   validateSunoMusicInput,
   type SunoOperation,
 } from "@/commands/sunoMusic";
 import type { AudioGenNodeData } from "@/features/canvas/domain/canvasNodes";
+import type { SavedSunoPersona } from "@/stores/settingsStore";
 import type { AudioModelDefinition } from "@/features/canvas/models";
 
 import { SunoTagPicker } from "./SunoTagPicker";
-import {
-  SUNO_NEGATIVE_TAG_GROUPS,
-  SUNO_STYLE_TAG_GROUPS,
-} from "./sunoTagLibrary";
+import { joinTagList, parseTagList, SUNO_NEGATIVE_TAG_GROUPS, SUNO_STYLE_TAG_GROUPS } from "./sunoTagLibrary";
 
 /** 上游连线上可用来当「源 clip」的候选。 */
 export interface SunoClipCandidate {
@@ -59,29 +88,44 @@ export type SunoMusicStudioProps = {
   onChange: (patch: Partial<AudioGenNodeData>) => void;
   /** 节点主输入框的文本 —— 即 Suno 的「主题 / 描述」。 */
   description: string;
+  /** 风格描述直接在面板里编辑, 这两条把它写回节点(防抖 + 失焦 flush)。 */
+  onDescriptionChange: (next: string) => void;
+  onDescriptionCommit: () => void;
   isBusy: boolean;
   /** 从上游连线里捞到的源 clip。 */
   clipCandidates: SunoClipCandidate[];
   /** 从上游连线里捞到的全部音频素材（「上传翻唱」的候选，普通 mp3 也能用）。 */
   audioCandidates: SunoAudioCandidate[];
-  /** 当前节点正在跑哪种动作(生成 / 写词), 用来只转对应的那个圈。 */
-  activeAction: "generate" | "lyrics" | null;
+  /** 当前节点正在跑哪种动作(生成 / 写词 / 存音色), 用来只转对应的那个圈。 */
+  activeAction: "generate" | "lyrics" | "persona" | null;
   message?: { tone: "error" | "success"; text: string };
   onGenerate: () => void;
   /** AI 写词 —— 产出的是歌词文本, 会回填到歌词框。 */
   onWriteLyrics: () => void;
+  /** 本机保存的歌手音色库（跨节点复用）。 */
+  personas: SavedSunoPersona[];
+  /** 把一首曲子的人声存成歌手音色；成功后节点会把它设为当前音色。 */
+  onSavePersona: (input: { name: string; clipId: string }) => void;
+  onRemovePersona: (personaId: string) => void;
 };
 
-const FIELD_CLASS =
-  "nodrag h-7 w-full min-w-0 rounded border border-border-dark bg-bg-dark px-1.5 text-[11px] text-text-dark outline-none";
-const LABEL_CLASS = "block text-[10px] text-text-muted";
-const TEXTAREA_CLASS =
-  "nodrag nowheel ui-scrollbar w-full resize-none rounded border border-border-dark bg-bg-dark p-1.5 text-[11px] leading-4 text-text-dark outline-none placeholder:text-text-muted/70";
-
+const PILL_CLASS =
+  "nodrag flex h-7 shrink-0 items-center gap-1 rounded-full border border-border-dark bg-bg-dark/80 px-2.5 text-[11px] leading-none text-text-dark transition-colors hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-45";
+const PILL_ACTIVE_CLASS = "border-accent/70 bg-accent/15 text-accent";
 /**
- * 每个操作把「源 clip」写到哪个节点字段 —— 由 `sunoMusic.ts` 的 `SUNO_OPERATION_SPECS`
- * 推导，不在这里另写一份（否则加一个操作就会漏一处）。
+ * 文本域的基础样式 —— **不含边框与底色**。
+ *
+ * 之前把 `border-none bg-transparent` 塞进基础类、再由调用方追加 `border / bg-*`，
+ * 两组工具类的优先级由生成顺序决定，结果歌词框的边框被 `border-none` 吃掉，
+ * 看上去就是一个「没有输入框」的裸文本。
+ * 现在拆成两个常量：自带边框的给歌词用，透明的给「外层已经画了框」的风格描述用。
  */
+const TEXTAREA_BASE =
+  "nodrag nowheel ui-scrollbar w-full resize-none p-2 text-[11px] leading-5 text-text-dark outline-none placeholder:text-text-muted/70 [font-family:inherit]";
+const TEXTAREA_BOXED = `${TEXTAREA_BASE} rounded-md border border-border-dark bg-bg-dark/60 focus:border-white/25`;
+const TEXTAREA_BARE = `${TEXTAREA_BASE} bg-transparent`;
+
+/** 每个操作把「源 clip」写到哪个节点字段 —— 由 `sunoMusic.ts` 的规格表推导。 */
 const clipFieldByOperation = (operation: SunoOperation): keyof AudioGenNodeData | null =>
   sunoClipNodeField(operation) as keyof AudioGenNodeData | null;
 
@@ -89,27 +133,168 @@ function readString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+type PillOption = { value: string; label: string; hint?: string };
+
 /**
- * 知鸟 Suno 音乐工作室 —— 按 `param_schema` 的字段逐项落地。
+ * 深色胶囊下拉 —— **不用原生 `<select>`**。
  *
- * 与 MINIMAX 三卡片的根本差异：这里**不是流水线上的多个工位**，而是**同一个模型的
- * 一种操作**。`operation` 决定其余字段显隐：
- *   - 生成类（generate / extend / cover / upload_cover）吃 version / mode / style /
- *     lyrics / title / vocal_gender / negative_tags
- *   - 后处理类（stems / stems_all / mp4 / concat）只吃一个源 clip
- *   - `upload_cover` 多一条「源音频」输入（普通 mp3 也能当源，本地文件先上传换公网地址）
- * 所以是「一个下拉驱动一张表单」，而不是多张并行卡片。
+ * 原生 select 的弹层由操作系统绘制，暗色界面里会弹出一块白底列表（选项还经常是
+ * 浅灰字），既突兀又看不清。这里自己画一层浮层：暗底、选中项高亮 + 勾选。
  *
- * 另外两处与旧实现的关键修正:
- *   - 删掉了「演唱音色」下拉 —— Suno 的 `param_schema` **没有 `voice` 字段**，
- *     那是凭空造的控件；真正的声线控制是 `vocal_gender`(auto/m/f)。
- *   - 删掉了「音乐时长」下拉 —— Suno **没有 `music_length_ms`**，曲长由模型决定。
+ * `placement` 决定向上还是向下展开：参数栏在节点底部，向上弹才不会超出节点。
+ */
+function PillSelect({
+  label,
+  value,
+  options,
+  onChange,
+  disabled,
+  title,
+  placement = "up",
+  align = "left",
+  className,
+}: {
+  label?: string;
+  value: string;
+  options: PillOption[];
+  onChange: (next: string) => void;
+  disabled?: boolean;
+  title?: string;
+  placement?: "up" | "down";
+  align?: "left" | "right";
+  className?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const current = options.find((option) => option.value === value) ?? options[0];
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (rootRef.current?.contains(event.target as globalThis.Node)) return;
+      setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown, true);
+    return () => document.removeEventListener("mousedown", onPointerDown, true);
+  }, [open]);
+
+  return (
+    <div ref={rootRef} className={`relative shrink-0 ${className ?? ""}`}>
+      <button
+        type="button"
+        className={`${PILL_CLASS} pr-2`}
+        disabled={disabled}
+        title={title}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((previous) => !previous)}
+      >
+        {label ? <span className="shrink-0 text-text-muted">{label}</span> : null}
+        <span className="max-w-[120px] truncate">{current?.label ?? value}</span>
+        <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open && (
+        <div
+          role="listbox"
+          className={`nodrag nowheel absolute z-40 max-h-56 min-w-full overflow-y-auto rounded-lg border border-[rgba(255,255,255,0.16)] bg-surface-dark p-1 shadow-xl ui-scrollbar ${
+            placement === "up" ? "bottom-[calc(100%+6px)]" : "top-[calc(100%+6px)]"
+          } ${align === "right" ? "right-0" : "left-0"}`}
+          onWheelCapture={(event) => event.stopPropagation()}
+        >
+          {options.map((option) => {
+            const active = option.value === value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="option"
+                aria-selected={active}
+                className={`flex w-full items-start gap-1.5 rounded px-2 py-1 text-left text-[11px] leading-4 transition-colors ${
+                  active ? "bg-accent/15 text-accent" : "text-text-dark hover:bg-white/5"
+                }`}
+                onClick={() => {
+                  onChange(option.value);
+                  setOpen(false);
+                }}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{option.label}</span>
+                  {option.hint ? (
+                    <span className="block text-[10px] leading-3 text-text-muted">{option.hint}</span>
+                  ) : null}
+                </span>
+                {active ? <Check className="mt-0.5 h-3 w-3 shrink-0" /> : null}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 标签库的「已选 chips」行 —— 与标签库共用一个字段值。
+ *
+ * 取消勾选直接走 `toggleTag`（同一个解析器），不会出现「点了 ✕ 但值里还在」的错位。
+ */
+function TagChips({
+  value,
+  onChange,
+  emptyHint,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  emptyHint: string;
+}) {
+  const tags = parseTagList(value);
+  if (tags.length === 0) {
+    return <span className="text-[10px] leading-4 text-text-muted/70">{emptyHint}</span>;
+  }
+  return (
+    <div className="flex flex-wrap gap-1">
+      {tags.map((tag) => (
+        <span
+          key={tag}
+          className="flex h-5 items-center gap-1 rounded border border-border-dark bg-bg-dark/70 pl-1.5 pr-1 text-[10px] leading-none text-text-dark"
+        >
+          {tag}
+          <button
+            type="button"
+            className="nodrag flex h-3.5 w-3.5 items-center justify-center rounded text-text-muted hover:bg-white/10 hover:text-text-dark"
+            aria-label={`${tag} ✕`}
+            onClick={() => onChange(joinTagList(tags.filter((item) => item !== tag)))}
+          >
+            <X className="h-2.5 w-2.5" />
+          </button>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * 知鸟 Suno 音乐台 —— 一块面板做完「写歌 → 定规格 → 出片」。
+ *
+ * 三条设计约束（都是踩过之后定下的）：
+ *   1. **默认就是「文生歌曲」**：不接任何素材也能直接写歌出片。需要音频/曲子的模式
+ *      （上传翻唱、翻唱、续写、分离、出片、拼接）统一从「上传音色」进 —— 先把模式选对，
+ *      再选素材，避免「填了源却还在生成模式」这种白扣费的局面；
+ *   2. **风格只有一处输入**：风格标签库与排除风格库都挂在「风格描述」下面，点标签就是
+ *      在描述这首歌，不再另设同名的输入框；
+ *   3. **下拉一律自绘**：原生 `<select>` 的弹层是系统白底，暗色界面里看不清，所以
+ *      参数栏、模式菜单、源 clip 全部走 `PillSelect`。
+ *
+ * 字段与平台的对应关系以 `@/commands/sunoMusic` 的 `SUNO_OPERATION_SPECS` 为唯一来源：
+ * 面板只负责「把用户的选择写进节点字段」，能不能提交由 `validateSunoMusicInput` 判。
  */
 export function SunoMusicStudio({
   models,
   data,
   onChange,
   description,
+  onDescriptionChange,
+  onDescriptionCommit,
   isBusy,
   clipCandidates,
   audioCandidates,
@@ -117,6 +302,9 @@ export function SunoMusicStudio({
   message,
   onGenerate,
   onWriteLyrics,
+  personas,
+  onSavePersona,
+  onRemovePersona,
 }: SunoMusicStudioProps) {
   const { t } = useTranslation();
 
@@ -124,14 +312,40 @@ export function SunoMusicStudio({
   const operation: SunoOperation = normalizeSunoOperation(rawOperation);
   const selectedModel = models.find((model) => model.id === readString(data.model));
   const supportedOperations = selectedModel?.sunoSupportedOperations;
+  /** 下拉只列「出片」类操作 —— `lyrics` / `persona` 是工具按钮, 不是生成动作。 */
   const operationOptions = SUNO_MEDIA_OPERATIONS.filter(
     (item) => !supportedOperations || supportedOperations.includes(item),
   );
-  const effectiveOperation = operationOptions.includes(operation) ? operation : (operationOptions[0] ?? "generate");
+  /**
+   * 默认「文生歌曲」。旧节点里若存着 `lyrics` / `persona`（文本类操作）或模型不支持的值,
+   * 这里回落到 `generate` —— 面板永远显示一个能提交的模式。
+   */
+  const effectiveOperation = operationOptions.includes(operation) ? operation : "generate";
   const spec = SUNO_OPERATION_SPECS[effectiveOperation];
+  const needsAudioSource = spec.audioUrlSource === "cover_audio_url";
+  const needsClipSource = Boolean(spec.clipSource);
+  /**
+   * 有没有「需要素材」的模式可选。
+   *
+   * 有些端点（RunningHub 单曲目应用）只注册了 `generate`，那种情况下「上传音色」点了
+   * 也只有一个选项 —— 不如直接禁掉并说明，免得用户以为上传坏了。
+   */
+  const hasSourceModes = operationOptions.some((item) => item !== "generate");
+
   const mode = normalizeSunoMode(readString(data.sunoMode));
   const version = normalizeSunoVersion(readString(data.sunoVersion));
   const vocalGender = normalizeSunoVocalGender(readString(data.sunoVocalGender));
+  const sampleRate = normalizeSunoSampleRate(data.sunoSampleRate);
+  const bitrate = normalizeSunoBitrate(data.sunoBitrate);
+  const durationValue =
+    typeof data.sunoDurationSeconds === "number" && Number.isFinite(data.sunoDurationSeconds)
+      ? String(Math.round(data.sunoDurationSeconds))
+      : "";
+  const durationInvalid = isSunoDurationInvalid(durationValue);
+  const personaId = readString(data.sunoPersonaId);
+  /** 「稳定优先」= 版本是 v6 标准版; 关掉即 v6 Wild。见 SUNO_STABLE_VERSION 的注释。 */
+  const stablePriority = data.sunoStablePriority !== false;
+
   const lyrics = readString(data.lyrics);
   const style = readString(data.sunoStyle);
   const title = readString(data.sunoTitle);
@@ -140,13 +354,12 @@ export function SunoMusicStudio({
 
   const clipField = clipFieldByOperation(effectiveOperation);
   const clipValue = clipField ? readString(data[clipField]) : "";
-  const clipSource = spec.clipSource;
-  /** 源音频字段（只有 upload_cover 有）—— 与 clip 是两条互斥的源。 */
   const audioUrlField = sunoAudioUrlNodeField(effectiveOperation) as keyof AudioGenNodeData | null;
   const coverAudioUrl = audioUrlField ? readString(data[audioUrlField]) : "";
   /** 上游音频去重（同一段音频可能被多个节点指向）。 */
   const audioOptions = audioCandidates.filter(
-    (candidate, index) => candidate.source?.trim() && audioCandidates.findIndex((item) => item.source === candidate.source) === index,
+    (candidate, index) =>
+      candidate.source?.trim() && audioCandidates.findIndex((item) => item.source === candidate.source) === index,
   );
 
   // 本地校验与链路层**同一个函数** —— UI 显示「能点」而请求被判非法, 或反过来,
@@ -160,6 +373,8 @@ export function SunoMusicStudio({
     continueClipId: readString(data.sunoContinueClipId),
     coverClipId: readString(data.sunoCoverClipId),
     coverAudioUrl,
+    durationSeconds: durationValue,
+    personaId,
   });
   const canGenerate = !isBusy && models.length > 0 && invalid === null;
   const canWriteLyrics =
@@ -168,284 +383,675 @@ export function SunoMusicStudio({
     description.trim().length > 0 &&
     (!supportedOperations || supportedOperations.includes("lyrics"));
 
+  const [lyricsExpanded, setLyricsExpanded] = useState(false);
+  const [personaOpen, setPersonaOpen] = useState(false);
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [personaDraftName, setPersonaDraftName] = useState("");
+  const [personaClipDraft, setPersonaClipDraft] = useState("");
+  const [savingAudio, setSavingAudio] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const personaRef = useRef<HTMLDivElement>(null);
+  const modeMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!personaOpen && !modeMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as globalThis.Node;
+      if (personaRef.current?.contains(target) || modeMenuRef.current?.contains(target)) return;
+      setPersonaOpen(false);
+      setModeMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown, true);
+    return () => document.removeEventListener("mousedown", onPointerDown, true);
+  }, [personaOpen, modeMenuOpen]);
+
+  /**
+   * 把「上传音色」的源写到节点。
+   *
+   * 同时把操作切到 `upload_cover` —— 用户点这个按钮的意图就是「用这段音频翻唱」，
+   * 把源填好了却停在 `generate` 上，提交出去是一首全新的歌（钱照扣）。
+   */
+  const applyCoverAudio = useCallback(
+    (source: string) => {
+      onChange({ sunoCoverAudioUrl: source, sunoOperation: "upload_cover" });
+    },
+    [onChange],
+  );
+
+  const persistPickedFile = useCallback(async (file: File) => {
+    const extension = file.name.split(".").pop()?.trim() || "mp3";
+    const nativePath = (file as File & { path?: unknown }).path;
+    return isTauri() && typeof nativePath === "string" && nativePath.trim()
+      ? await persistLibraryAssetFile(nativePath, extension)
+      : await persistLibraryAssetBinary(new Uint8Array(await file.arrayBuffer()), extension);
+  }, []);
+
+  const chooseLocalAudio = useCallback(async () => {
+    setModeMenuOpen(false);
+    if (!isTauri()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: t("node.audioGen.sampleAudio"), extensions: ["mp3", "wav", "m4a", "aac", "flac", "ogg"] }],
+    });
+    if (!selected || Array.isArray(selected)) return;
+    setSavingAudio(true);
+    try {
+      const extension = selected.split(".").pop()?.trim() || "mp3";
+      applyCoverAudio(await persistLibraryAssetFile(selected, extension));
+    } finally {
+      setSavingAudio(false);
+    }
+  }, [applyCoverAudio, t]);
+
+  const onFileInputChange = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file) return;
+      setSavingAudio(true);
+      try {
+        applyCoverAudio(await persistPickedFile(file));
+      } finally {
+        setSavingAudio(false);
+      }
+    },
+    [applyCoverAudio, persistPickedFile],
+  );
+
+  /**
+   * 选模式。
+   *
+   * 选「上传翻唱」时顺手打开文件选择 —— 这是「先选模式再选素材」这条流程的下一步，
+   * 不给用户再去找一次按钮。取消选择也不会丢模式：下面那块「源音频」区还在。
+   */
+  const selectOperation = useCallback(
+    (next: SunoOperation) => {
+      setModeMenuOpen(false);
+      if (next === effectiveOperation) return;
+      onChange({ sunoOperation: next });
+      if (next === "upload_cover" && !coverAudioUrl) void chooseLocalAudio();
+    },
+    [chooseLocalAudio, coverAudioUrl, effectiveOperation, onChange],
+  );
+
+  const toggleStablePriority = useCallback(() => {
+    const next = !stablePriority;
+    onChange({
+      sunoStablePriority: next,
+      // 开关与版本是同一件事的两种写法：开 = v6 标准版，关 = v6 Wild。
+      sunoVersion: next ? SUNO_STABLE_VERSION : SUNO_WILD_VERSION,
+    });
+  }, [onChange, stablePriority]);
+
+  const personaSourceClipId =
+    personaClipDraft || readString(data.sunoClipId).trim() || clipCandidates[0]?.clipId || "";
+  const personaEntry = personas.find((item) => item.id === personaId);
+  const personaLabel = personaId
+    ? t("node.audioGen.suno.personaChosen", {
+        id: personaEntry?.name ?? (personaId.length > 10 ? `${personaId.slice(0, 10)}…` : personaId),
+      })
+    : t("node.audioGen.suno.personaNone");
+  const coverAudioLabel = coverAudioUrl
+    ? coverAudioUrl.split(/[\\/]/).pop() || coverAudioUrl
+    : t("node.audioGen.suno.coverAudioUnset");
+  const operationLabel = t(SUNO_OPERATION_LABEL_KEYS[effectiveOperation]);
+
+  /**
+   * 模式菜单：**文生歌曲永远在第一位**，其余按平台 enum 顺序。
+   *
+   * 用 Set 去重是因为 `SUNO_MEDIA_OPERATIONS` 本身已含 `generate`，直接拼接会出现
+   * 两条「文生歌曲」；而某些渠道的自定义操作子集里未必有 generate，所以以它打头再并集。
+   */
+  const modeSequence: SunoOperation[] = Array.from(new Set<SunoOperation>(["generate", ...operationOptions]));
+  const modeOptions = modeSequence.map((item) => ({
+    value: item,
+    label: t(SUNO_OPERATION_LABEL_KEYS[item]),
+    hint:
+      item === "generate"
+        ? t("node.audioGen.suno.modeHintGenerate")
+        : t("node.audioGen.suno.modeHintNeedsSource"),
+  }));
+
+  /** 参数栏里那些「标签 + 值」的胶囊，统一走自绘下拉。 */
+  const renderParam = (
+    labelKey: string,
+    value: string,
+    options: PillOption[],
+    onPick: (next: string) => void,
+    extra?: { disabled?: boolean; title?: string },
+  ): ReactNode => (
+    <PillSelect
+      label={t(labelKey)}
+      value={value}
+      options={options}
+      onChange={onPick}
+      disabled={extra?.disabled}
+      title={extra?.title}
+    />
+  );
+
   return (
-    <div className="ui-scrollbar nodrag nowheel flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-1.5">
-      {/* 上方那个大输入框没有标签 —— 这里用灰字把它是什么讲清楚。
-          它同时是 generate/cover 的主题, 也是「AI 写词」的输入。 */}
-      <p className="text-[10px] leading-4 text-text-muted/90">{t("node.audioGen.suno.promptHint")}</p>
-
-      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-1.5">
-        <label className={LABEL_CLASS}>
-          {t("node.audioGen.model")}
-          <select
-            className={`${FIELD_CLASS} mt-0.5`}
-            value={readString(data.model)}
-            onChange={(event) => onChange({ model: event.target.value, audioKind: "music" })}
+    <div className="flex min-h-0 flex-1 flex-col gap-2">
+      {/* ---- 顶栏：模式 + 计费 ----
+          模式入口只有「上传音色」一处；默认文生歌曲，不需要任何素材。 */}
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        <div ref={modeMenuRef} className="relative">
+          <button
+            type="button"
+            className={`${PILL_CLASS} pr-2`}
+            disabled={savingAudio || !hasSourceModes}
+            title={
+              hasSourceModes
+                ? t("node.audioGen.suno.uploadVoiceHint")
+                : t("node.audioGen.suno.uploadVoiceUnsupported")
+            }
+            aria-haspopup="menu"
+            aria-expanded={modeMenuOpen}
+            onClick={() => setModeMenuOpen((current) => !current)}
           >
-            {models.map((model) => (
-              <option key={model.id} value={model.id}>
-                {model.displayName}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className={LABEL_CLASS}>
-          {t("node.audioGen.suno.operation")}
-          <select
-            className={`${FIELD_CLASS} mt-0.5`}
-            value={effectiveOperation}
-            onChange={(event) => onChange({ sunoOperation: event.target.value })}
-          >
-            {operationOptions.map((item) => (
-              <option key={item} value={item}>
-                {t(SUNO_OPERATION_LABEL_KEYS[item])}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-      <p className="text-[10px] leading-4 text-text-muted">{t(SUNO_OPERATION_HINT_KEYS[effectiveOperation])}</p>
-
-      {/* ---- 源 clip：后处理类操作（含 extend / cover）---- */}
-      {clipSource && (
-        <div className="space-y-1 rounded-lg border border-border-dark bg-bg-dark/55 p-2">
-          <div className="text-[10px] text-text-muted">
-            {clipSource === "cover_clip_id"
-              ? t("node.audioGen.suno.coverClip")
-              : clipSource === "continue_clip_id"
-                ? t("node.audioGen.suno.continueClip")
-                : t("node.audioGen.suno.sourceClip")}
-          </div>
-          {clipCandidates.length > 0 ? (
-            <select
-              className={FIELD_CLASS}
-              value={clipCandidates.some((candidate) => candidate.clipId === clipValue) ? clipValue : ""}
-              onChange={(event) => clipField && onChange({ [clipField]: event.target.value })}
-            >
-              <option value="">{t("node.audioGen.suno.pickFromUpstream")}</option>
-              {clipCandidates.map((candidate) => (
-                <option key={candidate.clipId} value={candidate.clipId}>
-                  {candidate.label}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <p className="text-[10px] leading-4 text-text-muted">{t("node.audioGen.suno.noUpstreamClip")}</p>
+            {savingAudio ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+            {t("node.audioGen.suno.uploadVoice")}
+            <ChevronDown className={`h-3 w-3 transition-transform ${modeMenuOpen ? "rotate-180" : ""}`} />
+          </button>
+          {modeMenuOpen && (
+            <div className="nodrag nowheel absolute left-0 top-[calc(100%+4px)] z-40 w-64 rounded-lg border border-[rgba(255,255,255,0.16)] bg-surface-dark p-1 shadow-xl">
+              <div className="px-2 py-1 text-[10px] text-text-muted">{t("node.audioGen.suno.modeMenuTitle")}</div>
+              {modeOptions.map((option) => {
+                const active = option.value === effectiveOperation;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    className={`flex w-full items-start gap-1.5 rounded px-2 py-1 text-left text-[11px] leading-4 transition-colors ${
+                      active ? "bg-accent/15 text-accent" : "text-text-dark hover:bg-white/5"
+                    }`}
+                    onClick={() => selectOperation(option.value)}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{option.label}</span>
+                      <span className="block text-[10px] leading-3 text-text-muted">{option.hint}</span>
+                    </span>
+                    {active ? <Check className="mt-0.5 h-3 w-3 shrink-0" /> : null}
+                  </button>
+                );
+              })}
+            </div>
           )}
-          {/* 手填覆盖：上游没连、或要用历史结果时走这里。 */}
-          <input
-            className={FIELD_CLASS}
-            value={clipValue}
-            placeholder={t("node.audioGen.suno.clipIdPlaceholder")}
-            onChange={(event) => clipField && onChange({ [clipField]: event.target.value })}
+        </div>
+
+        {/* 当前模式徽标 —— 不占交互，只回答「我现在在哪种模式上」。 */}
+        <span className={`${PILL_CLASS} border-dashed`} title={operationLabel}>
+          <Music2 className="h-3 w-3" />
+          {operationLabel}
+        </span>
+
+        <span
+          className="ml-auto flex items-center gap-1 whitespace-nowrap text-[10px] text-text-muted"
+          title={t("node.audioGen.suno.asyncHint")}
+        >
+          <span className="tabular-nums">
+            {t("node.audioGen.suno.expectedCost", { price: SUNO_MUSIC_UNIT_PRICE.toFixed(3) })}
+          </span>
+          <Info className="h-3 w-3" aria-hidden="true" />
+        </span>
+        {models.length > 1 && (
+          <PillSelect
+            label={t("node.audioGen.model")}
+            value={readString(data.model)}
+            onChange={(next) => onChange({ model: next, audioKind: "music" })}
+            options={models.map((model) => ({ value: model.id, label: model.displayName }))}
+            placement="down"
+            align="right"
           />
-          {clipSource === "continue_clip_id" && (
-            <label className={LABEL_CLASS}>
-              {t("node.audioGen.suno.continueAt")}
+        )}
+      </div>
+      <p className="shrink-0 text-[10px] leading-4 text-text-muted/90">{t(SUNO_OPERATION_HINT_KEYS[effectiveOperation])}</p>
+
+      {/* ---- 源音频（仅上传翻唱）---- */}
+      {needsAudioSource && (
+        <div className="flex shrink-0 flex-col gap-1">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              className={`${PILL_CLASS} ${coverAudioUrl ? PILL_ACTIVE_CLASS : ""}`}
+              disabled={savingAudio}
+              onClick={() => void chooseLocalAudio()}
+            >
+              {savingAudio ? (
+                <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" />
+              )}
+              {coverAudioUrl ? t("node.audioGen.suno.coverAudioReplace") : t("node.audioGen.suno.uploadLocalAudio")}
+            </button>
+            <span className="min-w-0 flex-1 truncate text-[10px] leading-4 text-text-muted/85">
+              {t("node.audioGen.suno.uploadVoiceHint")}
+            </span>
+          </div>
+          {coverAudioUrl ? (
+            <div className="flex items-center gap-1.5 rounded-md border border-border-dark bg-bg-dark/60 px-2 py-1">
+              <Music2 className="h-3 w-3 shrink-0 text-accent" />
+              <span className="min-w-0 flex-1 truncate text-[10px] text-text-dark" title={coverAudioUrl}>
+                {coverAudioLabel}
+              </span>
+              <button
+                type="button"
+                className="nodrag flex h-4 w-4 shrink-0 items-center justify-center rounded text-text-muted hover:bg-white/10 hover:text-text-dark"
+                title={t("node.audioGen.suno.coverAudioClear")}
+                aria-label={t("node.audioGen.suno.coverAudioClear")}
+                onClick={() => onChange({ sunoCoverAudioUrl: "" })}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ) : audioOptions.length > 0 ? (
+            <PillSelect
+              label={t("node.audioGen.suno.pickAudioFromUpstream")}
+              value=""
+              onChange={(next) => applyCoverAudio(next)}
+              options={audioOptions.map((candidate) => ({ value: candidate.source, label: candidate.label }))}
+              placement="down"
+            />
+          ) : null}
+        </div>
+      )}
+
+      {/* 本地文件在这里落地：Tauri 走系统对话框，浏览器模式退回 input。 */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="audio/*"
+        className="hidden"
+        onChange={(event) => void onFileInputChange(event)}
+      />
+
+      {/* ---- 主体（可滚动）---- */}
+      <div className="ui-scrollbar nodrag nowheel flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1.5">
+        {/* 源 clip：续写 / 翻唱 / 分离 / 出片 / 拼接 */}
+        {needsClipSource && (
+          <div className="shrink-0 rounded-md border border-border-dark bg-bg-dark/50 p-2">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="text-[10px] text-text-muted">
+                {spec.clipSource === "cover_clip_id"
+                  ? t("node.audioGen.suno.coverClip")
+                  : spec.clipSource === "continue_clip_id"
+                    ? t("node.audioGen.suno.continueClip")
+                    : t("node.audioGen.suno.sourceClip")}
+              </span>
+              {spec.multiTrack && (
+                <span className="text-[10px] text-text-muted/80">{t("node.audioGen.suno.multiTrackHint")}</span>
+              )}
+            </div>
+            {clipCandidates.length > 0 && (
+              <div className="mb-1">
+                <PillSelect
+                  value={clipCandidates.some((candidate) => candidate.clipId === clipValue) ? clipValue : ""}
+                  onChange={(next) => clipField && onChange({ [clipField]: next })}
+                  options={[
+                    { value: "", label: t("node.audioGen.suno.pickFromUpstream") },
+                    ...clipCandidates.map((candidate) => ({ value: candidate.clipId, label: candidate.label })),
+                  ]}
+                  placement="down"
+                />
+              </div>
+            )}
+            {/* 手填覆盖：上游没连、或要用历史结果时走这里。 */}
+            <input
+              className="nodrag h-7 w-full rounded border border-border-dark bg-bg-dark px-1.5 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
+              value={clipValue}
+              placeholder={t("node.audioGen.suno.clipIdPlaceholder")}
+              onChange={(event) => clipField && onChange({ [clipField]: event.target.value })}
+            />
+            {spec.clipSource === "continue_clip_id" && (
               <input
-                className={`${FIELD_CLASS} mt-0.5`}
+                className="nodrag mt-1 h-7 w-full rounded border border-border-dark bg-bg-dark px-1.5 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
                 value={continueAt}
                 inputMode="decimal"
                 placeholder={t("node.audioGen.suno.continueAtPlaceholder")}
                 onChange={(event) => onChange({ sunoContinueAt: event.target.value })}
               />
-            </label>
-          )}
-          {spec.multiTrack && (
-            <p className="text-[10px] leading-4 text-text-muted">{t("node.audioGen.suno.multiTrackHint")}</p>
-          )}
-        </div>
-      )}
-
-      {/* ---- 源音频：upload_cover（翻唱自己上传的音频）---- */}
-      {spec.audioUrlSource === "cover_audio_url" && (
-        <div className="space-y-1 rounded-lg border border-border-dark bg-bg-dark/55 p-2">
-          <div className="text-[10px] text-text-muted">{t("node.audioGen.suno.coverAudioUrl")}</div>
-          {audioOptions.length > 0 ? (
-            <select
-              className={FIELD_CLASS}
-              value={audioOptions.some((candidate) => candidate.source === coverAudioUrl) ? coverAudioUrl : ""}
-              onChange={(event) => audioUrlField && onChange({ [audioUrlField]: event.target.value })}
-            >
-              <option value="">{t("node.audioGen.suno.pickAudioFromUpstream")}</option>
-              {audioOptions.map((candidate) => (
-                <option key={candidate.source} value={candidate.source}>
-                  {candidate.label}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <p className="text-[10px] leading-4 text-text-muted">{t("node.audioGen.suno.noUpstreamAudio")}</p>
-          )}
-          {/* 手填：上游没连、或要用别处的公网音频时走这里。 */}
-          <input
-            className={FIELD_CLASS}
-            value={coverAudioUrl}
-            placeholder={t("node.audioGen.suno.coverAudioUrlPlaceholder")}
-            onChange={(event) => audioUrlField && onChange({ [audioUrlField]: event.target.value })}
-          />
-          <p className="text-[10px] leading-4 text-text-muted">{t("node.audioGen.suno.coverAudioUrlHint")}</p>
-          <p className="text-[10px] leading-4 text-text-muted/80">{t("node.audioGen.suno.uploadCoverProbeHint")}</p>
-        </div>
-      )}
-
-      {/* ---- 生成类操作（generate / extend / cover）---- */}
-      {spec.usesSongParams && (
-        <>
-          <div className="grid grid-cols-3 gap-1.5">
-            <label className={LABEL_CLASS}>
-              {t("node.audioGen.suno.version")}
-              <select
-                className={`${FIELD_CLASS} mt-0.5`}
-                value={version}
-                onChange={(event) => onChange({ sunoVersion: event.target.value })}
-              >
-                {SUNO_VERSIONS.map((item) => (
-                  <option key={item} value={item}>
-                    {t(SUNO_VERSION_LABEL_KEYS[item])}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className={LABEL_CLASS}>
-              {t("node.audioGen.suno.mode")}
-              <select
-                className={`${FIELD_CLASS} mt-0.5`}
-                value={mode}
-                onChange={(event) => onChange({ sunoMode: event.target.value })}
-              >
-                {SUNO_MODES.map((item) => (
-                  <option key={item} value={item}>
-                    {t(SUNO_MODE_LABEL_KEYS[item])}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className={LABEL_CLASS}>
-              {t("node.audioGen.suno.vocalGender")}
-              <select
-                className={`${FIELD_CLASS} mt-0.5 disabled:opacity-45`}
-                value={vocalGender}
-                // param_schema 原文: 「纯音乐模式无效」—— 器乐时不发这个字段, UI 也锁上。
-                disabled={mode !== "song"}
-                title={mode !== "song" ? t("node.audioGen.suno.vocalGenderSongOnly") : undefined}
-                onChange={(event) => onChange({ sunoVocalGender: event.target.value })}
-              >
-                {SUNO_VOCAL_GENDERS.map((item) => (
-                  <option key={item} value={item}>
-                    {t(SUNO_VOCAL_GENDER_LABEL_KEYS[item])}
-                  </option>
-                ))}
-              </select>
-            </label>
+            )}
+            {clipCandidates.length === 0 && (
+              <p className="mt-1 text-[10px] leading-4 text-text-muted/80">{t("node.audioGen.suno.noUpstreamClip")}</p>
+            )}
           </div>
+        )}
 
-          <label className={LABEL_CLASS}>
-            {t("node.audioGen.suno.style")}
-            <input
-              className={`${FIELD_CLASS} mt-0.5`}
-              value={style}
-              placeholder={t("node.audioGen.suno.stylePlaceholder")}
-              onChange={(event) => onChange({ sunoStyle: event.target.value })}
-            />
-          </label>
-          {/* 风格库：平时收起成一行, 点开铺 446 个词, 点一下加入/再点移除。 */}
-          <SunoTagPicker
-            labelKey="node.audioGen.suno.styleTagsOpen"
-            panelLabelKey="node.audioGen.suno.styleTagsPanel"
-            groups={SUNO_STYLE_TAG_GROUPS}
-            value={style}
-            onChange={(next) => onChange({ sunoStyle: next })}
-          />
-
-          <label className={LABEL_CLASS}>
-            {t("node.audioGen.suno.negativeTags")}
-            <input
-              className={`${FIELD_CLASS} mt-0.5`}
-              value={negativeTags}
-              placeholder={t("node.audioGen.suno.negativeTagsPlaceholder")}
-              onChange={(event) => onChange({ sunoNegativeTags: event.target.value })}
-            />
-          </label>
-          <SunoTagPicker
-            labelKey="node.audioGen.suno.negativeTagsOpen"
-            panelLabelKey="node.audioGen.suno.negativeTagsPanel"
-            groups={SUNO_NEGATIVE_TAG_GROUPS}
-            value={negativeTags}
-            onChange={(next) => onChange({ sunoNegativeTags: next })}
-            tone="negative"
-          />
-
-          <label className={LABEL_CLASS}>
-            {t("node.audioGen.suno.title")}
-            <input
-              className={`${FIELD_CLASS} mt-0.5`}
-              value={title}
-              placeholder={t("node.audioGen.suno.titlePlaceholder")}
-              onChange={(event) => onChange({ sunoTitle: event.target.value })}
-            />
-          </label>
-
-          <div className="rounded-lg border border-border-dark bg-bg-dark/55 p-2">
-            <div className="mb-1 flex items-center justify-between gap-1.5">
-              <span className="text-[10px] text-text-muted">{t("node.audioGen.suno.lyrics")}</span>
+        {/* 歌词 */}
+        <section className="flex min-h-[124px] flex-1 flex-col">
+          <div className="mb-1 flex shrink-0 items-center gap-1">
+            <span className="text-[11px] text-text-muted">{t("node.audioGen.suno.lyrics")}</span>
+            <div className="ml-auto flex items-center gap-0.5">
               <button
                 type="button"
-                className="nodrag flex h-6 items-center gap-1 rounded border border-border-dark px-1.5 text-[10px] text-text-muted hover:text-text-dark disabled:opacity-45"
-                disabled={!canWriteLyrics}
-                title={t("node.audioGen.suno.writeLyricsHint")}
-                onClick={onWriteLyrics}
+                className="nodrag flex h-5 w-5 items-center justify-center rounded text-text-muted hover:bg-white/10 hover:text-text-dark disabled:opacity-35"
+                disabled={!lyrics}
+                title={t("node.audioGen.suno.lyricsClear")}
+                aria-label={t("node.audioGen.suno.lyricsClear")}
+                onClick={() => onChange({ lyrics: "" })}
               >
-                {activeAction === "lyrics" ? (
-                  <LoaderCircle className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Wand2 className="h-3 w-3" />
-                )}
-                {t("node.audioGen.suno.writeLyrics")}
+                <Eraser className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                className="nodrag flex h-5 w-5 items-center justify-center rounded text-text-muted hover:bg-white/10 hover:text-text-dark"
+                title={lyricsExpanded ? t("node.audioGen.suno.collapse") : t("node.audioGen.suno.expand")}
+                aria-label={lyricsExpanded ? t("node.audioGen.suno.collapse") : t("node.audioGen.suno.expand")}
+                onClick={() => setLyricsExpanded((current) => !current)}
+              >
+                {lyricsExpanded ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
               </button>
             </div>
-            <textarea
-              className={`${TEXTAREA_CLASS} h-16`}
-              value={lyrics}
-              placeholder={t("node.audioGen.suno.lyricsPlaceholder")}
-              onChange={(event) => onChange({ lyrics: event.target.value })}
-            />
           </div>
-        </>
-      )}
+          <textarea
+            className={`${TEXTAREA_BOXED} ${lyricsExpanded ? "h-56" : "min-h-[96px] flex-1"}`}
+            value={lyrics}
+            placeholder={t("node.audioGen.suno.lyricsPlaceholder")}
+            onChange={(event) => onChange({ lyrics: event.target.value })}
+            onMouseDown={(event) => event.stopPropagation()}
+          />
+        </section>
 
-      <div className="flex items-center justify-between gap-1.5">
-        <span className="flex min-w-0 items-center gap-1 text-[10px] text-text-muted">
-          <Music2 className="h-3 w-3 shrink-0" />
-          <span className="truncate" title={t("node.audioGen.suno.asyncHint")}>
-            {t("node.audioGen.suno.pricePerCall", { price: SUNO_MUSIC_UNIT_PRICE })}
+        {/* 歌曲标题 */}
+        <label className="flex shrink-0 flex-col">
+          <span className="mb-1 block text-[11px] text-text-muted">{t("node.audioGen.suno.title")}</span>
+          <input
+            className="nodrag h-7 w-full rounded border border-border-dark bg-bg-dark/60 px-2 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70 focus:border-white/25"
+            value={title}
+            placeholder={t("node.audioGen.suno.titlePlaceholder")}
+            onChange={(event) => onChange({ sunoTitle: event.target.value })}
+          />
+        </label>
+
+        {/* 风格描述 —— 风格标签库就挂在这块下面：点标签＝在描述这首歌。
+            高度**不能**写死 min-h：标签库一展开（最多 40 行 chip）就会撑破这一块、
+            盖到下面的「排除风格」上。让它按内容撑开、由滚动区兜底才对。 */}
+        <section className="flex flex-1 flex-col">
+          <span className="mb-1 block shrink-0 text-[11px] text-text-muted">
+            {t("node.audioGen.suno.promptLabel")}
           </span>
-        </span>
-        <button
-          type="button"
-          className="nodrag flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-[11px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-45"
-          disabled={!canGenerate}
-          title={invalid ? t(`node.audioGen.suno.${invalid}`) : undefined}
-          onClick={onGenerate}
-        >
-          {activeAction === "generate" ? (
-            <LoaderCircle className="h-3 w-3 animate-spin" />
-          ) : (
-            <Sparkles className="h-3 w-3" />
-          )}
-          {t("node.audioGen.suno.generate")}
-        </button>
+          <div className="flex min-h-[88px] flex-1 flex-col rounded-md border border-border-dark bg-bg-dark/60 focus-within:border-white/25">
+            <textarea
+              className={`${TEXTAREA_BARE} min-h-[72px] flex-1`}
+              value={description}
+              placeholder={t("node.audioGen.suno.promptPlaceholder")}
+              title={t("node.audioGen.suno.promptHint")}
+              onChange={(event) => onDescriptionChange(event.target.value)}
+              onBlur={onDescriptionCommit}
+              onMouseDown={(event) => event.stopPropagation()}
+            />
+            <div className="shrink-0 border-t border-border-dark/70 p-1.5">
+              <TagChips
+                value={style}
+                onChange={(next) => onChange({ sunoStyle: next })}
+                emptyHint={t("node.audioGen.suno.styleTagsEmpty")}
+              />
+              <div className="mt-1">
+                <SunoTagPicker
+                  labelKey="node.audioGen.suno.styleTagsOpen"
+                  panelLabelKey="node.audioGen.suno.styleTagsPanel"
+                  groups={SUNO_STYLE_TAG_GROUPS}
+                  value={style}
+                  onChange={(next) => onChange({ sunoStyle: next })}
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 排除风格 —— 同一套逻辑：只有标签库与已选 chips, 不再单独开输入框。 */}
+        <section className="shrink-0">
+          <span className="mb-1 block text-[11px] text-text-muted">{t("node.audioGen.suno.negativeTags")}</span>
+          <div className="rounded-md border border-border-dark bg-bg-dark/60 p-1.5">
+            <TagChips
+              value={negativeTags}
+              onChange={(next) => onChange({ sunoNegativeTags: next })}
+              emptyHint={t("node.audioGen.suno.negativeTagsEmpty")}
+            />
+            <div className="mt-1">
+              <SunoTagPicker
+                labelKey="node.audioGen.suno.negativeTagsOpen"
+                panelLabelKey="node.audioGen.suno.negativeTagsPanel"
+                groups={SUNO_NEGATIVE_TAG_GROUPS}
+                value={negativeTags}
+                onChange={(next) => onChange({ sunoNegativeTags: next })}
+                tone="negative"
+              />
+            </div>
+          </div>
+        </section>
       </div>
 
-      {/* 出片操作产出的是 MP4, 不是音频 —— 说清楚, 免得用户以为播放器坏了。 */}
-      {spec.output === "video" && (
-        <p className="text-[10px] leading-4 text-text-muted">{t("node.audioGen.suno.videoOutputHint")}</p>
+      {/* ---- 参数栏 ---- */}
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-border-dark/70 pt-2">
+        <button
+          type="button"
+          className={`${PILL_CLASS} ${stablePriority ? PILL_ACTIVE_CLASS : ""}`}
+          title={t("node.audioGen.suno.stablePriorityHint")}
+          onClick={toggleStablePriority}
+        >
+          <ShieldCheck className="h-3.5 w-3.5" />
+          {t("node.audioGen.suno.stablePriority")}
+        </button>
+
+        {/* 歌手音色：persona_id 来自 operation=persona 的结果，只有 song + 有歌词才生效。 */}
+        <div ref={personaRef} className="relative">
+          <button
+            type="button"
+            className={`${PILL_CLASS} ${personaId ? PILL_ACTIVE_CLASS : ""}`}
+            title={t("node.audioGen.suno.personaHint")}
+            onClick={() => setPersonaOpen((current) => !current)}
+          >
+            <Music2 className="h-3.5 w-3.5" />
+            <span className="max-w-[110px] truncate">{personaLabel}</span>
+          </button>
+          {personaOpen && (
+            <div className="nodrag nowheel absolute bottom-[calc(100%+6px)] left-0 z-40 w-72 rounded-lg border border-[rgba(255,255,255,0.16)] bg-surface-dark p-2 shadow-xl">
+              <div className="mb-1 flex items-center justify-between">
+                <span className="text-[10px] text-text-muted">{t("node.audioGen.suno.persona")}</span>
+                {personaId && (
+                  <button
+                    type="button"
+                    className="nodrag flex h-5 items-center gap-1 rounded border border-border-dark px-1 text-[10px] text-text-muted hover:text-text-dark"
+                    onClick={() => onChange({ sunoPersonaId: "" })}
+                  >
+                    <X className="h-2.5 w-2.5" />
+                    {t("node.audioGen.suno.personaClear")}
+                  </button>
+                )}
+              </div>
+
+              {personas.length > 0 && (
+                <div className="ui-scrollbar nowheel mb-1 max-h-28 overflow-y-auto rounded border border-border-dark/70">
+                  {personas.map((persona) => (
+                    <div
+                      key={persona.id}
+                      className={`flex items-center gap-1 px-1.5 py-1 text-[11px] ${
+                        persona.id === personaId ? "bg-accent/15 text-accent" : "text-text-dark hover:bg-white/5"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        className="nodrag min-w-0 flex-1 truncate text-left"
+                        title={persona.id}
+                        onClick={() => onChange({ sunoPersonaId: persona.id })}
+                      >
+                        {persona.name}
+                      </button>
+                      <button
+                        type="button"
+                        className="nodrag flex h-4 w-4 shrink-0 items-center justify-center rounded text-text-muted hover:bg-white/10 hover:text-red-300"
+                        title={t("node.audioGen.suno.personaDelete")}
+                        aria-label={t("node.audioGen.suno.personaDelete")}
+                        onClick={() => onRemovePersona(persona.id)}
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <input
+                className="nodrag h-7 w-full rounded border border-border-dark bg-bg-dark px-2 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
+                value={personaId}
+                placeholder={t("node.audioGen.suno.personaPlaceholder")}
+                onChange={(event) => onChange({ sunoPersonaId: event.target.value })}
+                onMouseDown={(event) => event.stopPropagation()}
+              />
+
+              <div className="mt-2 border-t border-border-dark pt-2">
+                <div className="mb-1 text-[10px] text-text-muted">{t("node.audioGen.suno.personaCreate")}</div>
+                <div className="mb-1">
+                  <PillSelect
+                    value={personaSourceClipId}
+                    onChange={(next) => setPersonaClipDraft(next)}
+                    options={[
+                      { value: "", label: t("node.audioGen.suno.personaSourcePlaceholder") },
+                      ...clipCandidates.map((candidate) => ({ value: candidate.clipId, label: candidate.label })),
+                      ...(personaSourceClipId && !clipCandidates.some((item) => item.clipId === personaSourceClipId)
+                        ? [{ value: personaSourceClipId, label: personaSourceClipId }]
+                        : []),
+                    ]}
+                    placement="up"
+                  />
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    className="nodrag h-7 min-w-0 flex-1 rounded border border-border-dark bg-bg-dark px-2 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
+                    value={personaDraftName}
+                    maxLength={SUNO_PERSONA_NAME_MAX}
+                    placeholder={t("node.audioGen.suno.personaNamePlaceholder")}
+                    onChange={(event) => setPersonaDraftName(event.target.value)}
+                    onMouseDown={(event) => event.stopPropagation()}
+                  />
+                  <button
+                    type="button"
+                    className="nodrag flex h-7 shrink-0 items-center gap-1 rounded bg-accent px-2 text-[10px] font-medium text-white disabled:opacity-45"
+                    disabled={activeAction === "persona" || !personaDraftName.trim() || !personaSourceClipId}
+                    title={t("node.audioGen.suno.personaSaveHint")}
+                    onClick={() => onSavePersona({ name: personaDraftName, clipId: personaSourceClipId })}
+                  >
+                    {activeAction === "persona" ? (
+                      <LoaderCircle className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    {t("node.audioGen.suno.personaSave")}
+                  </button>
+                </div>
+                <p className="mt-1 text-[10px] leading-4 text-text-muted/90">
+                  {t("node.audioGen.suno.personaHint")}
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {renderParam(
+          "node.audioGen.suno.version",
+          version,
+          SUNO_VERSIONS.map((item) => ({ value: item, label: t(SUNO_VERSION_LABEL_KEYS[item]) })),
+          (next) => onChange({ sunoVersion: next, sunoStablePriority: next === SUNO_STABLE_VERSION }),
+        )}
+        {renderParam(
+          "node.audioGen.suno.sampleRate",
+          sampleRate,
+          SUNO_SAMPLE_RATES.map((item) => ({ value: item, label: t(SUNO_SAMPLE_RATE_LABEL_KEYS[item]) })),
+          (next) => onChange({ sunoSampleRate: next }),
+        )}
+        {renderParam(
+          "node.audioGen.suno.bitrate",
+          bitrate,
+          SUNO_BITRATES.map((item) => ({ value: item, label: `${Math.round(Number(item) / 1000)} kbps` })),
+          (next) => onChange({ sunoBitrate: next }),
+        )}
+        {renderParam(
+          "node.audioGen.suno.mode",
+          mode,
+          SUNO_MODES.map((item) => ({ value: item, label: t(SUNO_MODE_LABEL_KEYS[item]) })),
+          (next) => onChange({ sunoMode: next }),
+        )}
+        {renderParam(
+          "node.audioGen.suno.duration",
+          durationValue,
+          [
+            { value: "", label: t("node.audioGen.suno.durationAuto") },
+            ...SUNO_DURATION_PRESETS.map((seconds) => ({ value: String(seconds), label: `${seconds}s` })),
+          ],
+          (next) => onChange({ sunoDurationSeconds: next === "" ? null : Number(next) }),
+          {
+            disabled: effectiveOperation !== "generate",
+            title:
+              effectiveOperation !== "generate"
+                ? t("node.audioGen.suno.durationGenerateOnly")
+                : t("node.audioGen.suno.durationHint", { min: SUNO_DURATION_MIN, max: SUNO_DURATION_MAX }),
+          },
+        )}
+        {renderParam(
+          "node.audioGen.suno.vocalGender",
+          vocalGender,
+          SUNO_VOCAL_GENDERS.map((item) => ({ value: item, label: t(SUNO_VOCAL_GENDER_LABEL_KEYS[item]) })),
+          (next) => onChange({ sunoVocalGender: next }),
+          {
+            disabled: mode !== "song",
+            title: mode !== "song" ? t("node.audioGen.suno.vocalGenderSongOnly") : undefined,
+          },
+        )}
+
+        <div className="ml-auto flex items-center gap-1.5">
+          <button
+            type="button"
+            className={`${PILL_CLASS} disabled:opacity-45`}
+            disabled={!canWriteLyrics}
+            title={t("node.audioGen.suno.writeLyricsHint")}
+            onClick={onWriteLyrics}
+          >
+            {activeAction === "lyrics" ? (
+              <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Wand2 className="h-3.5 w-3.5" />
+            )}
+            {t("node.audioGen.suno.writeLyrics")}
+          </button>
+          <button
+            type="button"
+            className="nodrag flex h-7 items-center gap-1.5 rounded-full bg-accent px-3 text-[11px] font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-45"
+            disabled={!canGenerate}
+            title={invalid ? t(SUNO_VALIDATION_MESSAGE_KEYS[invalid] ?? invalid) : undefined}
+            onClick={onGenerate}
+          >
+            {activeAction === "generate" ? (
+              <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5" />
+            )}
+            {t("node.audioGen.suno.generate")}
+          </button>
+        </div>
+      </div>
+
+      {/* 提示行：参数问题优先于操作说明，避免两行灰字抢位置。 */}
+      {durationInvalid && effectiveOperation === "generate" && (
+        <p className="shrink-0 text-[10px] leading-4 text-amber-400/90">
+          {t("node.audioGen.suno.durationOutOfRange")}
+        </p>
       )}
-      {invalid && <p className="text-[10px] leading-4 text-text-muted">{t(`node.audioGen.suno.${invalid}`)}</p>}
+      {invalid && !durationInvalid && (
+        <p className="shrink-0 text-[10px] leading-4 text-text-muted">
+          {t(SUNO_VALIDATION_MESSAGE_KEYS[invalid] ?? invalid)}
+        </p>
+      )}
+      {spec.output === "video" && (
+        <p className="shrink-0 text-[10px] leading-4 text-text-muted">{t("node.audioGen.suno.videoOutputHint")}</p>
+      )}
 
       {message && (
         <div
-          className={`flex items-start gap-1 rounded border px-1.5 py-1 text-[10px] leading-4 ${
+          className={`flex shrink-0 items-start gap-1 rounded border px-1.5 py-1 text-[10px] leading-4 ${
             message.tone === "error"
               ? "border-red-500/30 bg-red-500/10 text-red-300"
               : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"

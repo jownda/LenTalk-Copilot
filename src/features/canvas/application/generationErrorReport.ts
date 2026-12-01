@@ -1,5 +1,5 @@
 export interface GenerationDebugContext {
-  sourceType: 'imageEdit' | 'storyboardGen' | 'videoGen' | 'audioGen' | 'unknown';
+  sourceType: 'imageEdit' | 'storyboardGen' | 'videoGen' | 'audioGen' | 'musicGen' | 'unknown';
   providerId?: string;
   requestModel?: string;
   requestSize?: string;

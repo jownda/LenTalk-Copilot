@@ -16,6 +16,8 @@
  * 家族与节点布局的映射见 `resolveAudioFamilyLayout`。
  */
 
+import type { AudioModelDefinition } from "./types";
+
 export type AudioModelFamily =
   "minimax" | "indextts" | "openai" | "gemini" | "doubao" | "elevenlabs" | "suno" | "mureka" | "other";
 
@@ -129,4 +131,31 @@ export function resolveAudioFamilyLayout(family: AudioModelFamily): AudioFamilyL
  */
 export function isMmxFamilyMember(family: AudioModelFamily): boolean {
   return family === "minimax";
+}
+
+/**
+ * 「AI 音乐」节点专用的模型判定 —— 即走 Suno 协议的音乐模型(知鸟 `music`、
+ * RunningHub 的 suno 应用)。
+ *
+ * 分工是**按协议**而不是按家族名: 家族名只用于界面分组, 而 `music-2.6` 这类模型
+ * 名字里带 `music`、家族判定会落进 `suno`, 实际走的却是「歌词 + 时长」的通用协议。
+ * 用它来区分「渲染哪套表单」, 而不是「归哪个节点」—— 后者见 `isMusicKindModel`。
+ */
+export function isMusicNodeModel(model: AudioModelDefinition): boolean {
+  return model.musicProtocol === "suno";
+}
+
+/**
+ * 是不是**音乐**模型(不管哪家协议)。
+ *
+ * 这是「AI 音乐 ↔ AI 音频」两个节点的分界线: 所有音乐模型(知鸟 Suno、字子动画
+ * `music-2.6`、RunningHub 的 suno 应用、即梦 `seed_music`)都归 AI 音乐, 剩下的
+ * 语音/音效归 AI 音频。
+ *
+ * 按 `audioKind` 而不是按家族名分, 是因为家族名把「所有名字里带 music 的模型」都
+ * 算成 `suno` —— 若按家族切, AI 音频里会留下一个名为「Suno 音乐」、内容却是字子动画
+ * 的分组, 正好是这次要拆掉的东西。
+ */
+export function isMusicKindModel(model: AudioModelDefinition): boolean {
+  return model.audioKind === "music";
 }

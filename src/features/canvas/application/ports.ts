@@ -153,6 +153,14 @@ export interface SunoMusicPayload {
    * `commands/ai.ts` 的事；网关只搬运，不该在这里做上传。
    */
   coverAudioUrl?: string;
+  /** 输出采样率（44100 / 48000）。部分渠道忽略，不支持的渠道按各自默认输出。 */
+  sampleRate?: string;
+  /** 输出码率（128000 / 192000 / 256000）。同上。 */
+  bitrate?: string;
+  /** 目标时长（秒，10–360）。仅 `generate` 有效；`null` = 自动。 */
+  durationSeconds?: number | null;
+  /** 歌手音色（`operation=persona` 产出的 persona_id）。仅 song 模式 + 有歌词时可用。 */
+  personaId?: string;
 }
 
 export interface GenerateAudioPayload {
@@ -241,6 +249,20 @@ export interface GenerateAudioAssetResultPayload {
  * 单独一个入口而不是塞进 `generateAudio`: 后者返回的是媒体路径, 而它返回文本。
  * 混在一起会让「生成音频」按钮在写词页上发一个产出完全不同的请求。
  */
+/**
+ * 「存为歌手音色」的载荷。
+ *
+ * 只吃一条**已生成的 clip**（平台要求 `clip_id`）+ 一个名字，产出 `persona_id`。
+ * 与 `generateAudioLyrics` 一样是文本类产出，不走 `generateAudio`。
+ */
+export interface GenerateAudioPersonaPayload {
+  clipId: string;
+  /** 音色名（1–50 字符，平台约束）。 */
+  name: string;
+  model: string;
+  extraParams?: Record<string, unknown>;
+}
+
 export interface GenerateAudioLyricsPayload {
   /** 歌曲主题 / 描述（必填）。 */
   prompt: string;
@@ -333,6 +355,8 @@ export interface AiGateway {
   generateAudioAsset: (payload: GenerateAudioAssetPayload) => Promise<GenerateAudioAssetResultPayload>;
   /** 按主题生成歌词文本(知鸟 Suno `operation=lyrics`)。产出文本, 不是音频。 */
   generateAudioLyrics: (payload: GenerateAudioLyricsPayload) => Promise<string>;
+  /** 把一首曲子的人声存成歌手音色(知鸟 Suno `operation=persona`)。返回 persona_id。 */
+  generateAudioPersona: (payload: GenerateAudioPersonaPayload) => Promise<string>;
 }
 
 export interface ImageSplitGateway {

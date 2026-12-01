@@ -19,6 +19,7 @@ import {
   SUNO_INVOKE_PATH,
   SUNO_MEDIA_OPERATIONS,
   SUNO_OPERATION_SPECS,
+  extractSunoPersonaId,
   sunoAudioUrlNodeField,
   sunoDryRunCarriesSource,
   validateSunoMusicInput,
@@ -168,6 +169,60 @@ describe("buildSunoInvokeBody", () => {
     expect(body.params.vocal_gender).toBe("auto");
   });
 
+  /**
+   * 输出规格三项 + 歌手音色 —— 都是 `param_schema` 里真实存在的字段
+   * （`sample_rate` / `bitrate` / `duration` / `persona_id`），2026-12 随音乐台改版接入。
+   */
+  it("采样率与码率进 params, 非法值退回默认而不是把脏值发出去", () => {
+    const body = buildSunoInvokeBody("music", {
+      operation: "generate",
+      prompt: "古风",
+      sampleRate: "48000",
+      bitrate: "192000",
+    });
+    expect(body.params.sample_rate).toBe("48000");
+    expect(body.params.bitrate).toBe("192000");
+
+    const dirty = buildSunoInvokeBody("music", {
+      operation: "generate",
+      prompt: "古风",
+      sampleRate: "96000",
+      bitrate: "999",
+    });
+    expect(dirty.params.sample_rate).toBe("48000");
+    expect(dirty.params.bitrate).toBe("256000");
+  });
+
+  it("目标时长只在 generate 下发给平台 —— 别的操作发了也被忽略", () => {
+    expect(
+      buildSunoInvokeBody("music", { operation: "generate", prompt: "古风", durationSeconds: "90" }).params.duration,
+    ).toBe(90);
+    // 「自动」= null / 缺省 = 不发这个键。
+    expect(buildSunoInvokeBody("music", { operation: "generate", prompt: "古风" }).params).not.toHaveProperty("duration");
+    expect(
+      buildSunoInvokeBody("music", { operation: "extend", continueClipId: "clip-1", durationSeconds: 90 }).params,
+    ).not.toHaveProperty("duration");
+  });
+
+  it("歌手音色只在歌曲模式下发 persona_id(纯音乐时人声不存在)", () => {
+    const song = buildSunoInvokeBody("music", {
+      operation: "generate",
+      prompt: "古风",
+      mode: "song",
+      lyrics: "山高水长",
+      personaId: "persona-abc",
+    });
+    expect(song.params.persona_id).toBe("persona-abc");
+
+    const instrumental = buildSunoInvokeBody("music", {
+      operation: "generate",
+      prompt: "古风",
+      mode: "instrumental",
+      personaId: "persona-abc",
+    });
+    expect(instrumental.params).not.toHaveProperty("persona_id");
+  });
+
   it("stems: 只带 clip_id, 不带生成类字段", () => {
     const body = buildSunoInvokeBody("music", {
       operation: "stems",
@@ -228,6 +283,52 @@ describe("buildSunoInvokeBody", () => {
   });
 });
 
+/**
+ * `operation=persona`（存为歌手音色）—— 和 `lyrics` 一样是「产出文本」的操作。
+ *
+ * 它必须留在 `SUNO_MEDIA_OPERATIONS` 之外：混进生成下拉里，「生成」按钮就会在一条
+ * 只回 persona_id 的操作上等媒体文件，最后报「任务完成但没有产出文件」。
+ */
+describe("persona（存为歌手音色）", () => {
+  it("吃 clip_id、产出文本、不进生成下拉", () => {
+    expect(SUNO_OPERATION_SPECS.persona.clipSource).toBe("clip_id");
+    expect(SUNO_OPERATION_SPECS.persona.output).toBe("text");
+    expect(SUNO_MEDIA_OPERATIONS).not.toContain("persona");
+  });
+
+  it("请求体带 persona_name", () => {
+    const body = buildSunoInvokeBody("music", {
+      operation: "persona",
+      clipId: "clip-1",
+      personaName: "  我的男声  ",
+    });
+    expect(body.operation).toBe("persona");
+    expect(body.params.clip_id).toBe("clip-1");
+    expect(body.params.persona_name).toBe("我的男声");
+    // 文本类操作不吃歌曲参数，别把 version/mode 塞进去。
+    expect(body.params).not.toHaveProperty("version");
+  });
+
+  it("名字必填、超长就地拦住（平台 1–50 字符）", () => {
+    expect(validateSunoMusicInput({ operation: "persona", clipId: "clip-1" })).toBe("needPersonaName");
+    expect(
+      validateSunoMusicInput({ operation: "persona", clipId: "clip-1", personaName: "x".repeat(51) }),
+    ).toBe("personaNameTooLong");
+    expect(validateSunoMusicInput({ operation: "persona", clipId: "clip-1", personaName: "我的男声" })).toBeNull();
+    expect(validateSunoMusicInput({ operation: "persona", personaName: "我的男声" })).toBe("needClipId");
+  });
+
+  it("从 texts[0] 里取 persona_id，不把说明文字当成 ID", () => {
+    expect(extractSunoPersonaId({ texts: ["persona_abc123"] })).toBe("persona_abc123");
+    expect(extractSunoPersonaId({ data: { result: { texts: ["abc"] } } })).toBe("abc");
+    expect(extractSunoPersonaId({ persona_id: "p-1" })).toBe("p-1");
+    // 带空格 / 是 URL 的字符串不是 ID。
+    expect(extractSunoPersonaId({ texts: ["任务已提交，请稍候"] })).toBeNull();
+    expect(extractSunoPersonaId({ texts: ["https://cdn.example.com/a.mp3"] })).toBeNull();
+    expect(extractSunoPersonaId(null)).toBeNull();
+  });
+});
+
 describe("validateSunoMusicInput", () => {
   it("生成需要主题", () => {
     expect(validateSunoMusicInput({ operation: "generate" })).toBe("needPrompt");
@@ -269,6 +370,43 @@ describe("validateSunoMusicInput", () => {
     ).toBeNull();
   });
 
+  it("时长越界就地拦住(平台对越界值是忽略+回执, 用户看不出问题)", () => {
+    expect(
+      validateSunoMusicInput({ operation: "generate", prompt: "古风", durationSeconds: "5" }),
+    ).toBe("durationOutOfRange");
+    expect(
+      validateSunoMusicInput({ operation: "generate", prompt: "古风", durationSeconds: "400" }),
+    ).toBe("durationOutOfRange");
+    expect(
+      validateSunoMusicInput({ operation: "generate", prompt: "古风", durationSeconds: "120" }),
+    ).toBeNull();
+    // 「自动」= 空, 不算非法。
+    expect(validateSunoMusicInput({ operation: "generate", prompt: "古风", durationSeconds: null })).toBeNull();
+  });
+
+  it("歌手音色: 纯音乐或没歌词都会被平台拒 —— 客户端先拦", () => {
+    expect(
+      validateSunoMusicInput({
+        operation: "generate",
+        prompt: "古风",
+        mode: "instrumental",
+        personaId: "persona-abc",
+      }),
+    ).toBe("personaNeedsSong");
+    expect(
+      validateSunoMusicInput({ operation: "generate", prompt: "古风", mode: "song", personaId: "persona-abc" }),
+    ).toBe("personaNeedsLyrics");
+    expect(
+      validateSunoMusicInput({
+        operation: "generate",
+        prompt: "古风",
+        mode: "song",
+        lyrics: "山高水长",
+        personaId: "persona-abc",
+      }),
+    ).toBeNull();
+  });
+
   it("每种失败都有中文兜底文案", () => {
     for (const key of [
       "needClipId",
@@ -277,6 +415,9 @@ describe("validateSunoMusicInput", () => {
       "needCoverAudioUrl",
       "needCoverLyrics",
       "needPrompt",
+      "durationOutOfRange",
+      "personaNeedsSong",
+      "personaNeedsLyrics",
     ]) {
       expect(describeSunoValidation(key)).not.toBe(key);
     }
