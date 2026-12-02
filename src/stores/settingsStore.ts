@@ -187,6 +187,13 @@ export function isVideoGenerationModelName(model: string): boolean {
     // happyhorse / omni-flash 在知鸟 AI 的清单里是视频模型，名字里既没有 video
     // 也没有 t2v（happyhorse-1-0、omni-flash-1-1），只能显式列出。
     /(?:^|[-_.])happyhorse(?:[-_.]|\d|$)/,
+    // 知鸟 AI 上架的 MAGI-2（`magi-2` / `magi-2-special`）。
+    // 平台的 `/v1/models` 把它标成 `category: chat` / `capabilities: ["text"]`，
+    // 名字里也没有 video/t2v 这类标记 —— 只按元数据或旧标记，它会被分进对话桶，
+    // 「拉取模型 → 视频」永远拉不到（用户实报）。估价接口按「次」报 ¥3.57、平台网页
+    // 把它当视频卖，所以这里显式列进视频族；若之后平台补了 `magi-image`，上面的
+    // 图片标记会先把它挡在视频之外。
+    /(?:^|[-_.])magi(?:[-_.]|\d|$)/,
     // omni 家族（omni-flash-1-1 / omni_flash-10s / omni-1.1）用的是下划线或纯型号，
     // 早先只写了 `omni-flash` 这一种拼法，`omni_flash-10s` 因此漏到图片桶里。
     // ⚠️ 不能写成裸 `omni`：字子动画的 `Omni-Nano*` 是 nano-banana 出图，

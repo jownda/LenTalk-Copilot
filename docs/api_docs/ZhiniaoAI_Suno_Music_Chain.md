@@ -216,7 +216,33 @@ POST {base}/api/v1/model-runtime/dry-run     ← 同一个信封, 返回 wire.bo
 `sunoDryRunCarriesSource`）；不含则**不提交**，直接报出「平台渠道未透传源音频」。
 dry-run 本身失败也拦（付费操作，没有证据就不替平台担保）。
 
-平台修好渠道映射后，这个守卫会自动放行，不需要改代码。
+### 🔴 2026-12-02 修正：dry-run 的预览被打码了
+
+实测（同一天两次 ¥0 调用，`operation=upload_cover` 与 `operation=import`）发现平台改了回执：
+
+```jsonc
+// wire 里字段名被换掉、URL 变占位符
+{"vendor":"APM","channel_id":"music@APM:default","url":"https://<upstream>/<upstream-native-api>",
+ "body":"{\"prompt\":\"la la\",\"upstream_field_1\":true,\"version\":\"v6\"}"}
+// 且回执自带一句：
+// reference_prep_skipped: true
+// reference_prep_note: 「参考素材送厂前收口 … 在 dry-run 中**未执行** …
+//                        不要用 dry-run 判断参考素材自适应是否生效。」
+```
+
+也就是说：**`wire` 里再也搜不到源音频了，不管平台到底传没传**。旧的布尔守卫会因此
+把所有上传翻唱都判成「渠道丢了源」—— 拦的是正常提交，不是问题提交。
+
+守卫改成三态（`sunoDryRunSourceVerdict`）：
+
+| 判定 | 依据 | 行为 |
+|---|---|---|
+| `carried` | wire 可读且搜得到源 | 放行 |
+| `missing` | wire 可读且确实没有源 | 拦下，不提交 |
+| `unknown` | 预览被打码（`upstream_field_N` / `<upstream>` 占位） | **放行**并打一条 warn |
+
+判定函数 `isSunoDryRunRedacted` 认的就是上面两个打码特征。平台哪天把预览改回真实
+请求体，`carried` / `missing` 这条路会自动重新生效，不需要再改代码。
 
 ## 6. 实现映射
 

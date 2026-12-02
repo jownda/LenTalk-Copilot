@@ -112,6 +112,27 @@ export interface RunRunningHubWorkflowPayload {
 }
 
 /** 拉取工作流 JSON：只需要渠道 + 工作流 ID。 */
+/**
+ * 「AI 应用」的执行载荷。
+ *
+ * 与工作流载荷的区别是只带 `appId`，不带 workflow JSON —— 平台按 webappId 执行，
+ * 参数仍然是节点粒度（`nodeId + fieldName + fieldValue`）。
+ */
+export interface RunRunningHubAppPayload {
+  model: string;
+  /** 平台 webappId。 */
+  appId: string;
+  nodeInfoList: Array<{
+    nodeId: string;
+    fieldName: string;
+    fieldValue: string;
+    /** 素材项：本地路径会先换成平台公网 URL 再提交。 */
+    mediaKind?: 'image' | 'video' | 'audio';
+  }>;
+  outputKind?: 'image' | 'video' | 'audio';
+  extraParams?: Record<string, unknown>;
+}
+
 export interface InspectRunningHubWorkflowPayload {
   model: string;
   workflowId: string;
@@ -161,6 +182,13 @@ export interface SunoMusicPayload {
   durationSeconds?: number | null;
   /** 歌手音色（`operation=persona` 产出的 persona_id）。仅 song 模式 + 有歌词时可用。 */
   personaId?: string;
+  /** `operation=sample` / `replace_section` 的起止秒数。 */
+  startS?: string;
+  endS?: string;
+  /** `operation=replace_section` 替换段的新歌词。 */
+  infillLyrics?: string;
+  /** `operation=mashup` 的第二首 clip。 */
+  secondClipId?: string;
 }
 
 export interface GenerateAudioPayload {
@@ -348,9 +376,15 @@ export interface AiGateway {
   characterSwapVideo: (payload: CharacterSwapVideoPayload) => Promise<string>;
   /** RunningHub 工作流：按 nodeInfoList 提交后端已发布的 ComfyUI 工作流。 */
   runRunningHubWorkflow: (payload: RunRunningHubWorkflowPayload) => Promise<string>;
+  /** 执行一个 RunningHub「AI 应用」（webappId），返回已落到本地的产物路径。 */
+  runRunningHubApp: (payload: RunRunningHubAppPayload) => Promise<string>;
   /** 拉取工作流的 API 格式 JSON（填 ID 自动生成参数表单用）。 */
   inspectRunningHubWorkflow: (payload: InspectRunningHubWorkflowPayload) => Promise<string>;
-  generateAudio: (payload: GenerateAudioPayload) => Promise<string>;
+  /**
+   * 音频生成。返回**一组**路径：Suno 的「生成」一次出两首，其余链路只有一条。
+   * 调用方按数组处理，不要假设只有第一个。
+   */
+  generateAudio: (payload: GenerateAudioPayload) => Promise<string[]>;
   /** 创建音色资产(音色克隆 / 音色设计)。产出 voice_id, 不是音频。 */
   generateAudioAsset: (payload: GenerateAudioAssetPayload) => Promise<GenerateAudioAssetResultPayload>;
   /** 按主题生成歌词文本(知鸟 Suno `operation=lyrics`)。产出文本, 不是音频。 */

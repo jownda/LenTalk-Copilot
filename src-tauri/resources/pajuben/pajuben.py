@@ -1044,6 +1044,137 @@ def stitch_segments(parts, ep):
 
 
 
+SCENE_HEADER_RE = re.compile(r"^\s*\d+\s*[-－]\s*\d+\s*场")
+SCENE_TOTAL_RE = re.compile(r"(总时长\s*[：:]\s*)(\d+(?:\.\d+)?)(\s*秒)")
+TIMECODE_RE = re.compile(r"【\s*(\d{1,2}(?:\s*[:：]\s*\d{1,2}){1,2})\s*】")
+
+
+def timecode_seconds(raw):
+    """`MM:SS` / `HH:MM:SS` → 秒；解析不了返回 None。"""
+    parts = [item for item in re.split(r"[:：]", (raw or "").strip()) if item.strip()]
+    try:
+        nums = [int(item) for item in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return None
+
+
+def normalize_scene_durations(text, duration):
+    """让各场「总时长」加起来等于视频的真实时长。
+
+    ## 为什么要在后处理里改
+
+    提示词只要求模型「按场写一个总时长」，模型是估的：它数的是自己写了几条△、
+    每条大概几秒，而不是真去累加时间码。于是同一份稿子里，场次总时长之和
+    经常和视频实际时长差十几秒，用户拿剧本去配音/剪辑就对不上。
+
+    ## 凭什么改
+
+    △ 的时间码是**证据**（只能抄给定帧标签上的秒数），可信；场次总时长是**估算**。
+    所以以时间码为准重算每场跨度：第 i 场从本场首个△开始，到下一场首个△为止，
+    最后一场算到片尾。再把总和按真实时长归一（只有时间码缺失时才退回模型自己的数字）。
+
+    ## 边界
+
+    - 没有场次行 / 没有任何「总时长：N秒」/ 时长未知 → 原样返回
+    - 每场至少 1 秒；四舍五入产生的差额补给跨度最大的那一场
+    - 只改数字，行尾的剪辑方式（` 一镜到底` 之类）原样保留
+    """
+    target = int(round(duration or 0))
+    if target <= 0 or not text:
+        return text
+
+    lines = text.splitlines()
+    headers = [i for i, line in enumerate(lines) if SCENE_HEADER_RE.match(line)]
+    if not headers:
+        return text
+
+    blocks = []
+    for index, start in enumerate(headers):
+        end = headers[index + 1] if index + 1 < len(headers) else len(lines)
+        total_line = None
+        total_value = None
+        first_ts = None
+        for line_no in range(start, end):
+            if total_line is None:
+                match = SCENE_TOTAL_RE.search(lines[line_no])
+                if match:
+                    total_line = line_no
+                    total_value = float(match.group(2))
+            if first_ts is None:
+                match = TIMECODE_RE.search(lines[line_no])
+                if match:
+                    first_ts = timecode_seconds(match.group(1))
+        blocks.append({"total_line": total_line, "total": total_value, "first_ts": first_ts})
+
+    usable = [b for b in blocks if b["total_line"] is not None]
+    if not usable:
+        return text
+
+    # 第一场从片头算起：片头那几秒也是它的时间。
+    for block in usable:
+        if block is usable[0] and block["first_ts"] is not None:
+            block["first_ts"] = 0
+
+    weights = []
+    for index, block in enumerate(usable):
+        nxt = usable[index + 1]["first_ts"] if index + 1 < len(usable) else target
+        cur = block["first_ts"]
+        if cur is not None and nxt is not None and nxt > cur:
+            weights.append(float(nxt - cur))
+        else:
+            weights.append(max(1.0, float(block["total"] or 1)))
+
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        return text
+    scale = target / total_weight
+    values = [max(1, int(round(weight * scale))) for weight in weights]
+
+    diff = target - sum(values)
+    if diff:
+        # 差额补/扣在跨度最大的那场，避免每场都被 ±1 弄得和跨度不符。
+        longest = max(range(len(values)), key=lambda i: weights[i])
+        if values[longest] + diff >= 1:
+            values[longest] += diff
+        else:
+            values[longest] = 1
+            diff = target - sum(values)
+            order = sorted(range(len(values)), key=lambda i: weights[i], reverse=True)
+            cursor = 0
+            while diff and order:
+                index = order[cursor % len(order)]
+                if diff > 0:
+                    values[index] += 1
+                    diff -= 1
+                elif values[index] > 1:
+                    values[index] -= 1
+                    diff += 1
+                cursor += 1
+                if cursor > 10000:
+                    break
+
+    changed = False
+    for block, value in zip(usable, values):
+        line_no = block["total_line"]
+        match = SCENE_TOTAL_RE.search(lines[line_no])
+        if not match:
+            continue
+        if int(round(float(match.group(2)))) == value:
+            continue
+        lines[line_no] = f"{lines[line_no][:match.start(2)]}{value}{lines[line_no][match.end(2):]}"
+        changed = True
+
+    if not changed:
+        return text
+    log(f"  ↺ 场次总时长按真实时长校正：合计 {sum(values)}s（视频 {target}s）")
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
 def process_video(S, video, ep, known_roles):
     """扒一集，返回剧本文本。S 是配置字典。长视频自动分段扒取再拼接。"""
     duration = probe_duration(video)
@@ -1112,7 +1243,8 @@ def process_video(S, video, ep, known_roles):
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
     ep_progress(ep, 98, "整理输出…")
-    return stitch_segments(parts, ep)
+    # 场次总时长是模型估的、时间码是抄帧标签的：以时间码为准把总时长校到真实时长。
+    return normalize_scene_durations(stitch_segments(parts, ep), duration)
 
 
 MAX_SCRIPT_CONTINUATIONS = 3
@@ -1345,7 +1477,8 @@ def run_dual_fallback(S, video, ep, out_dir, roles_file, overwrite=False):
         result = f.read()
     if not result.strip():
         raise RuntimeError("双模型返回空结果：请检查视觉模型是否能正常读图")
-    return result
+    # 双模型也是估总时长：读回来时按真实时长再校一遍（旧缓存一并受益）。
+    return normalize_scene_durations(result, probe_duration(video))
 
 
 def collect_episodes(folder):
@@ -1418,11 +1551,13 @@ def run_batch(S, folder, seed_n, overwrite, do_verify, ep_from=None, ep_to=None,
     def out_path_for(ep):
         return os.path.join(out_dir, f"第{ep}集.txt")
 
-    def normalize_existing(ep):
+    def normalize_existing(ep, video):
         path = out_path_for(ep)
         with open(path, encoding="utf-8") as f:
             old = f.read()
         updated = normalize_script(old, ep, canonical_roles)
+        # 老稿的「总时长」是模型估的：顺手按视频真实时长校一遍，不用重新扒。
+        updated = normalize_scene_durations(updated, probe_duration(video))
         if updated != old:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(updated)
@@ -1457,7 +1592,7 @@ def run_batch(S, folder, seed_n, overwrite, do_verify, ep_from=None, ep_to=None,
     log(f"\n=== 阶段一：种子集建主角色表（前 {len(seeds)} 集）===")
     for ep, video in seeds:
         if output_ok(out_path_for(ep), overwrite):
-            merge_master(master, parse_roles(normalize_existing(ep)))
+            merge_master(master, parse_roles(normalize_existing(ep, video)))
             save_master(master_path, master)
             log(f"  第{ep}集 已扒过，跳过（角色并入主表，累计 {len(master)} 人）")
             bump()
@@ -1480,7 +1615,7 @@ def run_batch(S, folder, seed_n, overwrite, do_verify, ep_from=None, ep_to=None,
     todo = []
     for ep, video in rest:
         if output_ok(out_path_for(ep), overwrite):
-            normalize_existing(ep)
+            normalize_existing(ep, video)
             log(f"  第{ep}集 已扒过，跳过")
             bump()
         else:

@@ -1775,6 +1775,29 @@ const ZHINIAO_VIDEO_OPTION_TABLE: Record<string, ZhiniaoVideoOptionEntry> = {
     maxReferenceImages: 4,
     defaultDuration: 5,
   },
+  // MAGI-2(知鸟 2026-12 上架)。平台的 `/v1/models` 仍把它标成 `category: chat` /
+  // `capabilities: ["text"]`，估价接口也按「次」报 ¥3.57 —— 单看元数据会当成对话模型。
+  // 实际是视频模型，档位由用户实测提供：**4~30 秒逐秒可选，分辨率固定 1080p**。
+  // 画幅平台没给枚举，先沿用通用三档(16:9 / 9:16 / 1:1)，等平台文档确认后再收窄。
+  // 默认取 5 秒：按次计费的口径尚未最终确认，短档试错成本最低，用户可自行改到 30。
+  // 参考图上限平台未声明，沿用链路的默认（30）。
+  "magi-2": {
+    aspectRatios: ZHINIAO_DEFAULT_ASPECTS,
+    durationOptions: [
+      4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    ],
+    resolutionValues: ["1080p"],
+    defaultDuration: 5,
+  },
+  // 同族的 special 渠道版：档位按同一份实测登记（健康度低于主线，第一次先小样试）。
+  "magi-2-special": {
+    aspectRatios: ZHINIAO_DEFAULT_ASPECTS,
+    durationOptions: [
+      4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    ],
+    resolutionValues: ["1080p"],
+    defaultDuration: 5,
+  },
   // xAI Grok Imagine 视频族 —— 曾因名字含 imagine 被判成图片, 这里给出各自档位
   "grok-imagine-1.5": {
     aspectRatios: ["16:9", "9:16", "1:1"],

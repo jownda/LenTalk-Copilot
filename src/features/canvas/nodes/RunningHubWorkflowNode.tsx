@@ -1,31 +1,41 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Handle, Position, type NodeProps, useUpdateNodeInternals } from "@xyflow/react";
-import { ChevronRight, FileJson, LoaderCircle, Save, Workflow } from "lucide-react";
-import { open as openNativeFile, save as saveNativeFile } from "@tauri-apps/plugin-dialog";
+import {
+  ArrowLeft,
+  Image as ImageIcon,
+  LoaderCircle,
+  Music2,
+  Play,
+  Plus,
+  Search,
+  Upload,
+  User,
+  Video,
+  X,
+} from "lucide-react";
+import { isTauri } from "@tauri-apps/api/core";
+import { open as openNativeFile } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 
 import { CANVAS_NODE_TYPES, type RunningHubWorkflowNodeData } from "@/features/canvas/domain/canvasNodes";
 import { resolveNodeDisplayName } from "@/features/canvas/domain/nodeDisplay";
-import { canvasAiGateway, graphImageResolver } from "@/features/canvas/application/canvasServices";
-import { useCanvasInputGraph } from "@/features/canvas/application/useCanvasInputGraph";
+import { canvasAiGateway } from "@/features/canvas/application/canvasServices";
 import { persistNodeMediaFile } from "@/features/canvas/application/nodeMediaUpload";
+import { persistLibraryAssetFile } from "@/commands/assetLibrary";
 import { NodeHeader, NODE_HEADER_FLOATING_POSITION_CLASS } from "@/features/canvas/ui/NodeHeader";
 import { NodeResizeHandle } from "@/features/canvas/ui/NodeResizeHandle";
+import { CanvasRefThumb } from "@/features/canvas/ui/CanvasRefThumb";
 import { showErrorDialog } from "@/features/canvas/application/errorDialog";
-import { WorkflowFieldInput } from "@/features/canvas/ui/WorkflowFieldInput";
-import { ACCEPT_BY_CONTROL, isMediaControl } from "@/features/canvas/application/workflowFieldMedia";
-import { RunningHubWorkflowEditor } from "@/features/canvas/ui/RunningHubWorkflowEditor";
-import { readTextFile, writeTextFile } from "@/commands/textFile";
 import { useCanvasStore } from "@/stores/canvasStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { isRunningHubBaseUrl } from "@/commands/runningHubProtocol";
 import {
-  buildRunningHubWorkflowNodeInfoList,
-  extractRunningHubWorkflowId,
-  parseRunningHubWorkflow,
-  type RunningHubWorkflowField,
-  type RunningHubWorkflowOutputKind,
-} from "@/commands/runningHubWorkflow";
+  findRunningHubApp,
+  RUNNINGHUB_APPS,
+  type RunningHubApp,
+  type RunningHubAppInput,
+  type RunningHubAppInputKind,
+} from "@/features/canvas/apps/runningHubApps";
 
 type RunningHubWorkflowNodeProps = NodeProps & {
   id: string;
@@ -35,17 +45,45 @@ type RunningHubWorkflowNodeProps = NodeProps & {
   height?: number;
 };
 
+/** 分类筛选项 —— 顺序固定，和截图里的标签条一致。 */
+const APP_CATEGORIES: Array<RunningHubApp["category"] | "全部"> = ["全部", "视频", "图像", "音频", "数字人"];
 
+/** 素材类输入的文件选择器扩展名。 */
+const MEDIA_EXTENSIONS: Record<"image" | "video" | "audio", string[]> = {
+  image: ["png", "jpg", "jpeg", "webp", "bmp"],
+  video: ["mp4", "mov", "webm", "mkv", "avi"],
+  audio: ["mp3", "wav", "m4a", "aac", "flac", "ogg"],
+};
 
-/** 按节点分组的表单结构。 */
-interface FieldGroup {
-  nodeId: string;
-  nodeLabel: string;
-  classType: string;
-  fields: RunningHubWorkflowField[];
-  hasPrimary: boolean;
-}
+const CATEGORY_ICON: Record<RunningHubApp["category"], typeof Video> = {
+  视频: Video,
+  图像: ImageIcon,
+  音频: Music2,
+  数字人: User,
+};
 
+/** 素材输入对应的图标（表单里的空槽用它提示「这里放什么」）。 */
+const MEDIA_ICON: Record<"image" | "video" | "audio", typeof Video> = {
+  image: ImageIcon,
+  video: Video,
+  audio: Music2,
+};
+
+const isMediaKind = (kind: RunningHubAppInputKind): kind is "image" | "video" | "audio" =>
+  kind === "image" || kind === "video" || kind === "audio";
+
+/**
+ * RunningHub「AI 应用」节点。
+ *
+ * 两个视图共用同一个节点：**图库**（默认，按分类排的应用卡片）与**应用详情**
+ * （按该应用真实的输入节点渲染表单 + 底部运行栏）。`rhAppId` 是唯一的开关 ——
+ * 空 = 图库，有值 = 那个应用的详情。
+ *
+ * 为什么不做成「选应用」的下拉：应用有几十个，且每个都值得看一眼封面和一句话说明。
+ * 网格比下拉更能让人「逛」，这也是平台自己详情页的组织方式。
+ *
+ * 提交走 `run/ai-app/{webappId}`，不是工作流网关 —— 用户不需要理解 ComfyUI。
+ */
 export const RunningHubWorkflowNode = memo(({ id, data, selected, width, height }: RunningHubWorkflowNodeProps) => {
   const { t } = useTranslation();
   const updateNodeInternals = useUpdateNodeInternals();
@@ -53,27 +91,20 @@ export const RunningHubWorkflowNode = memo(({ id, data, selected, width, height 
   const addNode = useCanvasStore((state) => state.addNode);
   const addEdge = useCanvasStore((state) => state.addEdge);
   const findNodePosition = useCanvasStore((state) => state.findNodePosition);
-  const { nodes, edges } = useCanvasInputGraph();
   const apiKeys = useSettingsStore((state) => state.apiKeys);
   const customApis = useSettingsStore((state) => state.customApis);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [uploadFieldKey, setUploadFieldKey] = useState<string | null>(null);
-  const [uploadControl, setUploadControl] = useState<"image" | "video" | "audio" | null>(null);
+  /** 浏览器模式下，点上传后先记住「这次要填哪个输入」，等 input 的 change 回来。 */
+  const pendingInputRef = useRef<RunningHubAppInput | null>(null);
+
   const [isGenerating, setIsGenerating] = useState(Boolean(data.isGenerating));
   const [error, setError] = useState<string | null>(data.generationError ?? null);
-  /** JSON 导入区：没有导入过时默认展开。 */
-  const [isImportOpen, setIsImportOpen] = useState(!data.workflowJson);
-  const [jsonDraft, setJsonDraft] = useState(data.workflowJson ?? "");
-  const [isFetching, setIsFetching] = useState(false);
-  /** 全屏编辑器：卡片只放关键参数，其余（几十个节点的全部字段）在编辑器里改。 */
-  const [isEditorOpen, setIsEditorOpen] = useState(false);
-  /** 导入文件的瞬态提示：读文件/解析失败要说清楚哪一步错了。 */
-  const [fileBusy, setFileBusy] = useState(false);
-
-  const inputImages = useMemo(() => graphImageResolver.collectInputImages(id, nodes, edges), [edges, id, nodes]);
-  const inputVideos = useMemo(() => graphImageResolver.collectInputVideos(id, nodes, edges), [edges, id, nodes]);
-  const inputAudios = useMemo(() => graphImageResolver.collectInputAudio(id, nodes, edges), [edges, id, nodes]);
+  const [search, setSearch] = useState("");
+  const [category, setCategory] = useState<(typeof APP_CATEGORIES)[number]>("全部");
+  const [uploadingKey, setUploadingKey] = useState<string | null>(null);
+  /** 浏览器模式下 input 的 accept：跟着「这次要填哪个槽」走，别把图片塞进视频槽。 */
+  const [pendingAccept, setPendingAccept] = useState<string>("");
 
   const runningHubProviders = useMemo(
     () => customApis.filter((api) => isRunningHubBaseUrl(api.baseUrl)),
@@ -84,273 +115,166 @@ export const RunningHubWorkflowNode = memo(({ id, data, selected, width, height 
     ? storedProviderId
     : (runningHubProviders[0]?.id ?? "");
   const providerBaseUrl = runningHubProviders.find((api) => api.id === providerId)?.baseUrl ?? "";
-  const workflowId = typeof data.workflowId === "string" ? data.workflowId : "";
 
+  const appId = typeof data.rhAppId === "string" ? data.rhAppId : "";
+  const app = useMemo(() => findRunningHubApp(appId), [appId]);
   /**
-   * 解析结果只走 `useMemo`，不落盘。
+   * 哪个长文本吃剩余高度。
    *
-   * 节点数据里只存 JSON 原文 —— 存一份解析缓存会出现「JSON 换了、表单还是旧的」，
-   * 而重新解析几十个节点本来就只有毫秒级开销。
+   * 取**最后一个 textarea**，不是「最后一项」—— 声音克隆这类应用把语言选择排在
+   * 台词下面，按最后一项算就轮不到台词，节点下半截会空出一大片。
    */
-  const parsed = useMemo(() => {
-    const json = (data.workflowJson ?? "").trim();
-    if (!json) return { schema: null as ReturnType<typeof parseRunningHubWorkflow> | null, error: null as string | null };
-    try {
-      return { schema: parseRunningHubWorkflow(json), error: null as string | null };
-    } catch (parseError) {
-      return {
-        schema: null,
-        error: parseError instanceof Error ? parseError.message : String(parseError),
-      };
+  const growFieldKey = useMemo(() => {
+    if (!app) return "";
+    for (let index = app.inputs.length - 1; index >= 0; index -= 1) {
+      if (app.inputs[index].kind === "textarea") return app.inputs[index].key;
     }
-  }, [data.workflowJson]);
+    return "";
+  }, [app]);
 
-  const fields = useMemo(() => parsed.schema?.fields ?? [], [parsed.schema]);
-  const outputKind: RunningHubWorkflowOutputKind =
-    data.workflowOutputKind ?? parsed.schema?.outputKind ?? "video";
-
-  const values = useMemo(() => data.workflowValues ?? {}, [data.workflowValues]);
-
-  /**
-   * 素材槽按「同类型第 N 个」对接上游素材：工作流里有两个 LoadImage 时，第 1/2 个槽
-   * 分别吃上游的第 1/2 张图。用户手动传过的槽优先，不会被打断。
-   */
-  const upstreamMediaByField = useMemo(() => {
-    const counters: Record<"image" | "video" | "audio", number> = { image: 0, video: 0, audio: 0 };
-    const pools = { image: inputImages, video: inputVideos, audio: inputAudios };
-    const mapping = new Map<string, string>();
-    for (const field of fields) {
-      if (!isMediaControl(field.control)) continue;
-      const index = counters[field.control]++;
-      const upstream = pools[field.control][index];
-      if (upstream) mapping.set(field.key, upstream);
+  /** 把相邻的 `half` 字段两两并成一行（开始/结束、像素/步数）。 */
+  const inputRows = useMemo(() => {
+    if (!app) return [] as RunningHubAppInput[][];
+    const rows: RunningHubAppInput[][] = [];
+    for (const input of app.inputs) {
+      const last = rows[rows.length - 1];
+      if (input.half && last?.length === 1 && last[0].half) last.push(input);
+      else rows.push([input]);
     }
-    return mapping;
-  }, [fields, inputAudios, inputImages, inputVideos]);
+    return rows;
+  }, [app]);
+  const values = useMemo(() => data.rhAppInputs ?? {}, [data.rhAppInputs]);
 
-  /**
-   * 取字段的当前值。
-   *
-   * 素材字段**不回落到 JSON 默认值** —— 那里的值（如 `example.png`）是平台作者的示例
-   * 文件，发过去只会让任务在平台侧下载失败，不如当面提示"请上传素材"。
-   */
+  /** 输入值按 `${appId}.${key}` 存 —— 不同应用常有同名字段，平铺会互相覆盖。 */
   const valueOf = useCallback(
-    (field: RunningHubWorkflowField): string => {
-      const own = values[field.key];
-      if (typeof own === "string" && own !== "") return own;
-      if (isMediaControl(field.control)) return upstreamMediaByField.get(field.key) ?? "";
-      return field.defaultValue;
+    (input: RunningHubAppInput): string => {
+      const key = app ? `${app.id}.${input.key}` : input.key;
+      const stored = values[key];
+      if (typeof stored === "string") return stored;
+      return input.defaultValue ?? "";
     },
-    [upstreamMediaByField, values],
+    [app, values],
   );
-
-  /**
-   * 卡片只渲染**关键参数**（提示词 / 素材 / 种子）。
-   *
-   * 一个真实工作流有三十多个可填项，全摊在 420px 宽的卡片里会把真正要改的淹没掉。
-   * 其余字段不丢 —— 点卡片上的工作流名字进全屏编辑器，那里按节点列出全部。
-   */
-  const primaryGroups = useMemo<FieldGroup[]>(() => {
-    const ordered: FieldGroup[] = [];
-    const indexByNode = new Map<string, FieldGroup>();
-    for (const field of fields) {
-      if (!field.primary) continue;
-      let group = indexByNode.get(field.nodeId);
-      if (!group) {
-        group = {
-          nodeId: field.nodeId,
-          nodeLabel: field.nodeLabel,
-          classType: field.classType,
-          fields: [],
-          hasPrimary: true,
-        };
-        indexByNode.set(field.nodeId, group);
-        ordered.push(group);
-      }
-      group.fields.push(field);
-    }
-    return ordered;
-  }, [fields]);
-
-  /** 卡片上没显示、只在编辑器里能改的参数个数。 */
-  const hiddenFieldCount = useMemo(() => fields.filter((field) => !field.primary).length, [fields]);
 
   const setValue = useCallback(
-    (key: string, value: string) => {
-      updateNodeData(id, { workflowValues: { ...values, [key]: value } });
+    (input: RunningHubAppInput, next: string) => {
+      if (!app) return;
+      updateNodeData(id, {
+        rhAppInputs: { ...values, [`${app.id}.${input.key}`]: next },
+      });
     },
-    [id, updateNodeData, values],
+    [app, id, updateNodeData, values],
   );
 
-  const openUpload = useCallback((field: RunningHubWorkflowField) => {
-    if (!isMediaControl(field.control)) return;
-    setUploadFieldKey(field.key);
-    setUploadControl(field.control);
-    fileInputRef.current?.click();
-  }, []);
+  const openApp = useCallback(
+    (next: RunningHubApp) => {
+      setError(null);
+      updateNodeData(id, { rhAppId: next.id });
+    },
+    [id, updateNodeData],
+  );
 
-  const handleFileChange = useCallback(
-    async (event: ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0];
-      const key = uploadFieldKey;
-      event.target.value = "";
-      if (!file || !key) return;
+  const backToGallery = useCallback(() => {
+    setError(null);
+    updateNodeData(id, { rhAppId: "" });
+  }, [id, updateNodeData]);
+
+  /**
+   * 选素材。
+   *
+   * Tauri 下走系统对话框并把文件收进素材库（`persistLibraryAssetFile` 返回的路径
+   * 才读得到）；浏览器模式退回 input —— 两条路最后都落到同一个「节点数据里的路径」。
+   */
+  const pickMedia = useCallback(
+    async (input: RunningHubAppInput) => {
+      const mediaKind = isMediaKind(input.kind) ? input.kind : "image";
+      if (!isTauri()) {
+        pendingInputRef.current = input;
+        setPendingAccept(MEDIA_EXTENSIONS[mediaKind].map((ext) => `.${ext}`).join(","));
+        fileInputRef.current?.click();
+        return;
+      }
+      const selected = await openNativeFile({
+        multiple: false,
+        filters: [{ name: t(`node.aiApps.mediaKind.${mediaKind}`), extensions: MEDIA_EXTENSIONS[mediaKind] }],
+      });
+      if (!selected || Array.isArray(selected)) return;
+      setUploadingKey(input.key);
       try {
-        const source = await persistNodeMediaFile(file);
-        setValue(key, source);
+        const extension = selected.split(".").pop()?.trim() || MEDIA_EXTENSIONS[mediaKind][0];
+        setValue(input, await persistLibraryAssetFile(selected, extension));
         setError(null);
       } catch (uploadError) {
         const message = uploadError instanceof Error ? uploadError.message : String(uploadError);
         setError(message);
         void showErrorDialog(message, t("common.error"));
       } finally {
-        setUploadFieldKey(null);
-        setUploadControl(null);
+        setUploadingKey(null);
       }
     },
-    [setValue, t, uploadFieldKey],
+    [setValue, t],
   );
 
-  /** 应用 JSON：先解析验证，能过才写入节点 —— 粘错的 JSON 不该覆盖已有配置。 */
-  const handleApplyJson = useCallback(() => {
-    const text = jsonDraft.trim();
-    if (!text) return;
-    try {
-      const schema = parseRunningHubWorkflow(text);
-      updateNodeData(id, { workflowJson: text, workflowOutputKind: schema.outputKind });
-      setError(null);
-      setIsImportOpen(false);
-    } catch (parseError) {
-      const message = parseError instanceof Error ? parseError.message : String(parseError);
-      setError(message);
-    }
-  }, [id, jsonDraft, updateNodeData]);
-
-  /**
-   * 按工作流 ID 从平台拉取 JSON。
-   *
-   * 走 `POST /api/openapi/getJsonApiFormat`（未写进公开文档，但确实存在）——
-   * 有了它，「导入工作流」就不需要用户先去 ComfyUI 导出文件再粘进来；
-   * 粘贴 JSON 的入口保留，用于平台拉不到的自建工作流。
-   */
-  const handleFetch = useCallback(async () => {
-    if (!workflowId) return setError(t("node.runningHubWorkflow.needWorkflowId"));
-    if (!providerId) return setError(t("node.runningHubWorkflow.needProvider"));
-    const providerKey = apiKeys[`custom:${providerId}`] ?? "";
-    if (!providerKey.trim()) return setError(t("node.imageEdit.apiKeyRequired"));
-    setIsFetching(true);
-    setError(null);
-    try {
-      const json = await canvasAiGateway.inspectRunningHubWorkflow({
-        model: `custom:${providerId}/runninghub-workflow`,
-        workflowId,
-        extraParams: { provider_base_url: providerBaseUrl },
-      });
-      // 拉到就立刻验证：坏数据在这里报错，比等用户点「运行」才失败要好。
-      const schema = parseRunningHubWorkflow(json);
-      updateNodeData(id, { workflowJson: json, workflowOutputKind: schema.outputKind });
-      setJsonDraft(json);
-      setIsImportOpen(false);
-    } catch (fetchError) {
-      const message = fetchError instanceof Error ? fetchError.message : String(fetchError);
-      setError(message);
-    } finally {
-      setIsFetching(false);
-    }
-  }, [apiKeys, id, providerBaseUrl, providerId, t, updateNodeData, workflowId]);
-
-  const handleWorkflowIdChange = useCallback(
-    (raw: string) => {
-      // 直接粘平台链接时自动截出数字 ID —— 手抄一串 19 位数字很容易错一位。
-      const extracted = extractRunningHubWorkflowId(raw);
-      updateNodeData(id, { workflowId: extracted || raw });
+  const handleFileChange = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      const input = pendingInputRef.current;
+      event.target.value = "";
+      pendingInputRef.current = null;
+      if (!file || !input) return;
+      setUploadingKey(input.key);
+      try {
+        setValue(input, await persistNodeMediaFile(file));
+        setError(null);
+      } catch (uploadError) {
+        const message = uploadError instanceof Error ? uploadError.message : String(uploadError);
+        setError(message);
+        void showErrorDialog(message, t("common.error"));
+      } finally {
+        setUploadingKey(null);
+      }
     },
-    [id, updateNodeData],
+    [setValue, t],
   );
 
-  /** 卡片上显示的工作流名字：用户起的名 > 工作流 ID > 未命名。 */
-  const workflowTitle =
-    (typeof data.workflowName === "string" && data.workflowName.trim()) ||
-    (workflowId ? `${t("node.runningHubWorkflow.editorWorkflowPrefix")} ${workflowId}` : "");
-
   /**
-   * 从本地 .json 文件导入工作流。
+   * 运行当前应用。
    *
-   * 先解析验证再写入 —— 和粘贴 JSON 一样的规矩：坏的输入不该覆盖已有配置。
-   * 文件名顺手当作工作流名字，省得用户再起一遍。
+   * 步骤：校验必填 → 组装 nodeInfoList（素材带 mediaKind，由链路换成公网 URL）→
+   * 建一个结果节点 → 等网关返回本地路径写进去。失败时结果节点上也留错误，
+   * 这样即使关了节点详情，画布上也能看到哪个产物失败了。
    */
-  const handleImportFile = useCallback(async () => {
-    setFileBusy(true);
-    try {
-      const picked = await openNativeFile({
-        multiple: false,
-        filters: [{ name: t("node.runningHubWorkflow.editorJsonFilter"), extensions: ["json"] }],
-      });
-      if (!picked || Array.isArray(picked)) return;
-      const text = await readTextFile(picked);
-      const schema = parseRunningHubWorkflow(text);
-      const baseName = picked.split(/[\\/]/).pop()?.replace(/\.json$/i, "") ?? "";
-      updateNodeData(id, {
-        workflowJson: text,
-        workflowOutputKind: schema.outputKind,
-        ...(baseName ? { workflowName: baseName } : {}),
-      });
-      setJsonDraft(text);
-      setError(null);
-    } catch (importError) {
-      const message = importError instanceof Error ? importError.message : String(importError);
-      setError(message);
-      void showErrorDialog(message, t("common.error"));
-    } finally {
-      setFileBusy(false);
-    }
-  }, [id, t, updateNodeData]);
-
-  /** 把当前工作流 JSON 存成文件（备份 / 分享 / 换机器）。 */
-  const handleSaveFile = useCallback(async () => {
-    const json = (data.workflowJson ?? "").trim();
-    if (!json) return setError(t("node.runningHubWorkflow.needJson"));
-    try {
-      const target = await saveNativeFile({
-        title: t("node.runningHubWorkflow.editorSaveFile"),
-        defaultPath: `${workflowTitle || "workflow"}.json`,
-        filters: [{ name: t("node.runningHubWorkflow.editorJsonFilter"), extensions: ["json"] }],
-      });
-      if (!target || Array.isArray(target)) return;
-      await writeTextFile(target, json);
-    } catch (saveError) {
-      const message = saveError instanceof Error ? saveError.message : String(saveError);
-      setError(message);
-      void showErrorDialog(message, t("common.error"));
-    }
-  }, [data.workflowJson, t, workflowTitle]);
-
   const handleRun = useCallback(async () => {
     setError(null);
-    if (!parsed.schema) return setError(t("node.runningHubWorkflow.needJson"));
-    if (!workflowId) return setError(t("node.runningHubWorkflow.needWorkflowId"));
-    if (!providerId) return setError(t("node.runningHubWorkflow.needProvider"));
+    if (!app) return;
+    if (!providerId) return setError(t("node.aiApps.noProvider"));
     const providerKey = apiKeys[`custom:${providerId}`] ?? "";
-    if (!providerKey.trim()) return setError(t("node.imageEdit.apiKeyRequired"));
+    if (!providerKey.trim()) return setError(t("node.aiApps.needApiKey"));
 
-    const resolvedValues: Record<string, string> = {};
-    const missingMedia: string[] = [];
-    for (const field of parsed.schema.fields) {
-      const value = valueOf(field);
-      if (isMediaControl(field.control) && !value.trim()) missingMedia.push(field.inputName);
-      resolvedValues[field.key] = value;
-    }
-    if (missingMedia.length) {
-      return setError(
-        t("node.runningHubWorkflow.needMedia", { fields: Array.from(new Set(missingMedia)).join(" / ") }),
-      );
+    const nodeInfoList: Array<{
+      nodeId: string;
+      fieldName: string;
+      fieldValue: string;
+      mediaKind?: "image" | "video" | "audio";
+    }> = [];
+    for (const input of app.inputs) {
+      const value = valueOf(input).trim();
+      if (!value) {
+        // 平台对缺参数的回复是一句通用错误，扣费却照扣 —— 在本地挡住更划算。
+        return setError(t("node.aiApps.needParam", { label: input.label }));
+      }
+      nodeInfoList.push({
+        nodeId: input.nodeId,
+        fieldName: input.fieldName ?? (isMediaKind(input.kind) ? input.kind : "text"),
+        fieldValue: value,
+        ...(isMediaKind(input.kind) ? { mediaKind: input.kind } : {}),
+      });
     }
 
-    const modelId = `custom:${providerId}/runninghub-workflow`;
-    const nodeInfoList = buildRunningHubWorkflowNodeInfoList(parsed.schema.fields, resolvedValues);
+    const modelId = `custom:${providerId}/runninghub-app`;
     const outputId = addNode(CANVAS_NODE_TYPES.audio, findNodePosition(id, 420, 320), {
-      displayName: resolveNodeDisplayName(CANVAS_NODE_TYPES.runningHubWorkflow, data),
-      mediaType: outputKind,
+      displayName: app.title,
+      mediaType: app.output,
       sourcePath: null,
       aspectRatio: "16:9",
       isGenerating: true,
@@ -364,11 +288,11 @@ export const RunningHubWorkflowNode = memo(({ id, data, selected, width, height 
     updateNodeData(id, { isGenerating: true, generationError: null });
 
     try {
-      const outputUrl = await canvasAiGateway.runRunningHubWorkflow({
+      const outputUrl = await canvasAiGateway.runRunningHubApp({
         model: modelId,
-        workflowId,
+        appId: app.id,
         nodeInfoList,
-        outputKind,
+        outputKind: app.output,
         extraParams: { provider_base_url: providerBaseUrl },
       });
       updateNodeData(outputId, {
@@ -382,7 +306,7 @@ export const RunningHubWorkflowNode = memo(({ id, data, selected, width, height 
       setError(message);
       updateNodeData(outputId, { isGenerating: false, generationError: message, generationErrorDetails: message });
       updateNodeData(id, { isGenerating: false, generationError: message });
-      void showErrorDialog(message, t("node.runningHubWorkflow.runFailed"));
+      void showErrorDialog(message, t("node.aiApps.runFailed"));
     } finally {
       setIsGenerating(false);
     }
@@ -390,34 +314,57 @@ export const RunningHubWorkflowNode = memo(({ id, data, selected, width, height 
     addEdge,
     addNode,
     apiKeys,
-    data,
+    app,
     findNodePosition,
     id,
-    outputKind,
-    parsed.schema,
     providerBaseUrl,
     providerId,
     t,
     updateNodeData,
     valueOf,
-    workflowId,
   ]);
 
   useEffect(() => {
     updateNodeInternals(id);
-  }, [id, isImportOpen, updateNodeInternals]);
+  }, [app, id, updateNodeInternals]);
 
-  const resolvedWidth = Math.max(360, Math.round(width ?? 420));
-  const resolvedHeight = Math.max(520, Math.round(height ?? 640));
+  /** 图库过滤：分类 + 关键词（标题/副标题/徽标都参与，中文直接 substring 就够）。 */
+  const visibleApps = useMemo(() => {
+    const keyword = search.trim().toLowerCase();
+    return RUNNINGHUB_APPS.filter((item) => {
+      if (category !== "全部" && item.category !== category) return false;
+      if (!keyword) return true;
+      const haystack = [item.title, item.subtitle, ...(item.badges ?? [])].join(" ").toLowerCase();
+      return haystack.includes(keyword);
+    });
+  }, [category, search]);
+
+  /**
+   * 空槽位数。
+   *
+   * 应用是一个个往目录里加的，所以网格按**四列**排、先把整行补齐（最少两行）——
+   * 空缺显示成虚线「待添加」，一眼能看出后面还有位置，而不是以为图库就这几个。
+   * 一旦用户在搜索或按分类筛，就不补了：那时空位只是噪音。
+   */
+  const isFiltering = category !== "全部" || search.trim().length > 0;
+  const paddedSlotCount = isFiltering || visibleApps.length === 0
+    ? visibleApps.length
+    : Math.max(Math.ceil(visibleApps.length / 4), 2) * 4 - visibleApps.length;
+
+  const resolvedWidth = Math.max(480, Math.round(width ?? 780));
+  const resolvedHeight = Math.max(420, Math.round(height ?? 760));
+  const isGlobalGenerating = isGenerating || Boolean(data.isGenerating);
 
   return (
     <div
-      className={`relative flex h-full flex-col gap-2 rounded-xl border bg-surface-dark p-3 text-text-dark shadow-lg ${selected ? "border-accent/70 ring-1 ring-accent/30" : "border-border-dark"} [&>*]:shrink-0`}
+      className={`relative flex h-full flex-col gap-2 rounded-xl border bg-surface-dark p-3 text-text-dark shadow-lg ${
+        selected ? "border-accent/70 ring-1 ring-accent/30" : "border-border-dark"
+      }`}
       style={{ width: resolvedWidth, height: resolvedHeight }}
     >
       <NodeHeader
         className={NODE_HEADER_FLOATING_POSITION_CLASS}
-        icon={<Workflow className="h-4 w-4" />}
+        icon={<GridIcon />}
         titleText={resolveNodeDisplayName(CANVAS_NODE_TYPES.runningHubWorkflow, data)}
         editable
         onTitleChange={(displayName) => updateNodeData(id, { displayName })}
@@ -435,210 +382,419 @@ export const RunningHubWorkflowNode = memo(({ id, data, selected, width, height 
         className="!h-3 !w-3 !border-2 !border-surface-dark !bg-accent"
       />
 
-      {/* 工作流名字：点它进全屏编辑器（导入 / 全部参数 / 连接配置都在那边）。 */}
-      <div className="mt-7">
-        <button
-          type="button"
-          className="nodrag group flex w-full items-center gap-1.5 rounded-md border border-border-dark bg-bg-dark/60 px-2 py-2 text-left transition-colors hover:border-accent/60"
-          onClick={(event) => {
-            event.stopPropagation();
-            setJsonDraft(data.workflowJson ?? "");
-            setIsEditorOpen(true);
-          }}
-          onMouseDown={(event) => event.stopPropagation()}
-          title={t("node.runningHubWorkflow.editorOpenHint")}
-        >
-          <Workflow className="h-4 w-4 shrink-0 text-accent" />
-          <span
-            className={`min-w-0 flex-1 truncate text-xs ${
-              workflowTitle ? "font-medium text-text-dark" : "text-text-muted"
-            }`}
-          >
-            {workflowTitle || t("node.runningHubWorkflow.editorImportPrompt")}
-          </span>
-          {fields.length ? (
-            <span className="shrink-0 text-[10px] tabular-nums text-text-muted/70">
-              {t("node.runningHubWorkflow.editorFieldShort", { count: fields.length })}
-            </span>
-          ) : null}
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-text-muted group-hover:text-text-dark" />
-        </button>
-      </div>
+      {app ? (
+        /* ───────────────── 应用详情 ───────────────── */
+        <>
+          <div className="mt-7 flex shrink-0 items-start gap-2">
+            <button
+              type="button"
+              className="nodrag mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded border border-border-dark text-text-muted transition-colors hover:border-accent/60 hover:text-text-dark"
+              title={t("node.aiApps.back")}
+              aria-label={t("node.aiApps.back")}
+              onClick={(event) => {
+                event.stopPropagation();
+                backToGallery();
+              }}
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+            </button>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-sm font-medium text-text-dark">{app.title}</span>
+                <span className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[9px] text-text-muted">
+                  {app.category}
+                </span>
+              </div>
+              <p className="mt-0.5 line-clamp-2 text-[10px] leading-4 text-text-muted/90">{app.subtitle}</p>
+            </div>
+          </div>
 
-      {/* 导入 / 保存：文件进出都在卡片上一级可见，不用先进编辑器 */}
-      <div className="flex gap-1.5">
-        <button
-          type="button"
-          className="nodrag flex h-7 flex-1 items-center justify-center gap-1 rounded border border-border-dark text-[11px] text-text-dark transition-colors hover:border-accent/60 disabled:opacity-50"
-          disabled={fileBusy}
-          onClick={(event) => {
-            event.stopPropagation();
-            void handleImportFile();
-          }}
-          onMouseDown={(event) => event.stopPropagation()}
-          title={t("node.runningHubWorkflow.editorImportHint")}
-        >
-          {fileBusy ? <LoaderCircle className="h-3 w-3 animate-spin" /> : <FileJson className="h-3 w-3" />}
-          {t("node.runningHubWorkflow.editorImportFile")}
-        </button>
-        <button
-          type="button"
-          className="nodrag flex h-7 flex-1 items-center justify-center gap-1 rounded border border-border-dark text-[11px] text-text-dark transition-colors hover:border-accent/60 disabled:opacity-50"
-          disabled={!data.workflowJson}
-          onClick={(event) => {
-            event.stopPropagation();
-            void handleSaveFile();
-          }}
-          onMouseDown={(event) => event.stopPropagation()}
-          title={t("node.runningHubWorkflow.editorSaveHint")}
-        >
-          <Save className="h-3 w-3" />
-          {t("node.runningHubWorkflow.editorSaveFile")}
-        </button>
-      </div>
-
-      {parsed.error ? (
-        <div className="rounded bg-red-500/10 px-2 py-1 text-[10px] leading-4 text-red-300">{parsed.error}</div>
-      ) : null}
-      {parsed.schema && parsed.schema.warnings.length ? (
-        <div className="rounded bg-amber-500/10 px-2 py-1 text-[10px] leading-4 text-amber-300">
-          {parsed.schema.warnings.join("；")}
-        </div>
-      ) : null}
-
-      {/* 关键参数：唯一吸收尺寸的区域，拉高卡片能一次看到更多。 */}
-      <div className="ui-scrollbar flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-1">
-        {primaryGroups.length === 0 ? (
-          <button
-            type="button"
-            className="nodrag flex flex-1 items-center justify-center rounded-md border border-dashed border-border-dark px-2 text-center text-[11px] leading-5 text-text-muted transition-colors hover:border-accent/60 hover:text-text-dark"
-            onClick={(event) => {
-              event.stopPropagation();
-              setJsonDraft(data.workflowJson ?? "");
-              setIsEditorOpen(true);
-            }}
-            onMouseDown={(event) => event.stopPropagation()}
-          >
-            {t("node.runningHubWorkflow.emptyHint")}
-          </button>
-        ) : (
-          <>
-            {primaryGroups.map((group) => (
-              <div key={group.nodeId} className="rounded-md border border-border-dark bg-bg-dark/40 p-2">
-                <div className="mb-1.5 flex items-baseline gap-1">
-                  <span className="truncate text-[11px] text-text-dark">{group.nodeLabel}</span>
-                  <span className="ml-auto shrink-0 text-[9px] tabular-nums text-text-muted/70">#{group.nodeId}</span>
-                </div>
-                <div className="flex flex-col gap-2">
-                  {group.fields.map((field) => (
-                    <WorkflowFieldInput
-                      key={field.key}
-                      field={field}
-                      value={valueOf(field)}
-                      onChange={(next) => setValue(field.key, next)}
-                      onUpload={() => openUpload(field)}
-                      dense
-                    />
+          <div className="ui-scrollbar flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
+            {inputRows.map((row) => {
+              const grows = row.length === 1 && row[0].key === growFieldKey;
+              return (
+                <div
+                  key={row.map((input) => input.key).join("+")}
+                  className={grows ? "flex min-h-0 flex-1 gap-2" : "flex shrink-0 gap-2"}
+                >
+                  {row.map((input) => (
+                    <div key={input.key} className="flex min-w-0 flex-1 flex-col">
+                      <AppInputField
+                        input={input}
+                        // 长文本吃满剩余高度：应用字段少的时候，下面留一大片空白既难看也没用，
+                        // 把这块给「台词 / 描述词」写东西正合适。
+                        grow={grows}
+                        value={valueOf(input)}
+                        disabled={isGlobalGenerating}
+                        uploading={uploadingKey === input.key}
+                        onChange={(next) => setValue(input, next)}
+                        onPickMedia={() => void pickMedia(input)}
+                        onClear={() => setValue(input, "")}
+                      />
+                    </div>
                   ))}
                 </div>
-              </div>
-            ))}
-            {hiddenFieldCount > 0 ? (
+              );
+            })}
+          </div>
+
+          {error ? (
+            <div className="max-h-16 shrink-0 overflow-auto rounded bg-red-500/10 px-2 py-1 text-[10px] leading-4 text-red-300">
+              {error}
+            </div>
+          ) : null}
+
+          <div className="flex shrink-0 items-center gap-2 border-t border-border-dark pt-2">
+            <span className="min-w-0 flex-1 text-[10px] leading-4 text-text-muted/80">
+              {t("node.aiApps.billingHint")}
+            </span>
+            <button
+              type="button"
+              className="nodrag flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-accent px-4 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={isGlobalGenerating}
+              onClick={(event) => {
+                event.stopPropagation();
+                void handleRun();
+              }}
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              {isGlobalGenerating ? (
+                <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+              {isGlobalGenerating ? t("node.aiApps.running") : t("node.aiApps.run")}
+            </button>
+          </div>
+        </>
+      ) : (
+        /* ───────────────── 图库 ───────────────── */
+        <>
+          <div className="mt-7 flex shrink-0 items-center gap-1.5">
+            <div className="relative min-w-0 flex-1">
+              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-muted" />
+              <input
+                className="nodrag h-8 w-full rounded-md border border-border-dark bg-bg-dark/60 pl-7 pr-2 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70 focus:border-accent/60"
+                value={search}
+                placeholder={t("node.aiApps.searchPlaceholder")}
+                onChange={(event) => setSearch(event.target.value)}
+                onMouseDown={(event) => event.stopPropagation()}
+              />
+            </div>
+            <span className="shrink-0 text-[10px] tabular-nums text-text-muted/70">
+              {t("node.aiApps.appCount", { count: RUNNINGHUB_APPS.length })}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap gap-1">
+            {APP_CATEGORIES.map((item) => (
               <button
+                key={item}
                 type="button"
-                className="nodrag flex h-6 shrink-0 items-center justify-center gap-1 rounded border border-dashed border-border-dark text-[10px] text-text-muted transition-colors hover:border-accent/60 hover:text-text-dark"
+                className={`nodrag h-6 rounded-full border px-2.5 text-[10px] transition-colors ${
+                  category === item
+                    ? "border-accent/70 bg-accent/15 text-accent"
+                    : "border-border-dark text-text-muted hover:border-white/25 hover:text-text-dark"
+                }`}
                 onClick={(event) => {
                   event.stopPropagation();
-                  setJsonDraft(data.workflowJson ?? "");
-                  setIsEditorOpen(true);
+                  setCategory(item);
                 }}
                 onMouseDown={(event) => event.stopPropagation()}
               >
-                {t("node.runningHubWorkflow.editorMoreFields", { count: hiddenFieldCount })}
+                {item === "全部" ? t("node.aiApps.categoryAll") : item}
               </button>
-            ) : null}
-          </>
-        )}
-      </div>
+            ))}
+          </div>
 
-      {error ? (
-        <div className="max-h-14 overflow-auto rounded bg-red-500/10 px-2 py-1 text-[10px] leading-4 text-red-300">
-          {error}
-        </div>
-      ) : null}
+          <div className="ui-scrollbar min-h-0 flex-1 overflow-y-auto pr-1">
+            {visibleApps.length === 0 ? (
+              <div className="flex h-full items-center justify-center rounded-md border border-dashed border-border-dark text-[11px] text-text-muted">
+                {t("node.aiApps.empty")}
+              </div>
+            ) : (
+              <div className="grid grid-cols-4 gap-2">
+                {visibleApps.map((item) => (
+                  <AppCard key={item.id} app={item} onOpen={() => openApp(item)} />
+                ))}
+                {Array.from({ length: paddedSlotCount }).map((_, index) => (
+                  <EmptyAppSlot key={`slot-${index}`} />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {!providerId ? (
+            <div className="shrink-0 rounded bg-amber-500/10 px-2 py-1 text-[10px] leading-4 text-amber-300">
+              {t("node.aiApps.noProvider")}
+            </div>
+          ) : null}
+          {error ? (
+            <div className="max-h-16 shrink-0 overflow-auto rounded bg-red-500/10 px-2 py-1 text-[10px] leading-4 text-red-300">
+              {error}
+            </div>
+          ) : null}
+        </>
+      )}
 
       <input
         ref={fileInputRef}
         type="file"
-        accept={uploadControl ? ACCEPT_BY_CONTROL[uploadControl] : undefined}
+        accept={pendingAccept || undefined}
         className="hidden"
         onChange={handleFileChange}
       />
 
-      <div className="flex items-center gap-2">
-        <select
-          className="nodrag h-8 w-[92px] shrink-0 rounded border border-border-dark bg-bg-dark px-1.5 text-[11px] text-text-dark"
-          value={outputKind}
-          onChange={(event) =>
-            updateNodeData(id, { workflowOutputKind: event.target.value as RunningHubWorkflowOutputKind })
-          }
-          onMouseDown={(event) => event.stopPropagation()}
-          title={t("node.runningHubWorkflow.outputKindHint")}
-        >
-          <option value="image">{t("node.runningHubWorkflow.outputImage")}</option>
-          <option value="video">{t("node.runningHubWorkflow.outputVideo")}</option>
-          <option value="audio">{t("node.runningHubWorkflow.outputAudio")}</option>
-        </select>
-        <button
-          type="button"
-          className="nodrag flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md bg-accent px-3 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
-          disabled={isGenerating}
-          onClick={(event) => {
-            event.stopPropagation();
-            void handleRun();
-          }}
-          onMouseDown={(event) => event.stopPropagation()}
-        >
-          {isGenerating ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Workflow className="h-3.5 w-3.5" />}
-          {isGenerating ? t("node.runningHubWorkflow.running") : t("node.runningHubWorkflow.run")}
-        </button>
-      </div>
-
-      <NodeResizeHandle minWidth={360} minHeight={520} maxWidth={760} maxHeight={1100} />
-
-      {/* 全屏编辑器自己 portal 到 body，放在这里只是为了让状态和回调就近可达。 */}
-      <RunningHubWorkflowEditor
-        open={isEditorOpen}
-        onClose={() => setIsEditorOpen(false)}
-        name={workflowTitle}
-        onNameChange={(next) => updateNodeData(id, { workflowName: next })}
-        providers={runningHubProviders}
-        providerId={providerId}
-        onProviderChange={(next) => updateNodeData(id, { providerId: next })}
-        workflowId={workflowId}
-        onWorkflowIdChange={handleWorkflowIdChange}
-        onFetch={() => void handleFetch()}
-        isFetching={isFetching}
-        fields={fields}
-        nodeCount={parsed.schema?.nodeCount ?? 0}
-        warnings={parsed.schema?.warnings ?? []}
-        parseError={parsed.error}
-        jsonDraft={jsonDraft}
-        onJsonDraftChange={setJsonDraft}
-        onApplyJson={handleApplyJson}
-        resolveValue={valueOf}
-        onValueChange={setValue}
-        onUploadMedia={openUpload}
-        outputKind={outputKind}
-        onOutputKindChange={(next) => updateNodeData(id, { workflowOutputKind: next })}
-        onImportFile={() => void handleImportFile()}
-        onSaveFile={() => void handleSaveFile()}
-        onRun={() => void handleRun()}
-        isGenerating={isGenerating}
-        error={error}
-      />
+      <NodeResizeHandle minWidth={480} minHeight={420} maxWidth={1200} maxHeight={1200} />
     </div>
   );
 });
+
+/** 节点头的图标：用网格而不是工作流 —— 这个节点现在是一排应用卡片。 */
+function GridIcon() {
+  return (
+    <span className="grid h-4 w-4 grid-cols-2 gap-[2px]">
+      <span className="rounded-[1px] bg-current opacity-80" />
+      <span className="rounded-[1px] bg-current opacity-50" />
+      <span className="rounded-[1px] bg-current opacity-50" />
+      <span className="rounded-[1px] bg-current opacity-80" />
+    </span>
+  );
+}
+
+/**
+ * 图库卡片。
+ *
+ * 封面用「分类渐变色 + 图标」而不是网络图片：平台没有公开的封面接口，
+ * 硬引用一张可能 404 的图，比一张稳当的色块更难看。
+ */
+function AppCard({ app, onOpen }: { app: RunningHubApp; onOpen: () => void }) {
+  const Icon = CATEGORY_ICON[app.category] ?? Video;
+  const from = app.accent?.from ?? "#1f2937";
+  const to = app.accent?.to ?? "#374151";
+  return (
+    <button
+      type="button"
+      className="nodrag group flex h-full flex-col overflow-hidden rounded-lg border border-border-dark bg-bg-dark/40 text-left transition-colors hover:border-accent/60"
+      onClick={(event) => {
+        event.stopPropagation();
+        onOpen();
+      }}
+      onMouseDown={(event) => event.stopPropagation()}
+      title={app.subtitle}
+    >
+      <div
+        // 封面按 **3:4 竖版** 排（平台的应用海报就是这个比例）：
+        // 用 16:9 会把海报上下切掉、把标题和对比画面裁没；拉伸又会让字变形。
+        // 纯渐变占位也用同一比例，同一行卡片高度才齐。
+        className="relative flex aspect-[3/4] w-full items-center justify-center"
+        style={
+          app.cover
+            ? { backgroundImage: `url(${app.cover})`, backgroundSize: "cover", backgroundPosition: "center" }
+            : { backgroundImage: `linear-gradient(135deg, ${from}, ${to})` }
+        }
+      >
+        {app.cover ? null : <Icon className="h-7 w-7 text-white/85" />}
+        <span className="absolute right-1 top-1 rounded bg-black/45 px-1 py-0.5 text-[9px] text-white/85">
+          {app.category}
+        </span>
+      </div>
+      <div className="flex flex-col gap-0.5 p-1.5">
+        <span className="truncate text-[11px] font-medium text-text-dark group-hover:text-accent">{app.title}</span>
+        <span className="line-clamp-2 text-[9px] leading-3.5 text-text-muted/85">{app.subtitle}</span>
+      </div>
+    </button>
+  );
+}
+
+/**
+ * 还没接入的应用留下的空位。
+ *
+ * 用和应用卡同样的 3:4 外框，所以整行高度是齐的；虚线 + 一行小字，低调到不会
+ * 抢真卡的注意力，但足够说明「这里以后会有东西」。
+ */
+function EmptyAppSlot() {
+  const { t } = useTranslation();
+  return (
+    <div
+      aria-hidden="true"
+      className="flex h-full min-h-[180px] select-none flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-white/12 bg-white/[0.025] text-text-muted/50"
+    >
+      <Plus className="h-4 w-4" />
+      <span className="text-[9px]">{t("node.aiApps.emptySlot")}</span>
+    </div>
+  );
+}
+
+/**
+ * 一个应用输入项。
+ *
+ * 控件按 `kind` 分派，而不是让应用自己描述 UI —— 平台的应用参数本来就那几种
+ * （素材 / 长文本 / 短文本 / 数字 / 枚举），映射表写一次，后续加应用不用再写组件。
+ */
+function AppInputField({
+  input,
+  value,
+  disabled,
+  uploading,
+  grow = false,
+  onChange,
+  onPickMedia,
+  onClear,
+}: {
+  input: RunningHubAppInput;
+  value: string;
+  disabled: boolean;
+  uploading: boolean;
+  /** 长文本是否吃掉剩余高度（见调用处的说明）。 */
+  grow?: boolean;
+  onChange: (next: string) => void;
+  onPickMedia: () => void;
+  onClear: () => void;
+}) {
+  const { t } = useTranslation();
+  const requiredMark = input.required ? <span className="text-red-400">*</span> : null;
+
+  if (isMediaKind(input.kind)) {
+    const Icon = MEDIA_ICON[input.kind];
+    const fileName = value.split(/[\\/]/).pop() ?? value;
+    return (
+      <div className="shrink-0">
+        <div className="mb-1 flex items-center gap-1">
+          <span className="text-[11px] text-text-dark">{input.label}</span>
+          {requiredMark}
+          <span className="ml-auto text-[9px] text-text-muted/60">
+            {t(`node.aiApps.mediaKind.${input.kind}`)}
+          </span>
+        </div>
+        {value ? (
+          <div className="flex items-center gap-2 rounded-md border border-border-dark bg-bg-dark/60 p-1.5">
+            {input.kind === "image" ? (
+              <CanvasRefThumb source={value} className="h-10 w-16 shrink-0 rounded object-cover" />
+            ) : (
+              <span className="flex h-10 w-16 shrink-0 items-center justify-center rounded bg-white/5">
+                <Icon className="h-4 w-4 text-accent" />
+              </span>
+            )}
+            <span className="min-w-0 flex-1 truncate text-[10px] text-text-dark" title={value}>
+              {fileName}
+            </span>
+            <button
+              type="button"
+              className="nodrag flex h-6 shrink-0 items-center gap-1 rounded border border-border-dark px-1.5 text-[10px] text-text-muted transition-colors hover:border-accent/60 hover:text-text-dark"
+              onClick={(event) => {
+                event.stopPropagation();
+                onPickMedia();
+              }}
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              {uploading ? <LoaderCircle className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
+              {t("node.aiApps.replace")}
+            </button>
+            <button
+              type="button"
+              className="nodrag flex h-6 w-6 shrink-0 items-center justify-center rounded border border-border-dark text-text-muted transition-colors hover:border-red-400/60 hover:text-red-300"
+              title={t("node.aiApps.clear")}
+              aria-label={t("node.aiApps.clear")}
+              onClick={(event) => {
+                event.stopPropagation();
+                onClear();
+              }}
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="nodrag flex h-14 w-full flex-col items-center justify-center gap-0.5 rounded-md border border-dashed border-border-dark text-text-muted transition-colors hover:border-accent/60 hover:text-text-dark disabled:opacity-50"
+            disabled={disabled || uploading}
+            onClick={(event) => {
+              event.stopPropagation();
+              onPickMedia();
+            }}
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            {uploading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Icon className="h-4 w-4" />}
+            <span className="text-[10px]">{t("node.aiApps.uploadHint", { kind: t(`node.aiApps.mediaKind.${input.kind}`) })}</span>
+          </button>
+        )}
+        {input.hint ? <p className="mt-1 text-[9px] leading-3.5 text-text-muted/75">{input.hint}</p> : null}
+      </div>
+    );
+  }
+
+  if (input.kind === "select") {
+    // 原生 select 的弹层在暗色主题下是白底（系统绘制），所以枚举用胶囊按钮组：
+    // 应用里的枚举都很短（画幅 / 语言），一行放得下，也省掉一次「点开-滚动-选中」。
+    return (
+      <div className="shrink-0">
+        <div className="mb-1 flex items-center gap-1">
+          <span className="text-[11px] text-text-dark">{input.label}</span>
+          {requiredMark}
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {(input.options ?? []).map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              className={`nodrag h-6 rounded-full border px-2.5 text-[10px] transition-colors ${
+                value === option.value
+                  ? "border-accent/70 bg-accent/15 text-accent"
+                  : "border-border-dark text-text-muted hover:border-white/25 hover:text-text-dark"
+              }`}
+              disabled={disabled}
+              onClick={(event) => {
+                event.stopPropagation();
+                onChange(option.value);
+              }}
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        {input.hint ? <p className="mt-1 text-[9px] leading-3.5 text-text-muted/75">{input.hint}</p> : null}
+      </div>
+    );
+  }
+
+  const isLongText = input.kind === "textarea";
+  const isNumber = input.kind === "number";
+  return (
+    <div className={grow ? "flex min-h-0 flex-1 flex-col" : "flex shrink-0 flex-col"}>
+      <div className="mb-1 flex shrink-0 items-center gap-1">
+        <span className="text-[11px] text-text-dark">{input.label}</span>
+        {requiredMark}
+        {input.unit ? <span className="text-[9px] text-text-muted/60">（{input.unit}）</span> : null}
+      </div>
+      {isLongText ? (
+        <textarea
+          className={`nodrag nowheel ui-scrollbar w-full resize-none rounded-md border border-border-dark bg-bg-dark/60 p-2 text-[11px] leading-5 text-text-dark outline-none placeholder:text-text-muted/70 focus:border-accent/60 ${
+            grow ? "min-h-[88px] flex-1" : "h-20"
+          }`}
+          value={value}
+          placeholder={input.placeholder}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.value)}
+          onMouseDown={(event) => event.stopPropagation()}
+        />
+      ) : (
+        <input
+          className="nodrag h-8 w-full rounded-md border border-border-dark bg-bg-dark/60 px-2 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70 focus:border-accent/60"
+          value={value}
+          placeholder={input.placeholder}
+          disabled={disabled}
+          inputMode={isNumber ? "decimal" : undefined}
+          onChange={(event) => onChange(event.target.value)}
+          onMouseDown={(event) => event.stopPropagation()}
+        />
+      )}
+      {input.hint ? <p className="mt-1 text-[9px] leading-3.5 text-text-muted/75">{input.hint}</p> : null}
+    </div>
+  );
+}
 
 RunningHubWorkflowNode.displayName = "RunningHubWorkflowNode";

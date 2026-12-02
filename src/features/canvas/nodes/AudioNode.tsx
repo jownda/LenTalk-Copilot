@@ -53,6 +53,8 @@ import { showErrorDialog } from "@/features/canvas/application/errorDialog";
 import { extractVideoThumbnail, persistLibraryAssetFile, persistLibraryAssetFromFile } from "@/commands/assetLibrary";
 import { useCanvasStore } from "@/stores/canvasStore";
 
+import { SunoToolMenu } from "./audio/SunoToolMenu";
+
 type AudioNodeProps = {
   id: string;
   data: AudioNodeData;
@@ -204,6 +206,8 @@ export const AudioNode = memo(({ id, data, selected }: AudioNodeProps) => {
   const localVideoFallbackLoadingRef = useRef(false);
 
   const resolvedTitle = useMemo(() => resolveNodeDisplayName(CANVAS_NODE_TYPES.audio, data), [data]);
+  /** Suno 生成出来的曲子会带上平台 clip —— 有它才谈得上「续写 / 翻唱 / 分离 …」。 */
+  const sunoClipId = typeof data.sunoResultClipId === "string" ? data.sunoResultClipId.trim() : "";
   const isVideo = data.mediaType === "video";
   const mediaSrc = data.sourcePath ? resolveImageDisplayUrl(data.sourcePath) : null;
   const playbackSrc = localVideoFallbackSrc ?? mediaSrc;
@@ -827,6 +831,7 @@ export const AudioNode = memo(({ id, data, selected }: AudioNodeProps) => {
         titleText={resolvedTitle}
         editable
         onTitleChange={(nextTitle) => updateNodeData(id, { displayName: nextTitle })}
+        rightSlot={sunoClipId ? <SunoToolMenu nodeId={id} clipId={sunoClipId} /> : undefined}
       />
 
       {mediaSrc ? (

@@ -71,22 +71,61 @@ fn parse_runninghub_balance(payload: &serde_json::Value) -> Result<ProviderBalan
     let data = payload
         .get("data")
         .ok_or_else(|| "RunningHub 未返回账户信息".to_string())?;
-    let coins = read_number(data, &["remainCoins", "remainGpuCoins", "walletBalance"])
-        .ok_or_else(|| "RunningHub 账户信息里没有余额字段".to_string())?;
+    let coins = read_number(data, &["remainCoins", "remainGpuCoins", "walletBalance"]);
+    let point = read_number(data, &["remainPoint"]);
     // 并行任务数只是补充信息; 部分账号类型没有这个字段。
     let running_tasks = read_number(data, &["currentTaskCounts"]).unwrap_or(0.0) as i64;
-    // `remainPoint` 是 **API 调用扣的那本账**, 与 `remainCoins`(RH 币, 网页端算力)互不相通。
-    // 必须一并显示: 否则用户看到"还有几千 RH 币"会以为报余额不足是误判 ——
-    // 2026-11-12 实测就是这样(3209 RH 币 + 30 积分, 消费级 Key 调 AI 应用仍 821)。
-    let detail = match read_number(data, &["remainPoint"]) {
-        Some(point) => format!("API 积分 {point:.0} · 运行中任务 {running_tasks}"),
-        None => format!("运行中任务 {running_tasks}"),
-    };
-    Ok(ProviderBalance {
-        amount: coins,
-        unit: "RH".to_string(),
-        detail: Some(detail),
-    })
+
+    // 🔴 2026-11-08 平台改版: RH 币并入「积分」，`remainCoins` 只剩历史遗留（实测恒为 0）。
+    // 徽章主数字必须显示积分 —— 否则用户看到「0 RH」以为没钱，而账上其实有一万多积分
+    // （用户实报「我有积分但显示余额不足」就是被这个 0 误导的）。
+    match (point, coins) {
+        (Some(point), legacy_coins) => {
+            let legacy = legacy_coins.filter(|value| *value > 0.5);
+            let wallet = read_number(data, &["remainMoney"]);
+            // 备注里把「钱包余额」也带上：AI 应用内部再调第三方模型时从钱包扣，
+            // 605 报余额不足时用户需要同时看积分与钱包两个数字。
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(coins) = legacy {
+                parts.push(format!("RH 币 {coins:.0}（改版前遗留）"));
+            }
+            if let Some(money) = wallet {
+                parts.push(format!("钱包 ¥{money:.2}"));
+            }
+            // Key 类型直接决定能不能调 AI 应用 / 工作流，必须写在徽章里：
+            // 消费级-会员(NORMAL) 还要「基础版及以上会员 + 付费积分」两道门槛，
+            // 企业级-共享(SHARED) 不受会员限制。用户实测两种类型都出现过。
+            if let Some(kind) = payload
+                .get("data")
+                .and_then(|data| data.get("apiType"))
+                .and_then(serde_json::Value::as_str)
+            {
+                let label = match kind.trim().to_ascii_uppercase().as_str() {
+                    "NORMAL" => "消费级-会员",
+                    "SHARED" => "企业级-共享",
+                    "EXCLUSIVE" => "企业级-独占",
+                    "" => "",
+                    _ => kind.trim(),
+                };
+                if !label.is_empty() {
+                    parts.push(format!("Key {label}"));
+                }
+            }
+            parts.push(format!("运行中任务 {running_tasks}"));
+            let detail = parts.join(" · ");
+            Ok(ProviderBalance {
+                amount: point,
+                unit: "积分".to_string(),
+                detail: Some(detail),
+            })
+        }
+        (None, Some(coins)) => Ok(ProviderBalance {
+            amount: coins,
+            unit: "RH".to_string(),
+            detail: Some(format!("运行中任务 {running_tasks}")),
+        }),
+        (None, None) => Err("RunningHub 账户信息里没有余额字段".to_string()),
+    }
 }
 
 /// 解析 One-API / New-API 系的额度响应体(抽成纯函数以便单测)。
@@ -222,23 +261,45 @@ mod tests {
     }
 
     #[test]
-    fn runninghub_balance_shows_api_points_beside_coins() {
-        // 实测信封(2026-11-12 国内版): RH 币与 API 积分是两本互不相通的账, 都要露出来,
-        // 否则用户看到"还有 3209 币"会以为 821 付费积分不足是误判。
+    fn runninghub_balance_shows_points_as_the_main_number_after_revamp() {
+        // 实测信封(2026-12-02 国内版, 改版后): `remainCoins` 恒为 0, 真正的余额是 `remainPoint`。
+        // 徽章以前把 0 当主数字, 用户以为没钱 —— 实际账上有一万多积分。
+        let payload = serde_json::json!({
+            "code": 0,
+            "msg": "success",
+            "data": {
+                "remainCoins": "0",
+                "remainPoint": 10530.0,
+                "currentTaskCounts": "0",
+                "apiType": "SHARED"
+            }
+        });
+        let balance = parse_runninghub_balance(&payload).expect("parses");
+        assert_eq!(balance.amount, 10530.0);
+        assert_eq!(balance.unit, "积分");
+        assert_eq!(balance.detail.as_deref(), Some("Key 企业级-共享 · 运行中任务 0"));
+    }
+
+    #[test]
+    fn runninghub_balance_keeps_legacy_coins_in_detail_only() {
+        // 改版前的老信封(币 > 0): 主数字仍取积分, 币降级成备注, 免得两套数字互相打脸。
         let payload = serde_json::json!({
             "code": 0,
             "msg": "success",
             "data": {
                 "remainCoins": "3209",
                 "remainPoint": 30.0,
-                "currentTaskCounts": "0",
+                "currentTaskCounts": "2",
                 "apiType": "NORMAL"
             }
         });
         let balance = parse_runninghub_balance(&payload).expect("parses");
-        assert_eq!(balance.amount, 3209.0);
-        assert_eq!(balance.unit, "RH");
-        assert_eq!(balance.detail.as_deref(), Some("API 积分 30 · 运行中任务 0"));
+        assert_eq!(balance.amount, 30.0);
+        assert_eq!(balance.unit, "积分");
+        assert_eq!(
+            balance.detail.as_deref(),
+            Some("RH 币 3209（改版前遗留）· Key 消费级-会员 · 运行中任务 2")
+        );
     }
 
     #[test]

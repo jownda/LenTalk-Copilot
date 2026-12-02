@@ -21,7 +21,9 @@ import {
   SUNO_OPERATION_SPECS,
   extractSunoPersonaId,
   sunoAudioUrlNodeField,
+  isSunoDryRunRedacted,
   sunoDryRunCarriesSource,
+  sunoDryRunSourceVerdict,
   validateSunoMusicInput,
 } from "./sunoMusic";
 
@@ -56,11 +58,29 @@ describe("resolveSunoMusicOperation", () => {
 });
 
 describe("operations", () => {
-  it("媒体操作 8 个, lyrics 被摘出去(它产出文本而不是媒体)", () => {
-    expect(SUNO_MEDIA_OPERATIONS).toHaveLength(8);
+  it("媒体操作 16 个；lyrics / persona / import 产出文本, 被摘出去", () => {
+    expect(SUNO_MEDIA_OPERATIONS).toHaveLength(16);
     expect(SUNO_MEDIA_OPERATIONS).toContain("upload_cover");
-    expect(SUNO_MEDIA_OPERATIONS).not.toContain("lyrics");
-    expect(SUNO_OPERATION_SPECS.lyrics.output).toBe("text");
+    for (const textOp of ["lyrics", "persona", "import"] as const) {
+      expect(SUNO_MEDIA_OPERATIONS).not.toContain(textOp);
+      expect(SUNO_OPERATION_SPECS[textOp].output).toBe("text");
+    }
+  });
+
+  it("六种「加工已有素材」的模式都有对应操作", () => {
+    // 翻唱这首 / 从某一秒接着写 / 当作参考生成新歌 / 加人声 / 加伴奏 / 截一段扩写
+    expect(SUNO_OPERATION_SPECS.cover.audioUrlSource).toBeNull();
+    expect(SUNO_OPERATION_SPECS.upload_cover.audioUrlSource).toBe("cover_audio_url");
+    expect(SUNO_OPERATION_SPECS.extend.clipSource).toBe("continue_clip_id");
+    expect(SUNO_OPERATION_SPECS.upload_extend.audioUrlSource).toBe("audio_url");
+    expect(SUNO_OPERATION_SPECS.inspo.audioUrlSource).toBe("audio_urls");
+    expect(SUNO_OPERATION_SPECS.add_vocals.clipSource).toBe("clip_id");
+    expect(SUNO_OPERATION_SPECS.add_instrumental.clipSource).toBe("clip_id");
+    expect(SUNO_OPERATION_SPECS.sample.clipSource).toBe("clip_id");
+    // 「Suno 工具」里那三条：都吃 clip，各有自己的额外字段。
+    expect(SUNO_OPERATION_SPECS.add_stem.clipSource).toBe("clip_id");
+    expect(SUNO_OPERATION_SPECS.replace_section.clipSource).toBe("clip_id");
+    expect(SUNO_OPERATION_SPECS.mashup.clipSource).toBe("clip_id");
   });
 
   it("源 clip 字段按 param_schema 逐条对得上", () => {
@@ -221,6 +241,54 @@ describe("buildSunoInvokeBody", () => {
       personaId: "persona-abc",
     });
     expect(instrumental.params).not.toHaveProperty("persona_id");
+  });
+
+  it("上传续写 / 参考生成走 audio_url(s), 不走 clip", () => {
+    const extend = buildSunoInvokeBody("music", {
+      operation: "upload_extend",
+      sourceAudioUrl: "https://cdn.example.com/a.mp3",
+      continueAt: "42",
+    });
+    expect(extend.params.audio_url).toBe("https://cdn.example.com/a.mp3");
+    expect(extend.params.continue_at).toBe("42");
+    expect(extend.params).not.toHaveProperty("continue_clip_id");
+
+    const inspo = buildSunoInvokeBody("music", {
+      operation: "inspo",
+      prompt: "海边的民谣",
+      audioUrls: "https://cdn.example.com/a.mp3,https://cdn.example.com/b.mp3",
+    });
+    expect(inspo.params.audio_urls).toContain("b.mp3");
+    expect(inspo.params).not.toHaveProperty("audio_url");
+  });
+
+  it("截一段扩写: start_s / end_s 成对下发", () => {
+    const body = buildSunoInvokeBody("music", {
+      operation: "sample",
+      clipId: "clip-1",
+      startS: "12.5",
+      endS: 30,
+    });
+    expect(body.params.clip_id).toBe("clip-1");
+    expect(body.params.start_s).toBe("12.5");
+    expect(body.params.end_s).toBe("30");
+  });
+
+  it("工具类的三条：second_clip_id / infill_lyrics / 区间都进 params", () => {
+    const mashup = buildSunoInvokeBody("music", { operation: "mashup", clipId: "a", secondClipId: "b" });
+    expect(mashup.params.clip_id).toBe("a");
+    expect(mashup.params.second_clip_id).toBe("b");
+
+    const rewrite = buildSunoInvokeBody("music", {
+      operation: "replace_section",
+      clipId: "a",
+      startS: "12",
+      endS: "30",
+      infillLyrics: "新的一段词",
+    });
+    expect(rewrite.params.infill_lyrics).toBe("新的一段词");
+    expect(rewrite.params.start_s).toBe("12");
+    expect(rewrite.params.end_s).toBe("30");
   });
 
   it("stems: 只带 clip_id, 不带生成类字段", () => {
@@ -407,6 +475,40 @@ describe("validateSunoMusicInput", () => {
     ).toBeNull();
   });
 
+  it("上传续写缺起点、参考生成缺音频、截段缺区间都要在提交前拦住", () => {
+    expect(
+      validateSunoMusicInput({ operation: "upload_extend", sourceAudioUrl: "https://x/a.mp3" }),
+    ).toBe("needContinueAt");
+    expect(validateSunoMusicInput({ operation: "inspo", prompt: "民谣" })).toBe("needSourceAudio");
+    expect(validateSunoMusicInput({ operation: "sample", clipId: "clip-1" })).toBe("needSampleRange");
+    expect(
+      validateSunoMusicInput({ operation: "sample", clipId: "clip-1", startS: "30", endS: "10" }),
+    ).toBe("sampleRangeInvalid");
+    expect(
+      validateSunoMusicInput({ operation: "sample", clipId: "clip-1", startS: "10", endS: "30" }),
+    ).toBeNull();
+  });
+
+  it("重写某一段：区间与替换歌词缺一不可；混搭必须有第二首", () => {
+    expect(
+      validateSunoMusicInput({ operation: "replace_section", clipId: "a", infillLyrics: "词" }),
+    ).toBe("needSampleRange");
+    expect(
+      validateSunoMusicInput({ operation: "replace_section", clipId: "a", startS: "1", endS: "9" }),
+    ).toBe("needInfillLyrics");
+    expect(
+      validateSunoMusicInput({
+        operation: "replace_section",
+        clipId: "a",
+        startS: "1",
+        endS: "9",
+        infillLyrics: "词",
+      }),
+    ).toBeNull();
+    expect(validateSunoMusicInput({ operation: "mashup", clipId: "a" })).toBe("needSecondClipId");
+    expect(validateSunoMusicInput({ operation: "mashup", clipId: "a", secondClipId: "b" })).toBeNull();
+  });
+
   it("每种失败都有中文兜底文案", () => {
     for (const key of [
       "needClipId",
@@ -416,6 +518,12 @@ describe("validateSunoMusicInput", () => {
       "needCoverLyrics",
       "needPrompt",
       "durationOutOfRange",
+      "needSourceAudio",
+      "needContinueAt",
+      "needSampleRange",
+      "sampleRangeInvalid",
+      "needInfillLyrics",
+      "needSecondClipId",
       "personaNeedsSong",
       "personaNeedsLyrics",
     ]) {
@@ -428,6 +536,45 @@ describe("validateSunoMusicInput", () => {
  * 这组断言守的是「别白扣费」：平台对未实现的字段是**静默丢弃**而不是报错，
  * dry-run 的 wire body 是唯一能在提交前看到真相的地方。
  */
+/**
+ * 2026-12 起平台把 dry-run 的请求体打码：字段名换成 `upstream_field_N`、
+ * URL 换成 `https://<upstream>/<upstream-native-api>`，还写明「不要用 dry-run
+ * 判断参考素材是否生效」。这组断言守的是「别再拿打码的预览去拦正常提交」——
+ * 拦错一次，用户的上传翻唱就永远报「渠道没透传」。
+ */
+describe("dry-run 打码后的三态判定", () => {
+  const redacted = {
+    wire: {
+      url: "https://<upstream>/<upstream-native-api>",
+      body: '{"prompt":"la la","upstream_field_1":true,"version":"v6"}',
+    },
+  };
+  const readable = {
+    wire: { url: "https://api.example.com/v1/music", body: '{"style":"jazz","instrumental":true}' },
+  };
+
+  it("打码的预览判为 unknown —— 不能据此说平台丢了源", () => {
+    expect(isSunoDryRunRedacted(redacted)).toBe(true);
+    expect(sunoDryRunSourceVerdict(redacted, "https://cdn.example.com/a.mp3")).toBe("unknown");
+  });
+
+  it("可读且确实没有源 → missing（这时才该拦）", () => {
+    expect(isSunoDryRunRedacted(readable)).toBe(false);
+    expect(sunoDryRunSourceVerdict(readable, "https://cdn.example.com/a.mp3")).toBe("missing");
+  });
+
+  it("可读且带源 → carried", () => {
+    const carried = {
+      wire: { url: "https://api.example.com/v1/music", body: '{"audio_url":"https://cdn.example.com/a.mp3"}' },
+    };
+    expect(sunoDryRunSourceVerdict(carried, "https://cdn.example.com/a.mp3")).toBe("carried");
+  });
+
+  it("没有源地址时一律 unknown（不误判）", () => {
+    expect(sunoDryRunSourceVerdict(readable, "")).toBe("unknown");
+  });
+});
+
 describe("sunoDryRunCarriesSource", () => {
   const source = "https://files.example.com/upload/ref-1.mp3";
 

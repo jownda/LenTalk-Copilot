@@ -666,6 +666,10 @@ def main():
             "merge", vision_base, vision_key, args.vision_model,
             [{"role": "user", "content": merge_prompt(
                 args.ep, transcript, vision, known, has_audio=with_audio)}])
+        # 合并稿里的「总时长」是模型估的：按视频真实时长把各场校平，
+        # 否则用户拿剧本对时间轴会发现总和与视频差十几秒。
+        final = pajuben.normalize_scene_durations(
+            final, pajuben.probe_duration(args.video))
         save(final_out, final)
         print(f"[合并] 完成：{final_out}", flush=True)
     except StageFailure as error:

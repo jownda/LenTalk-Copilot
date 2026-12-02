@@ -1,3 +1,4 @@
+import { explainRunningHubFailure } from '@/commands/runningHubProtocol';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -100,6 +101,19 @@ describe('resolveErrorContent with balance errors', () => {
     const result = resolveErrorContent(error, '生成失败');
     expect(result.message).toBe(BALANCE_INSUFFICIENT_MESSAGE);
     expect(result.details).toContain('INSUFFICIENT_BALANCE');
+  });
+
+  it('keeps the specific wallet explanation instead of flattening it to the generic hint', () => {
+    // RunningHub 605：完整解释里写着「RH 币 / API 积分」是哪一本账，
+    // 被通用文案盖掉就等于把用户唯一能照做的那句话删了。
+    const raw = explainRunningHubFailure({
+      errorCode: '605',
+      errorMessage: 'Your balance is insufficient. Please top up your account.',
+    }) ?? '';
+    const result = resolveErrorContent(raw, '生成失败');
+    expect(result.message).toContain('605');
+    expect(result.message).toContain('钱包');
+    expect(result.message).not.toBe(BALANCE_INSUFFICIENT_MESSAGE);
   });
 
   it('handles plain Chinese balance error string', () => {

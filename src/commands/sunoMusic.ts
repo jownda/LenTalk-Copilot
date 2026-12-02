@@ -89,6 +89,39 @@ export function sunoDryRunCarriesSource(payload: unknown, sourceUrl: string): bo
   return Array.from(candidates).some((candidate) => candidate.length > 0 && text.includes(candidate));
 }
 
+/**
+ * dry-run 的预览是否**已被平台打码**。
+ *
+ * 2026-12 起平台把信封里的真实字段换成了 `upstream_field_N`、URL 换成
+ * `https://<upstream>/<upstream-native-api>` 这类占位符，并在
+ * `reference_prep_note` 里明确写着「不要用 dry-run 判断参考素材是否生效」。
+ * 一旦打码，`wire` 里就永远搜不到源音频 —— 再拿它当「平台丢了源」的证据会误杀。
+ */
+export function isSunoDryRunRedacted(payload: unknown): boolean {
+  const wire = (payload as { wire?: unknown } | null | undefined)?.wire;
+  if (!wire || typeof wire !== "object") return false;
+  const record = wire as { body?: unknown; url?: unknown };
+  const bodyText = typeof record.body === "string" ? record.body : JSON.stringify(record.body ?? "");
+  if (/upstream_field_\d+/.test(bodyText)) return true;
+  const url = typeof record.url === "string" ? record.url : "";
+  return /<[a-z][a-z0-9-]*>/i.test(url);
+}
+
+/**
+ * 源音频到底有没有被发出去 —— **三态**，不是布尔。
+ *
+ *   - `carried`：wire 里能搜到源（老版本平台，预览是真实请求体）；
+ *   - `missing`：wire 可读且明确没有源 —— 这时才该拦下来；
+ *   - `unknown`：预览被打码，看不出来 —— 不能据此判死，否则会把好好的提交拦掉。
+ */
+export type SunoSourceVerdict = "carried" | "missing" | "unknown";
+
+export function sunoDryRunSourceVerdict(payload: unknown, sourceUrl: string): SunoSourceVerdict {
+  if (!sourceUrl.trim()) return "unknown";
+  if (isSunoDryRunRedacted(payload)) return "unknown";
+  return sunoDryRunCarriesSource(payload, sourceUrl) ? "carried" : "missing";
+}
+
 /** 文档「建议每 3 秒轮询一次」。 */
 export const SUNO_POLL_INTERVAL_MS = 3000;
 /** 平台的 `max_prompt_chars`。 */
@@ -105,6 +138,7 @@ export const SUNO_MUSIC_UNIT_PRICE_MICRO_USD = 171429;
 export type SunoOperation =
   | "generate"
   | "extend"
+  | "upload_extend"
   | "cover"
   | "upload_cover"
   | "lyrics"
@@ -112,16 +146,20 @@ export type SunoOperation =
   | "stems_all"
   | "mp4"
   | "concat"
-  | "persona";
+  | "persona"
+  | "inspo"
+  | "add_vocals"
+  | "add_instrumental"
+  | "sample"
+  | "import"
+  | "add_stem"
+  | "replace_section"
+  | "mashup";
 
 /**
  * 顺序照抄 `param_schema.operation.enum`（2026-11-18 复核：19 个操作）。
  *
- * 本应用登记**已落地 UI/链路的 10 个**；平台还支持
- * `import / upload_extend / inspo / sample / add_vocals / add_instrumental /
- * add_stem / replace_section / mashup` —— 它们各自要额外字段（`audio_urls`、
- * `start_s`/`end_s`、`infill_lyrics`、`second_clip_id`），
- * 未接入前不要往这个数组里加，否则下拉会出现选了就必然失败的项。
+ * 本应用登记**已落地 UI/链路的 19 个**（平台 enum 的全量）。
  *
  * `persona`（存为歌手音色）产出的是 **persona_id 文本**，不产媒体 —— 它不在生成
  * 下拉里出现（见 `SUNO_MEDIA_OPERATIONS`），由「存为歌手音色」按钮单独驱动。
@@ -129,6 +167,7 @@ export type SunoOperation =
 export const SUNO_OPERATIONS: SunoOperation[] = [
   "generate",
   "extend",
+  "upload_extend",
   "cover",
   "upload_cover",
   "lyrics",
@@ -137,6 +176,14 @@ export const SUNO_OPERATIONS: SunoOperation[] = [
   "mp4",
   "concat",
   "persona",
+  "inspo",
+  "add_vocals",
+  "add_instrumental",
+  "sample",
+  "import",
+  "add_stem",
+  "replace_section",
+  "mashup",
 ];
 
 export const SUNO_DEFAULT_OPERATION: SunoOperation = "generate";
@@ -151,7 +198,7 @@ export type SunoClipSource = "clip_id" | "continue_clip_id" | "cover_clip_id" | 
  * （`cover_audio_url`，mp3/wav/m4a，建议 ≤8 分钟）。本地文件必须先换成公网直链，
  * 换算在 `generateSunoMusic` 里做（`uploadZhiniaoReferenceAsset`）。
  */
-export type SunoAudioUrlSource = "cover_audio_url" | null;
+export type SunoAudioUrlSource = "cover_audio_url" | "audio_url" | "audio_urls" | null;
 
 /** 单个操作要不要源音频，用哪个字段 —— 与 `clipSource` 并列，互斥。 */
 export interface SunoOperationSpec {
@@ -263,6 +310,85 @@ export const SUNO_OPERATION_SPECS: Record<SunoOperation, SunoOperationSpec> = {
     output: "audio",
     multiTrack: false,
   },
+  // 上传续写: 吃一段上传音频 + 从第几秒接（continue_at 必填），不用 clip。
+  upload_extend: {
+    clipSource: null,
+    audioUrlSource: "audio_url",
+    needsPrompt: false,
+    usesSongParams: true,
+    output: "audio",
+    multiTrack: false,
+  },
+  // 参考音频生成新歌: 吃 1–4 段音频，不读 clip。
+  inspo: {
+    clipSource: null,
+    audioUrlSource: "audio_urls",
+    needsPrompt: true,
+    usesSongParams: true,
+    output: "audio",
+    multiTrack: false,
+  },
+  // 给伴奏加人声 / 给人声加伴奏 / 截一段扩写: 都吃 clip。
+  add_vocals: {
+    clipSource: "clip_id",
+    audioUrlSource: null,
+    needsPrompt: false,
+    usesSongParams: true,
+    output: "audio",
+    multiTrack: false,
+  },
+  add_instrumental: {
+    clipSource: "clip_id",
+    audioUrlSource: null,
+    needsPrompt: false,
+    usesSongParams: true,
+    output: "audio",
+    multiTrack: false,
+  },
+  sample: {
+    clipSource: "clip_id",
+    audioUrlSource: null,
+    needsPrompt: false,
+    usesSongParams: true,
+    output: "audio",
+    multiTrack: false,
+  },
+  // 加一条音轨: 在已有作品上加一件乐器（风格字段写「加什么」）。
+  add_stem: {
+    clipSource: "clip_id",
+    audioUrlSource: null,
+    needsPrompt: false,
+    usesSongParams: true,
+    output: "audio",
+    multiTrack: false,
+  },
+  // 重写某一段: clip + 起止秒 + 替换段的新歌词。
+  replace_section: {
+    clipSource: "clip_id",
+    audioUrlSource: null,
+    needsPrompt: false,
+    usesSongParams: false,
+    output: "audio",
+    multiTrack: false,
+  },
+  // 两首混搭: clip + 第二首 clip。
+  mashup: {
+    clipSource: "clip_id",
+    audioUrlSource: null,
+    needsPrompt: false,
+    usesSongParams: false,
+    output: "audio",
+    multiTrack: false,
+  },
+  // 导入音频: 把一段音频换成平台内的 clip 引用（结果在 texts[0]），不产媒体。
+  import: {
+    clipSource: null,
+    audioUrlSource: "audio_url",
+    needsPrompt: false,
+    usesSongParams: false,
+    output: "text",
+    multiTrack: false,
+  },
 };
 
 /**
@@ -289,6 +415,15 @@ export const SUNO_OPERATION_LABEL_KEYS: Record<SunoOperation, string> = {
   stems_all: "node.audioGen.suno.operations.stemsAll",
   mp4: "node.audioGen.suno.operations.mp4",
   persona: "node.audioGen.suno.operations.persona",
+  upload_extend: "node.audioGen.suno.operations.uploadExtend",
+  inspo: "node.audioGen.suno.operations.inspo",
+  add_vocals: "node.audioGen.suno.operations.addVocals",
+  add_instrumental: "node.audioGen.suno.operations.addInstrumental",
+  sample: "node.audioGen.suno.operations.sample",
+  import: "node.audioGen.suno.operations.import",
+  add_stem: "node.audioGen.suno.operations.addStem",
+  replace_section: "node.audioGen.suno.operations.replaceSection",
+  mashup: "node.audioGen.suno.operations.mashup",
   concat: "node.audioGen.suno.operations.concat",
 };
 
@@ -304,6 +439,15 @@ export const SUNO_OPERATION_HINT_KEYS: Record<SunoOperation, string> = {
   mp4: "node.audioGen.suno.operationHints.mp4",
   concat: "node.audioGen.suno.operationHints.concat",
   persona: "node.audioGen.suno.operationHints.persona",
+  upload_extend: "node.audioGen.suno.operationHints.uploadExtend",
+  inspo: "node.audioGen.suno.operationHints.inspo",
+  add_vocals: "node.audioGen.suno.operationHints.addVocals",
+  add_instrumental: "node.audioGen.suno.operationHints.addInstrumental",
+  sample: "node.audioGen.suno.operationHints.sample",
+  import: "node.audioGen.suno.operationHints.import",
+  add_stem: "node.audioGen.suno.operationHints.addStem",
+  replace_section: "node.audioGen.suno.operationHints.replaceSection",
+  mashup: "node.audioGen.suno.operationHints.mashup",
 };
 
 /**
@@ -448,6 +592,14 @@ export function normalizeSunoDuration(value: string | number | null | undefined)
   return rounded;
 }
 
+/** 秒数（`start_s` / `end_s` / `continue_at`）→ 非负数；分析不了返回 null。 */
+export function normalizeSunoSecond(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return Math.round(parsed * 10) / 10;
+}
+
 /** 时长是否**填了但不合法** —— UI 与校验共用，避免两边判据不一致。 */
 export function isSunoDurationInvalid(value: string | number | null | undefined): boolean {
   if (value === null || value === undefined || value === "") return false;
@@ -495,6 +647,17 @@ export interface SunoMusicBodyInput {
   personaId?: string;
   /** `operation=persona` 必填：给这个音色起的名字（1–50 字符）。 */
   personaName?: string;
+  /** `operation=inspo` / `import` / `upload_extend` 的源音频（公网直链）。 */
+  sourceAudioUrl?: string;
+  /** `operation=inspo` 的参考音频（1–4 段，逗号分隔的直链）。 */
+  audioUrls?: string;
+  /** `operation=sample` 的截取区间（秒）；`replace_section` 也用它。 */
+  startS?: string | number;
+  endS?: string | number;
+  /** `operation=replace_section` 必填：替换这一段时唱的新歌词。 */
+  infillLyrics?: string;
+  /** `operation=mashup` 必填：第二首的 clip。 */
+  secondClipId?: string;
 }
 
 /** 按 operation 决定必填的源 clip 字段名（`null` = 不需要）。 */
@@ -531,7 +694,11 @@ export function sunoClipNodeField(operation: SunoOperation): string | null {
 
 /** 协议里的源音频 URL 字段 → 画布节点上对应的 data 字段。 */
 const AUDIO_URL_SOURCE_TO_NODE_FIELD: Record<Exclude<SunoAudioUrlSource, null>, string> = {
+  // 三种「源音频」共用同一份画布素材：用户只需要上传一次，具体落哪个平台字段
+  // 由操作决定（翻唱 → cover_audio_url，导入/续写 → audio_url，参考 → audio_urls）。
   cover_audio_url: "sunoCoverAudioUrl",
+  audio_url: "sunoCoverAudioUrl",
+  audio_urls: "sunoCoverAudioUrl",
 };
 
 /**
@@ -607,9 +774,13 @@ export function buildSunoInvokeBody(apiModel: string, input: SunoMusicBodyInput)
   if (spec.clipSource === "continue_clip_id") {
     const sourceClipId = input.continueClipId?.trim();
     if (sourceClipId) params.continue_clip_id = sourceClipId;
-    const continueAt = input.continueAt?.trim();
-    // 「不传默认从结尾续」，所以只在实际填了数值时才带。
-    if (continueAt && Number.isFinite(Number(continueAt))) params.continue_at = continueAt;
+  }
+  // `continue_at` 不是 clip 专属：`extend`（吃 clip）与 `upload_extend`（吃音频）都认它，
+  // 而且后者平台**必填**。放在这里统一发，免得只挂在 clip 分支上漏掉上传那条路。
+  if (input.operation === "extend" || input.operation === "upload_extend") {
+    const continueAt = normalizeSunoSecond(input.continueAt);
+    // 「不传默认从结尾续」，所以只在实际填了合法数值时才带。
+    if (continueAt !== null) params.continue_at = String(continueAt);
   }
   if (input.operation === "persona") {
     // param_schema 原文: "operation=persona 必填: 1–50 个字符"。
@@ -619,11 +790,34 @@ export function buildSunoInvokeBody(apiModel: string, input: SunoMusicBodyInput)
     const coverClipId = input.coverClipId?.trim();
     if (coverClipId) params.cover_clip_id = coverClipId;
   }
-  // `upload_cover` 的源 —— 到这一步必须已经是公网直链（本地文件在链路层
+  // 源音频 —— 到这一步必须已经是公网直链（本地文件在链路层
   // `generateSunoMusic` 里先换过），这里只做搬运。
   if (spec.audioUrlSource === "cover_audio_url") {
     const coverAudioUrl = input.coverAudioUrl?.trim();
     if (coverAudioUrl) params.cover_audio_url = coverAudioUrl;
+  }
+  if (spec.audioUrlSource === "audio_url") {
+    const sourceAudioUrl = (input.sourceAudioUrl ?? input.coverAudioUrl)?.trim();
+    if (sourceAudioUrl) params.audio_url = sourceAudioUrl;
+  }
+  if (spec.audioUrlSource === "audio_urls") {
+    const audioUrls = (input.audioUrls ?? input.sourceAudioUrl ?? input.coverAudioUrl ?? "").trim();
+    if (audioUrls) params.audio_urls = audioUrls;
+  }
+  if (input.operation === "mashup") {
+    const secondClipId = input.secondClipId?.trim();
+    if (secondClipId) params.second_clip_id = secondClipId;
+  }
+  if (input.operation === "replace_section") {
+    const infillLyrics = input.infillLyrics?.trim();
+    if (infillLyrics) params.infill_lyrics = infillLyrics;
+  }
+  // 截一段扩写 / 重写某一段: 平台要 `start_s` / `end_s` 成对出现且起点小于终点。
+  if (input.operation === "sample" || input.operation === "replace_section") {
+    const startS = normalizeSunoSecond(input.startS);
+    const endS = normalizeSunoSecond(input.endS);
+    if (startS !== null) params.start_s = String(startS);
+    if (endS !== null) params.end_s = String(endS);
   }
 
   return {
@@ -644,7 +838,9 @@ export function validateSunoMusicInput(input: SunoMusicBodyInput): string | null
   const spec = SUNO_OPERATION_SPECS[input.operation];
   const clipSource = spec.clipSource;
   if (clipSource === "clip_id" && !input.clipId?.trim()) {
-    return "needClipId";
+    // 没有 clip 但有上传音频也算数：链路会先走 `operation=import` 把它换成 clip。
+    const audioFallback = (input.sourceAudioUrl ?? input.coverAudioUrl ?? "").trim();
+    if (!audioFallback) return "needClipId";
   }
   if (clipSource === "continue_clip_id" && !input.continueClipId?.trim()) {
     return "needContinueClipId";
@@ -658,6 +854,36 @@ export function validateSunoMusicInput(input: SunoMusicBodyInput): string | null
     // 再返回 400 —— 本文件的其它校验都是这个理由。
     const mode = normalizeSunoMode(input.mode);
     if (mode === "song" && !input.lyrics?.trim()) return "needCoverLyrics";
+  }
+  // 「上传续写 / 参考生成 / 导入」吃的是上传音频而不是 clip。
+  if (spec.audioUrlSource === "audio_url") {
+    const sourceAudio = (input.sourceAudioUrl ?? input.coverAudioUrl ?? "").trim();
+    if (!sourceAudio) return "needSourceAudio";
+    if (input.operation === "upload_extend" && normalizeSunoSecond(input.continueAt) === null) {
+      // 平台原文: upload_extend 的 continue_at 必填 —— 不填会被拒，但钱已经扣了。
+      return "needContinueAt";
+    }
+  }
+  if (spec.audioUrlSource === "audio_urls") {
+    const referenceAudio = (input.audioUrls ?? input.sourceAudioUrl ?? input.coverAudioUrl ?? "").trim();
+    if (!referenceAudio) return "needSourceAudio";
+  }
+  // 截一段扩写: 起点终点成对，且起点必须早于终点。
+  if (input.operation === "sample") {
+    const startS = normalizeSunoSecond(input.startS);
+    const endS = normalizeSunoSecond(input.endS);
+    if (startS === null || endS === null) return "needSampleRange";
+    if (startS >= endS) return "sampleRangeInvalid";
+  }
+  if (input.operation === "replace_section") {
+    const startS = normalizeSunoSecond(input.startS);
+    const endS = normalizeSunoSecond(input.endS);
+    if (startS === null || endS === null) return "needSampleRange";
+    if (startS >= endS) return "sampleRangeInvalid";
+    if (!input.infillLyrics?.trim()) return "needInfillLyrics";
+  }
+  if (input.operation === "mashup" && !input.secondClipId?.trim()) {
+    return "needSecondClipId";
   }
   if (spec.needsPrompt && !input.prompt?.trim()) {
     return "needPrompt";
@@ -848,6 +1074,68 @@ export function extractSunoClipId(payload: unknown): string | null {
   return null;
 }
 
+/**
+ * 把回执里的「音频 URL ↔ clip 标识」配成对。
+ *
+ * Suno 的 `generate` **一次出两首**，两首各有自己的 `source_id` —— 只取第一个
+ * （`extractSunoClipId`）会让第二首的后续操作（续写/翻唱/分离/出片/混搭）指向第一首，
+ * 用户看到的效果是「点了第二首的工具，处理的却是第一首」。
+ *
+ * 做法：深度遍历，凡是同时挂着一个音频 URL 和一个 id 的对象就记一对。
+ */
+export function extractSunoTrackPairs(payload: unknown): Array<{ url: string; clipId: string }> {
+  const pairs: Array<{ url: string; clipId: string }> = [];
+  const seenUrl = new Set<string>();
+  const ID_KEYS = ["source_id", "sourceId", "clip_id", "clipId", "id"];
+  const URL_KEYS = ["audio_url", "audioUrl", "source_audio_url", "sourceAudioUrl", "url", "src"];
+
+  const asAudioUrl = (value: unknown): string => {
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return "";
+    if (SUNO_IMAGE_EXTENSION.test(trimmed) || SUNO_VIDEO_EXTENSION.test(trimmed)) return "";
+    return trimmed;
+  };
+
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
+    }
+    const record = node as Record<string, unknown>;
+    let url = "";
+    for (const key of URL_KEYS) {
+      url = asAudioUrl(record[key]);
+      if (url) break;
+    }
+    if (url && !seenUrl.has(url)) {
+      let clipId = "";
+      for (const key of ID_KEYS) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim()) {
+          clipId = value.trim();
+          break;
+        }
+        if (typeof value === "number" && Number.isFinite(value)) {
+          clipId = String(value);
+          break;
+        }
+      }
+      if (clipId) {
+        seenUrl.add(url);
+        pairs.push({ url, clipId });
+      }
+    }
+    for (const value of Object.values(record)) {
+      if (value && typeof value === "object") visit(value);
+    }
+  };
+
+  visit(payload);
+  return pairs;
+}
+
 /** 响应概况，失败时拼进错误信息便于排查（截断，避免刷屏）。 */
 export function describeSunoResponse(payload: unknown): string {
   try {
@@ -939,6 +1227,45 @@ export function extractSunoPersonaId(payload: unknown): string | null {
 }
 
 /**
+ * 从回执的 `texts[0]` 取一个**不透明引用** —— `operation=import` 换回来的 clip 引用就是它。
+ *
+ * 与 `extractSunoPersonaId` 的区别：这里不做 ASCII 收敛。clip 引用可能带 `:` 之类的
+ * 分隔符，按 ID 形态去卡会把它误杀；只保证「非空、无空白、不是 URL」。
+ */
+export function extractSunoTextRef(payload: unknown): string | null {
+  const looksLikeRef = (value: string): boolean => {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > 200) return false;
+    if (/\s/.test(trimmed)) return false;
+    return !/^https?:/i.test(trimmed);
+  };
+
+  const visit = (node: unknown): string | null => {
+    if (typeof node === "string") return looksLikeRef(node) ? node.trim() : null;
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = visit(item);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    const record = node as Record<string, unknown>;
+    for (const key of ["clip_id", "clipId", "source_id", "sourceId"]) {
+      const value = record[key];
+      if (typeof value === "string" && looksLikeRef(value)) return value.trim();
+    }
+    for (const key of ["texts", "data", "result", "output", "task", "detail"]) {
+      const hit = visit(record[key]);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  return visit(payload);
+}
+
+/**
  * `validateSunoMusicInput` 语义 key 的中文兜底文案。
  *
  * UI 必须走 `SUNO_VALIDATION_MESSAGE_KEYS` 里的 i18n key（英文界面才不会混出中文）；
@@ -952,6 +1279,12 @@ export const SUNO_VALIDATION_MESSAGES: Record<string, string> = {
   needCoverLyrics: "上传翻唱在歌曲模式下必须给歌词 —— 想让它自己唱就切到「纯音乐」",
   needPrompt: "请先填写主题或描述",
   durationOutOfRange: `目标时长要填 ${SUNO_DURATION_MIN}–${SUNO_DURATION_MAX} 秒 —— 留空表示自动`,
+  needSourceAudio: "这个模式要先上传一段音频 —— 点左上角的「上传音色」",
+  needContinueAt: "从某一秒接着写必须填起点秒数（上传音频那条路平台要求必填）",
+  needSampleRange: "要填起止秒数",
+  needInfillLyrics: "重写某一段要写替换后的新歌词",
+  needSecondClipId: "混搭要选第二首曲子",
+  sampleRangeInvalid: "起点必须早于终点",
   needPersonaName: "存为歌手音色要给这个音色起个名字（1–50 字）",
   personaNameTooLong: `歌手音色名最多 ${SUNO_PERSONA_NAME_MAX} 个字`,
   personaNeedsSong: "用了歌手音色就不能选纯音乐 —— 音色需要人声才能唱出来",
@@ -976,6 +1309,12 @@ export const SUNO_VALIDATION_MESSAGE_KEYS: Record<string, string> = {
   needCoverLyrics: "node.audioGen.suno.needCoverLyrics",
   needPrompt: "node.audioGen.suno.needPrompt",
   durationOutOfRange: "node.audioGen.suno.durationOutOfRange",
+  needSourceAudio: "node.audioGen.suno.needSourceAudio",
+  needContinueAt: "node.audioGen.suno.needContinueAt",
+  needSampleRange: "node.audioGen.suno.needSampleRange",
+  needInfillLyrics: "node.audioGen.suno.needInfillLyrics",
+  needSecondClipId: "node.audioGen.suno.needSecondClipId",
+  sampleRangeInvalid: "node.audioGen.suno.sampleRangeInvalid",
   needPersonaName: "node.audioGen.suno.needPersonaName",
   personaNameTooLong: "node.audioGen.suno.personaNameTooLong",
   personaNeedsSong: "node.audioGen.suno.personaNeedsSong",

@@ -1462,7 +1462,8 @@ export function explainRunningHubFailure(payload: unknown): string | null {
   const code =
     typeof rawCode === 'string' ? rawCode.trim() : typeof rawCode === 'number' ? String(rawCode) : '';
   const message = typeof record.errorMessage === 'string' ? record.errorMessage.trim() : '';
-  // 821 是官方「付费积分余额不足」；消息文本再兜一层，防止平台换码。
+  // 821 是官方「付费积分余额不足」（API 积分那本账）；消息文本再兜一层，防止平台换码。
+  // 必须排在 605 前面：它的文案里也含「余额不足」，顺序反了会翻错账本。
   if (code === '821' || /付费积分|免费积分/.test(message)) {
     return (
       'RunningHub 付费积分不足：消费级 API Key 只能扣「付费积分」，' +
@@ -1470,5 +1471,89 @@ export function explainRunningHubFailure(payload: unknown): string | null {
       '请在 runninghub.cn 充值「积分」（不是充值钱包 RH 币），或改用企业级-共享 API Key。'
     );
   }
+
+  // 605 = 官方「余额不足 / balance is insufficient」（2026-12-02 用户实报，AI 应用接口）。
+  //
+  // 注意：2026-11-08 平台改版后 RH 币已并入「积分」，账户只剩积分一本账，
+  // `accountStatus` 里的 `remainCoins` 只是遗留字段（实测恒为 0）。所以 605 现在
+  // 的含义就是「积分不够这次调用」—— 要么消耗超过余额，要么那些是赠送/活动积分。
+  // 别再说「去充 RH 币」，那本账已经不存在了（用户当场指出过）。
+  if (code === '605' || /balance is insufficient|余额不足|账户余额/i.test(message)) {
+    return (
+      'RunningHub 返回「余额不足」（605）。这条**不在官方错误码表**里（官方对应的是 416 钱包余额不足 / 812 企业版余额不足），' +
+      '通常是 AI 应用内部或上游模型侧的计费拒绝。\n' +
+      '2026-11-08 改版后 RH 币已并入「积分」，要核对的是两处：\n' +
+      '① 积分（remainPoint）：AI 应用 / 工作流按算力结算，余额要够本次任务的预计消耗（重模型、长时长可能上万）；\n' +
+      '② 钱包余额（remainMoney）：应用内部再调第三方模型时另收单次费用。\n' +
+      '请到 runninghub.cn 看「积分」和「钱包」两个数字，哪个是 0 就补哪个。\n' +
+      '还要看 Key 类型：apiType=NORMAL（消费级-会员）除了积分，还要有基础版及以上会员，' +
+      '且只能用「付费积分」——赠送/活动积分不参与 API 扣费；企业级-共享（SHARED）不受会员限制。\n' +
+      '两边都明显够却仍报 605，请把应用 ID、预计消耗与 apiType 一并发给平台客服核对（这个码需要他们查）。'
+    );
+  }
+
   return null;
+}
+
+export const RUNNINGHUB_OUTPUT_EXTENSIONS: Record<"image" | "video" | "audio", RegExp> = {
+  image: /\.(?:png|jpe?g|webp|gif|bmp|tiff?)$/i,
+  video: /\.(?:mp4|webm|mov|mkv|m4v|avi)$/i,
+  audio: /\.(?:mp3|wav|flac|m4a|ogg|aac|opus)$/i,
+};
+
+/**
+ * 递归收集产物条目。两种信封都要认：
+ *
+ * - v1 `/task/openapi/outputs`：`{ data: [{ fileUrl, fileType }] }`
+ * - v2 `/openapi/v2/query`：`{ results: [{ url, nodeId, outputType }] }`
+ *   🔴 少了这一支，长任务会「平台早就出结果、本地却一直轮询到超时」——
+ *   实测任务 41 秒就 SUCCESS 并返回 flac，本地却空转到 20 分钟报「仍在运行」。
+ */
+export function collectRunningHubOutputFiles(value: unknown, depth = 0): Array<{ url: string; fileType: string }> {
+  if (depth > 6 || value == null) return [];
+  if (Array.isArray(value)) return value.flatMap((item) => collectRunningHubOutputFiles(item, depth + 1));
+  if (typeof value !== "object") return [];
+  const record = value as Record<string, unknown>;
+  const v2ResultUrl =
+    typeof record.url === "string" && (record.outputType || record.nodeId)
+      ? record.url.trim()
+      : "";
+  const url =
+    typeof record.fileUrl === "string"
+      ? record.fileUrl.trim()
+      : typeof record.file_url === "string"
+        ? record.file_url.trim()
+        : v2ResultUrl;
+  if (/^https?:\/\//i.test(url)) {
+    const rawType =
+      typeof record.fileType === "string"
+        ? record.fileType
+        : typeof record.file_type === "string"
+          ? record.file_type
+          : typeof record.outputType === "string"
+            ? record.outputType
+            : "";
+    return [{ url, fileType: rawType.trim().toLowerCase() }];
+  }
+  return Object.values(record).flatMap((item) => collectRunningHubOutputFiles(item, depth + 1));
+}
+
+/** 终态「成功」的各种写法（v2 用 SUCCESS，别的网关有 COMPLETED / FINISHED）。 */
+export function isRunningHubSuccessStatus(status: string): boolean {
+  return ["SUCCESS", "SUCCEED", "SUCCEEDED", "COMPLETED", "FINISHED", "DONE"].includes(
+    status.trim().toUpperCase(),
+  );
+}
+
+/** 按期望类型挑产物；挑不到就取第一个（工作流可能同时吐预览图和成片）。 */
+export function pickRunningHubOutputFile(
+  files: Array<{ url: string; fileType: string }>,
+  kind?: "image" | "video" | "audio",
+): string | null {
+  if (!files.length) return null;
+  if (!kind) return files[0]!.url;
+  const pattern = RUNNINGHUB_OUTPUT_EXTENSIONS[kind];
+  const matches = (file: { url: string; fileType: string }) =>
+    pattern.test(file.url) || (file.fileType ? pattern.test(`.${file.fileType}`) : false);
+  return (files.find(matches) ?? files[0]!).url;
 }

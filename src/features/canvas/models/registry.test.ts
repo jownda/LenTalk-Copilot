@@ -32,6 +32,10 @@ describe("isVideoGenerationModelName", () => {
     "tj-sp2.5",
     "video2.0",
     "seedance2.5",
+    // 知鸟 AI 的 MAGI-2：平台在售清单里 category 写的是 chat，
+    // 只能靠名字判据把它带进视频桶，否则「拉取模型 → 视频」永远拉不到。
+    "magi-2",
+    "magi-2-special",
   ])("recognizes %s as a video model", (model) => {
     expect(isVideoGenerationModelName(model)).toBe(true);
   });
@@ -225,6 +229,44 @@ describe("listVideoModels", () => {
       // 已登记、上限本来就只有 15s 的模型不受影响（别把不支持的档位塞给它）
       expect(seedance?.durationOptions).not.toContain(30);
       expect(seedance?.defaultDuration).toBe(5);
+    } finally {
+      useSettingsStore.setState({ customApis: previousCustomApis });
+    }
+  });
+
+  it("MAGI-2 按实测登记：4~30 逐秒、分辨率只有 1080p", () => {
+    // 平台把 magi-2 的 category 标成 chat，档位只能靠实测数据登记：
+    // 4~30 秒逐秒可选、输出固定 1080p。少了这条，用户只能看到通用兜底档
+    // （5/8/10/15/20/30 + 720p），选了 720p 就会被打回。
+    const previousCustomApis = useSettingsStore.getState().customApis;
+    const zhiniao: CustomApiProvider = {
+      id: "知鸟ai",
+      name: "知鸟AI",
+      baseUrl: "https://cuai.token6688.com",
+      apiKey: "",
+      models: [],
+      videoModels: ["magi-2"],
+      audioModels: [],
+      chatModels: [],
+      modelPrices: {},
+      createdAt: Date.now(),
+      requestMode: "sync" as const,
+      protocol: "images" as const,
+      referenceImageField: "images" as const,
+      referenceImageEncoding: "auto" as const,
+      imageTransport: "generations_json" as const,
+    };
+
+    useSettingsStore.setState({ customApis: [zhiniao] });
+    try {
+      const magi = listVideoModels().find((model) => model.id.endsWith("/magi-2"));
+      expect(magi).toBeTruthy();
+      expect(magi?.durationOptions?.[0]).toBe(4);
+      expect(magi?.durationOptions?.slice(-1)[0]).toBe(30);
+      expect(magi?.durationOptions?.length).toBe(27);
+      expect(magi?.durationOptions).toContain(12);
+      expect((magi?.resolutions ?? []).map((option) => option.value)).toEqual(["1080p"]);
+      expect(magi?.defaultDuration).toBe(5);
     } finally {
       useSettingsStore.setState({ customApis: previousCustomApis });
     }

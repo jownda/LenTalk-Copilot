@@ -576,6 +576,10 @@ function createSunoMusicDefaults(): Pick<
   | "sunoDurationSeconds"
   | "sunoPersonaId"
   | "sunoStablePriority"
+  | "sunoStartS"
+  | "sunoEndS"
+  | "sunoInfillLyrics"
+  | "sunoSecondClipId"
 > {
   return {
     sunoOperation: "generate",
@@ -598,6 +602,10 @@ function createSunoMusicDefaults(): Pick<
     sunoDurationSeconds: null,
     sunoPersonaId: "",
     sunoStablePriority: true,
+    sunoStartS: "",
+    sunoEndS: "",
+    sunoInfillLyrics: "",
+    sunoSecondClipId: "",
   };
 }
 
@@ -725,17 +733,17 @@ const motionControlNodeDefinition: CanvasNodeDefinition<MotionControlNodeData> =
 /**
  * RunningHub 工作流节点。
  *
- * 默认尺寸比其它生成节点高：它要容纳「工作流导入区 + 参数表单 + 素材槽」三段，
- * 420×640 刚好让参数区在默认高度下能露出两三个节点分组，不用一进来就滚。
- * 参数表单本身是可滚动的（`flex-1 min-h-0 overflow-y-auto`），拉高节点就能看更多。
+ * 「AI 应用」节点：默认看图库（按分类排的应用卡片），点一张卡进应用详情
+ * （按该应用真实输入项渲染的表单 + 底部运行栏）。两个视图共用同一个节点尺寸。
  */
 const runningHubWorkflowNodeDefinition: CanvasNodeDefinition<RunningHubWorkflowNodeData> = {
   type: CANVAS_NODE_TYPES.runningHubWorkflow,
-  menuLabelKey: "node.menu.runningHubWorkflow",
-  menuIcon: "workflow",
+  menuLabelKey: "node.menu.aiApps",
+  // 用网格图标：这个节点已经不是「一条工作流」，而是一排应用卡片。
+  menuIcon: "layout",
   visibleInMenu: true,
-  // promptInput 关掉：提示词由工作流自己的 CLIPTextEncode 节点承载，节点顶部的
-  // 通用提示词框在这里没有意义（会让人以为能直接写进模型）。
+  // promptInput 关掉：应用自己有「描述词」输入框，节点顶部的通用提示词框在这里
+  // 没有意义（会让人以为能直接写进模型）。
   capabilities: { toolbar: true, promptInput: false },
   connectivity: { sourceHandle: true, targetHandle: true, connectMenu: { fromSource: true, fromTarget: false } },
   createDefaultData: () => ({
@@ -745,11 +753,15 @@ const runningHubWorkflowNodeDefinition: CanvasNodeDefinition<RunningHubWorkflowN
     workflowJson: "",
     workflowValues: {},
     workflowOutputKind: undefined,
+    rhAppId: "",
+    rhAppInputs: {},
     isGenerating: false,
     generationError: null,
     outputUrl: null,
   }),
-  defaultSize: { width: 420, height: 640 },
+  // 图库是 **四列竖版封面**（3:4，和平台应用海报同比例）：780 宽每列约 177，
+  // 封面高 236。760 高刚好完整放下两行 —— 一行被裁一半会让人以为图库坏了。
+  defaultSize: { width: 780, height: 760 },
 };
 
 /**

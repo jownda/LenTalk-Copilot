@@ -4,7 +4,10 @@ import {
   RUNNINGHUB_VIDEO_ENDPOINTS,
   RUNNINGHUB_VIDEO_TRANSPORT,
   buildRunningHubRequestBody,
+  collectRunningHubOutputFiles,
   explainRunningHubFailure,
+  isRunningHubSuccessStatus,
+  pickRunningHubOutputFile,
   isRunningHubBaseUrl,
   isRunningHubVideoEndpoint,
   resolveRunningHubAspectRatioOptions,
@@ -565,9 +568,97 @@ describe('explainRunningHubFailure', () => {
     expect(explainRunningHubFailure({ errorCode: '9999', errorMessage: '付费积分不足' })).not.toBeNull();
   });
 
+  it('605 余额不足：点明 AI 应用扣的是 RH 币，不是徽章上的 API 积分', () => {
+    // 实测信封(2026-12-02, 企业级-共享 Key, remainCoins=0 / remainPoint=10530)。
+    const message = explainRunningHubFailure({
+      taskId: '',
+      status: '',
+      errorCode: '605',
+      errorMessage: 'Your balance is insufficient. Please top up your account. | 您的账户余额不足，请充值。',
+      results: null,
+      clientId: '',
+      promptTips: '',
+      failedReason: {},
+      usage: null,
+      parentTaskId: null,
+      taskUsageList: null,
+    });
+    expect(message).toContain('605');
+    // 官方错误码表里没有 605，文案要点明这点，并让用户同时看「积分」和「钱包」
+    expect(message).toContain('不在官方错误码表');
+    expect(message).toContain('钱包');
+    // 改版后没有 RH 币了：只能说明它并入积分，不能再让用户去充 RH 币
+    expect(message).toContain('RH 币已并入');
+    // 不能翻成 821 那套「付费积分」话术，否则用户会去充错东西
+    expect(message).not.toContain('付费积分不足');
+  });
+
+  it('821 与 605 是两本账，互不抢占', () => {
+    const paid = explainRunningHubFailure({ errorCode: '821', errorMessage: '付费积分余额不足' });
+    const coins = explainRunningHubFailure({ errorCode: '605', errorMessage: '余额不足，请充值' });
+    expect(paid).toContain('付费积分不足');
+    expect(coins).toContain('RH 币');
+    expect(paid).not.toBe(coins);
+  });
+
   it('认不出的错误返回 null, 交给调用方退回原始 JSON', () => {
     expect(explainRunningHubFailure({ errorCode: '1001', errorMessage: 'Invalid URL' })).toBeNull();
     expect(explainRunningHubFailure(null)).toBeNull();
     expect(explainRunningHubFailure('boom')).toBeNull();
+  });
+});
+
+describe('RunningHub 产物解析', () => {
+  it('认得 v2 /openapi/v2/query 的 results[].url（任务 41 秒就完成却本地空转 20 分钟的那个 bug）', () => {
+    // 用户实报信封(2026-12-02, 任务 2128090555241168898)：产物在 results[].url + outputType，
+    // 而收集器以前只认 fileUrl/file_url，于是永远挑不到文件、一直轮询到超时。
+    const payload = {
+      taskId: '2128090555241168898',
+      status: 'SUCCESS',
+      errorCode: '',
+      errorMessage: '',
+      results: [
+        {
+          url: 'https://rh-comfyui01.tos-cn-beijing.volces.com/x/output/audio/ComfyUI_00001_tkfpq.flac',
+          nodeId: '121',
+          outputType: 'flac',
+          text: null,
+          zindex: null,
+        },
+      ],
+      usage: { settleMode: 'POINT', chargedPoint: '6.97' },
+    };
+
+    const files = collectRunningHubOutputFiles(payload);
+    expect(files).toHaveLength(1);
+    expect(files[0]!.url).toContain('ComfyUI_00001_tkfpq.flac');
+    expect(files[0]!.fileType).toBe('flac');
+    // 期望音频时要挑得出，期望别的类型时也不能挑空（兜底取第一个）
+    expect(pickRunningHubOutputFile(files, 'audio')).toContain('.flac');
+    expect(pickRunningHubOutputFile(files, 'video')).toContain('.flac');
+  });
+
+  it('仍认 v1 /task/openapi/outputs 的 data[].fileUrl', () => {
+    const payload = {
+      code: 0,
+      data: [{ fileUrl: 'https://cdn.example.com/a.mp4', fileType: 'mp4' }],
+    };
+    const files = collectRunningHubOutputFiles(payload);
+    expect(files).toHaveLength(1);
+    expect(pickRunningHubOutputFile(files, 'video')).toContain('a.mp4');
+  });
+
+  it('不会把 netWssUrl 之类的普通字段当成产物', () => {
+    const payload = { netWssUrl: 'wss://example.com/ws', url: 'https://not-a-result.example.com/x' };
+    expect(collectRunningHubOutputFiles(payload)).toHaveLength(0);
+  });
+
+  it('SUCCESS 的各种写法都算成功终态', () => {
+    for (const status of ['SUCCESS', 'success', 'COMPLETED', 'SUCCEEDED', 'DONE']) {
+      expect(isRunningHubSuccessStatus(status)).toBe(true);
+    }
+    for (const status of ['RUNNING', 'QUEUED', 'FAILED', '']) {
+      expect(isRunningHubSuccessStatus(status)).toBe(false);
+    }
   });
 });

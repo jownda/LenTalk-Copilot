@@ -12,6 +12,7 @@ import {
   generateVideo,
   getGenerateVideoJob,
   inspectRunningHubWorkflow as inspectRunningHubWorkflowCommand,
+  runRunningHubAiApp as runRunningHubAiAppCommand,
   runRunningHubWorkflow as runRunningHubWorkflowCommand,
   upscaleVideo as upscaleVideoCommand,
   getGenerateImageJob,
@@ -148,6 +149,7 @@ import type {
   GenerateVideoPayload,
   CharacterSwapVideoPayload,
   InspectRunningHubWorkflowPayload,
+  RunRunningHubAppPayload,
   RunRunningHubWorkflowPayload,
   UpscaleVideoPayload,
 } from "../application/ports";
@@ -1347,6 +1349,31 @@ export const tauriAiGateway: AiGateway = {
     if (payload.outputKind === "audio") return outputUrl;
     return await persistVideoLocally(outputUrl);
   },
+  /**
+   * 执行一个 RunningHub「AI 应用」。
+   *
+   * 平台返回的产物地址只有 24 小时有效期，所以这里立刻转成本地文件（图像/视频），
+   * 与工作流通道保持同一处理 —— 否则用户隔天再打开工程，画面就是空的。
+   */
+  runRunningHubApp: async (payload: RunRunningHubAppPayload) => {
+    const api = useSettingsStore
+      .getState()
+      .customApis.find((item) => item.id === payload.model.split("/")[0]?.replace("custom:", ""));
+    const providerBaseUrl =
+      typeof payload.extraParams?.provider_base_url === "string"
+        ? payload.extraParams.provider_base_url
+        : (api?.baseUrl ?? "");
+    const outputUrl = await runRunningHubAiAppCommand({
+      model: payload.model,
+      appId: payload.appId,
+      nodeInfoList: payload.nodeInfoList,
+      outputKind: payload.outputKind,
+      extra_params: { ...payload.extraParams, provider_base_url: providerBaseUrl },
+    });
+    if (payload.outputKind === "image") return await persistImageLocally(outputUrl);
+    if (payload.outputKind === "audio") return outputUrl;
+    return await persistVideoLocally(outputUrl);
+  },
   /** 拉取工作流 JSON：拿到的是原文，解析交给 `parseRunningHubWorkflow`。 */
   inspectRunningHubWorkflow: async (payload: InspectRunningHubWorkflowPayload) => {
     const api = useSettingsStore
@@ -1380,7 +1407,7 @@ export const tauriAiGateway: AiGateway = {
       const referenceAudio = payload.referenceAudio?.trim() ? [payload.referenceAudio.trim()] : undefined;
       const canvasExecutable = useJimengCanvasCliStore.getState().executable;
       const canvasProjectId = await ensureJimengCanvasProject(canvasExecutable);
-      return await persistAudioLocally(
+      return [await persistAudioLocally(
         await generateJimengCanvasAudio({
           executable: canvasExecutable,
           projectId: canvasProjectId,
@@ -1390,7 +1417,7 @@ export const tauriAiGateway: AiGateway = {
           duration: isMusic ? 30 : undefined,
           referenceAudio,
         }),
-      );
+      )];
     }
     if (payload.model.startsWith(`${RUNNINGHUB_CLI_PROVIDER_ID}/`)) {
       const endpoint = payload.model.slice(`${RUNNINGHUB_CLI_PROVIDER_ID}/`.length);
@@ -1408,7 +1435,7 @@ export const tauriAiGateway: AiGateway = {
           : "",
         endpoint.includes("music-2.6") ? `lyrics=${payload.lyrics ?? payload.prompt}` : "",
       ].filter(Boolean);
-      return await persistAudioLocally(
+      return [await persistAudioLocally(
         await generateRunningHubCliModel({
           executable: useRunningHubCliStore.getState().executable,
           endpoint,
@@ -1416,7 +1443,7 @@ export const tauriAiGateway: AiGateway = {
           params,
           output_kind: "audio",
         }),
-      );
+      )];
     }
     const injected = injectCustomApiRequestMode(payload);
     return await generateAudio({
@@ -1451,6 +1478,10 @@ export const tauriAiGateway: AiGateway = {
       suno_bitrate: payload.suno?.bitrate,
       suno_duration: payload.suno?.durationSeconds ?? undefined,
       suno_persona_id: payload.suno?.personaId,
+      suno_start_s: payload.suno?.startS,
+      suno_end_s: payload.suno?.endS,
+      suno_infill_lyrics: payload.suno?.infillLyrics,
+      suno_second_clip_id: payload.suno?.secondClipId,
       extra_params: injected.extraParams,
     });
   },

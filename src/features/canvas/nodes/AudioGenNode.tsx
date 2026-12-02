@@ -739,7 +739,7 @@ export const AudioGenNode = memo(function AudioGenNode({
         if (selectedModel.providerId !== RUNNINGHUB_CLI_PROVIDER_ID) {
           await canvasAiGateway.setApiKey(selectedModel.providerId, apiKey);
         }
-        const audioUrl = await canvasAiGateway.generateAudio({
+        const audioUrls = await canvasAiGateway.generateAudio({
           prompt,
           model: selectedModel.id,
           audioKind,
@@ -775,6 +775,10 @@ export const AudioGenNode = memo(function AudioGenNode({
                 // 「自动」= 不发这个字段; 协议层还会再按 generate 过滤一次。
                 durationSeconds: typeof data.sunoDurationSeconds === "number" ? data.sunoDurationSeconds : null,
                 personaId: typeof data.sunoPersonaId === "string" ? data.sunoPersonaId : undefined,
+                startS: typeof data.sunoStartS === "string" ? data.sunoStartS : undefined,
+                endS: typeof data.sunoEndS === "string" ? data.sunoEndS : undefined,
+                infillLyrics: typeof data.sunoInfillLyrics === "string" ? data.sunoInfillLyrics : undefined,
+                secondClipId: typeof data.sunoSecondClipId === "string" ? data.sunoSecondClipId : undefined,
               }
             : undefined,
           mmxParams: isMmxStudio
@@ -810,6 +814,10 @@ export const AudioGenNode = memo(function AudioGenNode({
           status: "succeeded",
           durationMs: Date.now() - generationStartedAt,
         });
+        const audioUrl = audioUrls[0];
+        if (!audioUrl) {
+          throw new Error("音频生成失败: 平台没有返回任何结果文件");
+        }
         updateNodeData(outputId, {
           sourcePath: audioUrl,
           generationResultProtected: true,
@@ -827,6 +835,39 @@ export const AudioGenNode = memo(function AudioGenNode({
               }
             : {}),
         });
+        /**
+         * Suno 的「生成」一次出**两首**（平台行为，不是我们拆的）。
+         *
+         * 第一首落在预建的输出节点上，其余各建一个同级音频节点 —— 每首都有自己的
+         * clip 标识（由链路层按 URL 配对写进内存表），所以下游的续写/翻唱/分离/出片
+         * 都能各自指向正确的那一首。
+         */
+        if (audioUrls.length > 1) {
+          const anchor = useCanvasStore.getState().nodes.find((node) => node.id === outputId);
+          const originX = anchor?.position.x ?? 0;
+          const originY = anchor?.position.y ?? 0;
+          const stackStep = AUDIO_NODE_DEFAULT_HEIGHT + 28;
+          audioUrls.slice(1).forEach((url, index) => {
+            const extraId = addNode(
+              CANVAS_NODE_TYPES.audio,
+              { x: originX, y: originY + stackStep * (index + 1) },
+              {
+                displayName: isSunoMusic
+                  ? `${prompt ? prompt.slice(0, 12) : t("node.audioGen.suno.studioPrefix")} · 第${index + 2}首`
+                  : t("node.audioGen.suno.studioPrefix"),
+                mediaType: "audio",
+                aspectRatio: DEFAULT_ASPECT_RATIO,
+                sourcePath: url,
+                generationResultProtected: true,
+                ...(isSunoMusic
+                  ? { sunoResultClipId: resolveSunoClipIdForSource(url) ?? undefined }
+                  : {}),
+              },
+            );
+            updateNodeSize(extraId, AUDIO_NODE_DEFAULT_WIDTH, AUDIO_NODE_DEFAULT_HEIGHT);
+            addEdge(id, extraId);
+          });
+        }
         // 没有官方试听的音色(legacy 44 条)第一次被用来合成成功后, 把这份结果收编为
         // 它的本地试听 —— 下次在下拉里就能直接点着听, 不用再花一次合成的钱。
         // 有官方样本的不收(官方的更好), 非官方系统音色/非 MiniMax 页不归这条管。
@@ -932,28 +973,8 @@ export const AudioGenNode = memo(function AudioGenNode({
       addEdge,
       addNode,
       audioKind,
-      data.mmxEmotion,
-      data.mmxPitch,
-      data.mmxSoundEffect,
-      data.mmxSpeed,
-      data.mmxTier,
-      data.mmxVersion,
-      data.sunoClipId,
-      data.sunoContinueAt,
-      data.sunoContinueClipId,
-      data.sunoBitrate,
-      data.sunoCoverClipId,
-      data.sunoDurationSeconds,
-      data.sunoMode,
-      data.sunoPersonaId,
-      data.sunoSampleRate,
-      data.sunoNegativeTags,
-      data.sunoOperation,
+      data,
       effectiveSunoOperation,
-      data.sunoStyle,
-      data.sunoTitle,
-      data.sunoVersion,
-      data.sunoVocalGender,
       durationSeconds,
       emotion,
       emotionIntensity,
@@ -967,6 +988,7 @@ export const AudioGenNode = memo(function AudioGenNode({
       indexTtsMode,
       indexTtsPronunciation,
       instructions,
+      isIndexTts,
       isMmxStudio,
       isSunoMusic,
       layout,
@@ -1265,14 +1287,7 @@ export const AudioGenNode = memo(function AudioGenNode({
       }
     },
     [
-      data.mmxCloneModel,
-      data.mmxCloneVoiceId,
-      data.mmxCloneVoiceName,
-      data.mmxDesignModel,
-      data.mmxDesignVoiceId,
-      data.mmxDesignVoiceName,
-      data.voiceDesignPreviewText,
-      data.voiceDesignPrompt,
+      data,
       family,
       familyModels,
       format,
@@ -1309,7 +1324,7 @@ export const AudioGenNode = memo(function AudioGenNode({
       setActiveCard("voice-preview");
       try {
         await canvasAiGateway.setApiKey(speechModel.providerId, apiKey);
-        const source = await canvasAiGateway.generateAudio({
+        const [source] = await canvasAiGateway.generateAudio({
           prompt: t("node.audioGen.previewSentence", { voice: voiceId }),
           model: speechModel.id,
           audioKind: "speech",
@@ -1346,10 +1361,7 @@ export const AudioGenNode = memo(function AudioGenNode({
       }
     },
     [
-      data.mmxCloneVoiceId,
-      data.mmxDesignVoiceId,
-      data.mmxTier,
-      data.mmxVersion,
+      data,
       familyModels,
       format,
       id,
@@ -1381,7 +1393,7 @@ export const AudioGenNode = memo(function AudioGenNode({
       const { apiKey, baseUrl } = resolveProviderContext(selectedModel);
       if (!apiKey) throw new Error(t("node.audioGen.needApiKey"));
       await canvasAiGateway.setApiKey(selectedModel.providerId, apiKey);
-      const generated = await canvasAiGateway.generateAudio({
+      const [generated] = await canvasAiGateway.generateAudio({
         prompt: t("node.audioGen.previewSentence", { voice: previewVoice }),
         model: selectedModel.id,
         audioKind: "speech",

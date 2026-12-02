@@ -31,7 +31,6 @@ import {
   SUNO_DURATION_MAX,
   SUNO_DURATION_MIN,
   SUNO_DURATION_PRESETS,
-  SUNO_MEDIA_OPERATIONS,
   SUNO_MODES,
   SUNO_MODE_LABEL_KEYS,
   SUNO_MUSIC_UNIT_PRICE,
@@ -48,8 +47,6 @@ import {
   SUNO_VOCAL_GENDER_LABEL_KEYS,
   SUNO_WILD_VERSION,
   SUNO_VALIDATION_MESSAGE_KEYS,
-  sunoClipNodeField,
-  sunoAudioUrlNodeField,
   validateSunoMusicInput,
   type SunoOperation,
 } from "@/commands/sunoMusic";
@@ -125,10 +122,6 @@ const TEXTAREA_BASE =
 const TEXTAREA_BOXED = `${TEXTAREA_BASE} rounded-md border border-border-dark bg-bg-dark/60 focus:border-white/25`;
 const TEXTAREA_BARE = `${TEXTAREA_BASE} bg-transparent`;
 
-/** 每个操作把「源 clip」写到哪个节点字段 —— 由 `sunoMusic.ts` 的规格表推导。 */
-const clipFieldByOperation = (operation: SunoOperation): keyof AudioGenNodeData | null =>
-  sunoClipNodeField(operation) as keyof AudioGenNodeData | null;
-
 function readString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
@@ -153,6 +146,7 @@ function PillSelect({
   placement = "up",
   align = "left",
   className,
+  panelClassName,
 }: {
   label?: string;
   value: string;
@@ -163,6 +157,8 @@ function PillSelect({
   placement?: "up" | "down";
   align?: "left" | "right";
   className?: string;
+  /** 浮层附加样式（宽度 / 最大高度）—— 模式菜单条目多，需要更宽的板子。 */
+  panelClassName?: string;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -197,6 +193,8 @@ function PillSelect({
         <div
           role="listbox"
           className={`nodrag nowheel absolute z-40 max-h-56 min-w-full overflow-y-auto rounded-lg border border-[rgba(255,255,255,0.16)] bg-surface-dark p-1 shadow-xl ui-scrollbar ${
+            panelClassName ?? ""
+          } ${
             placement === "up" ? "bottom-[calc(100%+6px)]" : "top-[calc(100%+6px)]"
           } ${align === "right" ? "right-0" : "left-0"}`}
           onWheelCapture={(event) => event.stopPropagation()}
@@ -277,9 +275,11 @@ function TagChips({
  * 知鸟 Suno 音乐台 —— 一块面板做完「写歌 → 定规格 → 出片」。
  *
  * 三条设计约束（都是踩过之后定下的）：
- *   1. **默认就是「文生歌曲」**：不接任何素材也能直接写歌出片。需要音频/曲子的模式
- *      （上传翻唱、翻唱、续写、分离、出片、拼接）统一从「上传音色」进 —— 先把模式选对，
- *      再选素材，避免「填了源却还在生成模式」这种白扣费的局面；
+ *   1. **「上传音色」只负责上传，「模式」只负责换模式**：两个按钮各管一件事。
+ *      默认模式是「文生歌曲」（不需要素材，此时上传音色是禁用的）；需要音频的模式
+ *      （上传翻唱）先把模式切过去，上传按钮才可用 —— 避免「填了源却还在生成模式」
+ *      这种白扣费的局面。源 clip（续写/翻唱/分离/出片/拼接）不在面板里选：点节点
+ *      顶部素材条右上角的音符角标即可设为源；
  *   2. **风格只有一处输入**：风格标签库与排除风格库都挂在「风格描述」下面，点标签就是
  *      在描述这首歌，不再另设同名的输入框；
  *   3. **下拉一律自绘**：原生 `<select>` 的弹层是系统白底，暗色界面里看不清，所以
@@ -312,25 +312,100 @@ export function SunoMusicStudio({
   const operation: SunoOperation = normalizeSunoOperation(rawOperation);
   const selectedModel = models.find((model) => model.id === readString(data.model));
   const supportedOperations = selectedModel?.sunoSupportedOperations;
-  /** 下拉只列「出片」类操作 —— `lyrics` / `persona` 是工具按钮, 不是生成动作。 */
-  const operationOptions = SUNO_MEDIA_OPERATIONS.filter(
-    (item) => !supportedOperations || supportedOperations.includes(item),
+  /** 模型不支持的操作一律不出现（RunningHub 的单曲目应用只注册了 generate）。 */
+  const opSupported = useCallback(
+    (candidate: SunoOperation) => !supportedOperations || supportedOperations.includes(candidate),
+    [supportedOperations],
   );
+
   /**
-   * 默认「文生歌曲」。旧节点里若存着 `lyrics` / `persona`（文本类操作）或模型不支持的值,
-   * 这里回落到 `generate` —— 面板永远显示一个能提交的模式。
+   * 面板上的「模式」只有 7 个入口（默认文生歌曲 + 用户列的 6 种动作），
+   * 但它们背后可能是**两个平台操作**：同一件事，素材是「已生成的曲子」就走 clip 那条，
+   * 是「上传的音频」就走 upload_* 那条。平台对两者分别有专门的 operation。
    */
-  const effectiveOperation = operationOptions.includes(operation) ? operation : "generate";
+  const clipSource = {
+    cover: readString(data.sunoCoverClipId).trim(),
+    extend: readString(data.sunoContinueClipId).trim(),
+    clip: readString(data.sunoClipId).trim(),
+  };
+
+  type StudioIntent =
+    | "generate"
+    | "cover"
+    | "extend"
+    | "reference"
+    | "addVocals"
+    | "addInstrumental"
+    | "sample";
+
+  /** 某个模式在当前素材下该用哪个平台操作。 */
+  const opForIntent = useCallback(
+    (intent: StudioIntent): SunoOperation => {
+      switch (intent) {
+        case "cover":
+          // 有已生成的曲子 → cover；只有上传音频 → upload_cover（平台免 import 的那条）。
+          return clipSource.cover ? "cover" : "upload_cover";
+        case "extend":
+          return clipSource.extend ? "extend" : "upload_extend";
+        case "reference":
+          return "inspo";
+        case "addVocals":
+          return "add_vocals";
+        case "addInstrumental":
+          return "add_instrumental";
+        case "sample":
+          return "sample";
+        default:
+          return "generate";
+      }
+    },
+    [clipSource.cover, clipSource.extend],
+  );
+
+  /** 当前操作反推回模式 —— 节点里存的是操作，界面要显示成模式。 */
+  const intentOfOperation = (op: SunoOperation): StudioIntent => {
+    if (op === "cover" || op === "upload_cover") return "cover";
+    if (op === "extend" || op === "upload_extend") return "extend";
+    if (op === "inspo") return "reference";
+    if (op === "add_vocals") return "addVocals";
+    if (op === "add_instrumental") return "addInstrumental";
+    if (op === "sample") return "sample";
+    return "generate";
+  };
+
+  const intentOrder: StudioIntent[] = [
+    "generate",
+    "cover",
+    "extend",
+    "reference",
+    "addVocals",
+    "addInstrumental",
+    "sample",
+  ];
+  /**
+   * 旧节点可能存着本次改版前才有的操作（分离 / 出片 / 拼接 / 存储音色…）。
+   * 那些不在新模式表里，一律回落成「文生歌曲」，面板永远显示一个能提交的模式。
+   */
+  const effectiveIntent: StudioIntent = intentOrder.includes(intentOfOperation(operation))
+    ? intentOfOperation(operation)
+    : "generate";
+  /**
+   * 「Suno 工具」挖出来的三个操作（加一条音轨 / 重写某一段 / 和另一首混搭）
+   * 不在模式下拉里 —— 它们是从某首歌的菜单直接落到节点上的。这类操作**原样沿用**
+   * 节点里存的值，不能被 `opForIntent` 回落到「文生歌曲」。
+   */
+  const TOOL_OPERATIONS: SunoOperation[] = ["add_stem", "replace_section", "mashup"];
+  const isToolOperation = TOOL_OPERATIONS.includes(operation);
+  const effectiveOperation: SunoOperation = isToolOperation ? operation : opForIntent(effectiveIntent);
   const spec = SUNO_OPERATION_SPECS[effectiveOperation];
-  const needsAudioSource = spec.audioUrlSource === "cover_audio_url";
-  const needsClipSource = Boolean(spec.clipSource);
   /**
-   * 有没有「需要素材」的模式可选。
-   *
-   * 有些端点（RunningHub 单曲目应用）只注册了 `generate`，那种情况下「上传音色」点了
-   * 也只有一个选项 —— 不如直接禁掉并说明，免得用户以为上传坏了。
+   * 「上传音色」什么时候可用：
+   *   - 操作本身吃上传音频（翻唱上传 / 上传续写 / 参考生成）；
+   *   - 或者吃 clip、但允许用上传音频先 import 换 clip（加人声 / 加伴奏 / 截一段扩写）。
+   * 默认的文生歌曲不吃任何素材，所以按钮是禁用的。
    */
-  const hasSourceModes = operationOptions.some((item) => item !== "generate");
+  const canUploadAudio = spec.audioUrlSource !== null || spec.clipSource === "clip_id";
+  const needsClipSource = spec.clipSource !== null;
 
   const mode = normalizeSunoMode(readString(data.sunoMode));
   const version = normalizeSunoVersion(readString(data.sunoVersion));
@@ -351,11 +426,16 @@ export function SunoMusicStudio({
   const title = readString(data.sunoTitle);
   const negativeTags = readString(data.sunoNegativeTags);
   const continueAt = readString(data.sunoContinueAt);
+  const startS = readString(data.sunoStartS);
+  const endS = readString(data.sunoEndS);
 
-  const clipField = clipFieldByOperation(effectiveOperation);
-  const clipValue = clipField ? readString(data[clipField]) : "";
-  const audioUrlField = sunoAudioUrlNodeField(effectiveOperation) as keyof AudioGenNodeData | null;
-  const coverAudioUrl = audioUrlField ? readString(data[audioUrlField]) : "";
+  /**
+   * 上传音频只有一个槽位（`sunoCoverAudioUrl`）—— 三种平台字段（cover_audio_url /
+   * audio_url / audio_urls）都从它取值，加人声/加伴奏/截段这类走 clip 的模式也用它
+   * 兜底（链路会先 import 换 clip）。所以这里**不能**按当前操作去取，否则切到 clip
+   * 模式后明明传过音频却显示成没传。
+   */
+  const coverAudioUrl = readString(data.sunoCoverAudioUrl);
   /** 上游音频去重（同一段音频可能被多个节点指向）。 */
   const audioOptions = audioCandidates.filter(
     (candidate, index) =>
@@ -373,6 +453,11 @@ export function SunoMusicStudio({
     continueClipId: readString(data.sunoContinueClipId),
     coverClipId: readString(data.sunoCoverClipId),
     coverAudioUrl,
+    sourceAudioUrl: coverAudioUrl,
+    startS,
+    endS,
+    infillLyrics: readString(data.sunoInfillLyrics),
+    secondClipId: readString(data.sunoSecondClipId),
     durationSeconds: durationValue,
     personaId,
   });
@@ -385,25 +470,21 @@ export function SunoMusicStudio({
 
   const [lyricsExpanded, setLyricsExpanded] = useState(false);
   const [personaOpen, setPersonaOpen] = useState(false);
-  const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [personaDraftName, setPersonaDraftName] = useState("");
   const [personaClipDraft, setPersonaClipDraft] = useState("");
   const [savingAudio, setSavingAudio] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const personaRef = useRef<HTMLDivElement>(null);
-  const modeMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!personaOpen && !modeMenuOpen) return;
+    if (!personaOpen) return;
     const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as globalThis.Node;
-      if (personaRef.current?.contains(target) || modeMenuRef.current?.contains(target)) return;
+      if (personaRef.current?.contains(event.target as globalThis.Node)) return;
       setPersonaOpen(false);
-      setModeMenuOpen(false);
     };
     document.addEventListener("mousedown", onPointerDown, true);
     return () => document.removeEventListener("mousedown", onPointerDown, true);
-  }, [personaOpen, modeMenuOpen]);
+  }, [personaOpen]);
 
   /**
    * 把「上传音色」的源写到节点。
@@ -427,7 +508,6 @@ export function SunoMusicStudio({
   }, []);
 
   const chooseLocalAudio = useCallback(async () => {
-    setModeMenuOpen(false);
     if (!isTauri()) {
       fileInputRef.current?.click();
       return;
@@ -467,14 +547,19 @@ export function SunoMusicStudio({
    * 选「上传翻唱」时顺手打开文件选择 —— 这是「先选模式再选素材」这条流程的下一步，
    * 不给用户再去找一次按钮。取消选择也不会丢模式：下面那块「源音频」区还在。
    */
-  const selectOperation = useCallback(
-    (next: SunoOperation) => {
-      setModeMenuOpen(false);
-      if (next === effectiveOperation) return;
-      onChange({ sunoOperation: next });
-      if (next === "upload_cover" && !coverAudioUrl) void chooseLocalAudio();
+  /**
+   * 换模式。
+   *
+   * 不再顺手开文件对话框：「上传音色」是独立的动作按钮，模式只负责换模式。
+   * 两者绑在一起时，用户想「先看看别的模式」也会被弹一个文件选择框拦下来。
+   */
+  const selectIntent = useCallback(
+    (next: StudioIntent) => {
+      if (next === effectiveIntent) return;
+      // 写进节点的是**平台操作**（cover / upload_cover …），界面显示的是模式。
+      onChange({ sunoOperation: opForIntent(next) });
     },
-    [chooseLocalAudio, coverAudioUrl, effectiveOperation, onChange],
+    [effectiveIntent, onChange, opForIntent],
   );
 
   const toggleStablePriority = useCallback(() => {
@@ -497,7 +582,6 @@ export function SunoMusicStudio({
   const coverAudioLabel = coverAudioUrl
     ? coverAudioUrl.split(/[\\/]/).pop() || coverAudioUrl
     : t("node.audioGen.suno.coverAudioUnset");
-  const operationLabel = t(SUNO_OPERATION_LABEL_KEYS[effectiveOperation]);
 
   /**
    * 模式菜单：**文生歌曲永远在第一位**，其余按平台 enum 顺序。
@@ -505,15 +589,46 @@ export function SunoMusicStudio({
    * 用 Set 去重是因为 `SUNO_MEDIA_OPERATIONS` 本身已含 `generate`，直接拼接会出现
    * 两条「文生歌曲」；而某些渠道的自定义操作子集里未必有 generate，所以以它打头再并集。
    */
-  const modeSequence: SunoOperation[] = Array.from(new Set<SunoOperation>(["generate", ...operationOptions]));
-  const modeOptions = modeSequence.map((item) => ({
-    value: item,
-    label: t(SUNO_OPERATION_LABEL_KEYS[item]),
-    hint:
-      item === "generate"
-        ? t("node.audioGen.suno.modeHintGenerate")
-        : t("node.audioGen.suno.modeHintNeedsSource"),
-  }));
+  const intentLabelKeys: Record<StudioIntent, string> = {
+    generate: "node.audioGen.suno.intents.generate",
+    cover: "node.audioGen.suno.intents.cover",
+    extend: "node.audioGen.suno.intents.extend",
+    reference: "node.audioGen.suno.intents.reference",
+    addVocals: "node.audioGen.suno.intents.addVocals",
+    addInstrumental: "node.audioGen.suno.intents.addInstrumental",
+    sample: "node.audioGen.suno.intents.sample",
+  };
+  /** 每个模式背后可能的平台操作 —— 用来在模型不支持时把它从菜单里摘掉。 */
+  const intentOperations: Record<StudioIntent, SunoOperation[]> = {
+    generate: ["generate"],
+    cover: ["cover", "upload_cover"],
+    extend: ["extend", "upload_extend"],
+    reference: ["inspo"],
+    addVocals: ["add_vocals"],
+    addInstrumental: ["add_instrumental"],
+    sample: ["sample"],
+  };
+  const baseModeOptions = intentOrder
+    .filter((intent) => intentOperations[intent].some(opSupported))
+    .map((intent) => ({
+      value: intent as string,
+      label: t(intentLabelKeys[intent]),
+      hint:
+        intent === "generate"
+          ? t("node.audioGen.suno.modeHintGenerate")
+          : t("node.audioGen.suno.modeHintNeedsSource"),
+    }));
+  /** 工具操作没有对应的「模式」，临时插一项，让下拉能显示当前状态。 */
+  const modeOptions = isToolOperation
+    ? [
+        {
+          value: operation as string,
+          label: t(SUNO_OPERATION_LABEL_KEYS[operation]),
+          hint: t("node.audioGen.suno.modeHintNeedsSource"),
+        },
+        ...baseModeOptions,
+      ]
+    : baseModeOptions;
 
   /** 参数栏里那些「标签 + 值」的胶囊，统一走自绘下拉。 */
   const renderParam = (
@@ -535,58 +650,38 @@ export function SunoMusicStudio({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      {/* ---- 顶栏：模式 + 计费 ----
-          模式入口只有「上传音色」一处；默认文生歌曲，不需要任何素材。 */}
+      {/* ---- 顶栏：上传音色 + 模式 + 计费 ----
+          两个按钮职责分开：「上传音色」只负责选本地音频（仅上传翻唱模式可用），
+          「模式」下拉负责换模式（文生歌曲 / 上传翻唱 / 续写 / 分离 …）。 */}
       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-        <div ref={modeMenuRef} className="relative">
-          <button
-            type="button"
-            className={`${PILL_CLASS} pr-2`}
-            disabled={savingAudio || !hasSourceModes}
-            title={
-              hasSourceModes
-                ? t("node.audioGen.suno.uploadVoiceHint")
-                : t("node.audioGen.suno.uploadVoiceUnsupported")
-            }
-            aria-haspopup="menu"
-            aria-expanded={modeMenuOpen}
-            onClick={() => setModeMenuOpen((current) => !current)}
-          >
-            {savingAudio ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-            {t("node.audioGen.suno.uploadVoice")}
-            <ChevronDown className={`h-3 w-3 transition-transform ${modeMenuOpen ? "rotate-180" : ""}`} />
-          </button>
-          {modeMenuOpen && (
-            <div className="nodrag nowheel absolute left-0 top-[calc(100%+4px)] z-40 w-64 rounded-lg border border-[rgba(255,255,255,0.16)] bg-surface-dark p-1 shadow-xl">
-              <div className="px-2 py-1 text-[10px] text-text-muted">{t("node.audioGen.suno.modeMenuTitle")}</div>
-              {modeOptions.map((option) => {
-                const active = option.value === effectiveOperation;
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    className={`flex w-full items-start gap-1.5 rounded px-2 py-1 text-left text-[11px] leading-4 transition-colors ${
-                      active ? "bg-accent/15 text-accent" : "text-text-dark hover:bg-white/5"
-                    }`}
-                    onClick={() => selectOperation(option.value)}
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate">{option.label}</span>
-                      <span className="block text-[10px] leading-3 text-text-muted">{option.hint}</span>
-                    </span>
-                    {active ? <Check className="mt-0.5 h-3 w-3 shrink-0" /> : null}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        <button
+          type="button"
+          className={`${PILL_CLASS} ${coverAudioUrl ? PILL_ACTIVE_CLASS : ""}`}
+          disabled={savingAudio || !canUploadAudio}
+          title={
+            canUploadAudio
+              ? t("node.audioGen.suno.uploadVoiceHint")
+              : t("node.audioGen.suno.uploadVoiceNeedsMode")
+          }
+          onClick={() => void chooseLocalAudio()}
+        >
+          {savingAudio ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+          {t("node.audioGen.suno.uploadVoice")}
+        </button>
 
-        {/* 当前模式徽标 —— 不占交互，只回答「我现在在哪种模式上」。 */}
-        <span className={`${PILL_CLASS} border-dashed`} title={operationLabel}>
-          <Music2 className="h-3 w-3" />
-          {operationLabel}
-        </span>
+        <PillSelect
+          label={t("node.audioGen.suno.modeLabel")}
+          value={isToolOperation ? effectiveOperation : effectiveIntent}
+          options={modeOptions}
+          onChange={(next) =>
+            isToolOperation && next === effectiveOperation
+              ? undefined
+              : selectIntent(next as StudioIntent)
+          }
+          placement="down"
+          panelClassName="min-w-[248px] max-h-80"
+          disabled={modeOptions.length <= 1}
+        />
 
         <span
           className="ml-auto flex items-center gap-1 whitespace-nowrap text-[10px] text-text-muted"
@@ -610,27 +705,84 @@ export function SunoMusicStudio({
       </div>
       <p className="shrink-0 text-[10px] leading-4 text-text-muted/90">{t(SUNO_OPERATION_HINT_KEYS[effectiveOperation])}</p>
 
-      {/* ---- 源音频（仅上传翻唱）---- */}
-      {needsAudioSource && (
+      {/* ---- 时间参数 ----
+          续写要「从第几秒接」，截一段扩写要「起止区间」。两者都只在对应模式下出现，
+          不占其它模式的地方。 */}
+      {(effectiveOperation === "extend" ||
+        effectiveOperation === "upload_extend" ||
+        effectiveOperation === "sample" ||
+        effectiveOperation === "replace_section") && (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {effectiveOperation === "sample" || effectiveOperation === "replace_section" ? (
+            <>
+              <label className="flex items-center gap-1 text-[10px] text-text-muted">
+                {t("node.audioGen.suno.sampleStart")}
+                <input
+                  className="nodrag h-7 w-16 rounded border border-border-dark bg-bg-dark px-1.5 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
+                  value={startS}
+                  inputMode="decimal"
+                  placeholder="0"
+                  onChange={(event) => onChange({ sunoStartS: event.target.value })}
+                />
+              </label>
+              <label className="flex items-center gap-1 text-[10px] text-text-muted">
+                {t("node.audioGen.suno.sampleEnd")}
+                <input
+                  className="nodrag h-7 w-16 rounded border border-border-dark bg-bg-dark px-1.5 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
+                  value={endS}
+                  inputMode="decimal"
+                  placeholder="30"
+                  onChange={(event) => onChange({ sunoEndS: event.target.value })}
+                />
+              </label>
+              <span className="text-[10px] text-text-muted/80">{t("node.audioGen.suno.sampleHint")}</span>
+            </>
+          ) : (
+            <label className="flex items-center gap-1 text-[10px] text-text-muted">
+              {t("node.audioGen.suno.continueAt")}
+              <input
+                className="nodrag h-7 w-20 rounded border border-border-dark bg-bg-dark px-1.5 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
+                value={continueAt}
+                inputMode="decimal"
+                placeholder={t("node.audioGen.suno.continueAtPlaceholder")}
+                onChange={(event) => onChange({ sunoContinueAt: event.target.value })}
+              />
+            </label>
+          )}
+        </div>
+      )}
+
+      {/* ---- 重写某一段：替换后的新歌词 ---- */}
+      {effectiveOperation === "replace_section" && (
+        <div className="shrink-0">
+          <span className="mb-1 block text-[11px] text-text-muted">{t("node.audioGen.suno.infillLyrics")}</span>
+          <textarea
+            className={`${TEXTAREA_BOXED} h-16`}
+            value={readString(data.sunoInfillLyrics)}
+            placeholder={t("node.audioGen.suno.infillLyricsPlaceholder")}
+            onChange={(event) => onChange({ sunoInfillLyrics: event.target.value })}
+            onMouseDown={(event) => event.stopPropagation()}
+          />
+        </div>
+      )}
+
+      {/* ---- 和另一首混搭：第二首 clip ---- */}
+      {effectiveOperation === "mashup" && (
+        <div className="shrink-0">
+          <span className="mb-1 block text-[11px] text-text-muted">{t("node.audioGen.suno.secondClip")}</span>
+          <input
+            className="nodrag h-7 w-full rounded border border-border-dark bg-bg-dark/60 px-2 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70 focus:border-white/25"
+            value={readString(data.sunoSecondClipId)}
+            placeholder={t("node.audioGen.suno.secondClipPlaceholder")}
+            onChange={(event) => onChange({ sunoSecondClipId: event.target.value })}
+          />
+        </div>
+      )}
+
+      {/* ---- 已选源音频 ----
+          上传动作在顶部的「上传音色」按钮上，这里只显示结果 + 从上游素材里挑一条。 */}
+      {canUploadAudio && (
         <div className="flex shrink-0 flex-col gap-1">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              className={`${PILL_CLASS} ${coverAudioUrl ? PILL_ACTIVE_CLASS : ""}`}
-              disabled={savingAudio}
-              onClick={() => void chooseLocalAudio()}
-            >
-              {savingAudio ? (
-                <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Upload className="h-3.5 w-3.5" />
-              )}
-              {coverAudioUrl ? t("node.audioGen.suno.coverAudioReplace") : t("node.audioGen.suno.uploadLocalAudio")}
-            </button>
-            <span className="min-w-0 flex-1 truncate text-[10px] leading-4 text-text-muted/85">
-              {t("node.audioGen.suno.uploadVoiceHint")}
-            </span>
-          </div>
           {coverAudioUrl ? (
             <div className="flex items-center gap-1.5 rounded-md border border-border-dark bg-bg-dark/60 px-2 py-1">
               <Music2 className="h-3 w-3 shrink-0 text-accent" />
@@ -655,7 +807,11 @@ export function SunoMusicStudio({
               options={audioOptions.map((candidate) => ({ value: candidate.source, label: candidate.label }))}
               placement="down"
             />
-          ) : null}
+          ) : (
+            <p className="text-[10px] leading-4 text-text-muted/85">
+              {t("node.audioGen.suno.uploadVoiceHint")}
+            </p>
+          )}
         </div>
       )}
 
@@ -670,54 +826,12 @@ export function SunoMusicStudio({
 
       {/* ---- 主体（可滚动）---- */}
       <div className="ui-scrollbar nodrag nowheel flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1.5">
-        {/* 源 clip：续写 / 翻唱 / 分离 / 出片 / 拼接 */}
-        {needsClipSource && (
-          <div className="shrink-0 rounded-md border border-border-dark bg-bg-dark/50 p-2">
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <span className="text-[10px] text-text-muted">
-                {spec.clipSource === "cover_clip_id"
-                  ? t("node.audioGen.suno.coverClip")
-                  : spec.clipSource === "continue_clip_id"
-                    ? t("node.audioGen.suno.continueClip")
-                    : t("node.audioGen.suno.sourceClip")}
-              </span>
-              {spec.multiTrack && (
-                <span className="text-[10px] text-text-muted/80">{t("node.audioGen.suno.multiTrackHint")}</span>
-              )}
-            </div>
-            {clipCandidates.length > 0 && (
-              <div className="mb-1">
-                <PillSelect
-                  value={clipCandidates.some((candidate) => candidate.clipId === clipValue) ? clipValue : ""}
-                  onChange={(next) => clipField && onChange({ [clipField]: next })}
-                  options={[
-                    { value: "", label: t("node.audioGen.suno.pickFromUpstream") },
-                    ...clipCandidates.map((candidate) => ({ value: candidate.clipId, label: candidate.label })),
-                  ]}
-                  placement="down"
-                />
-              </div>
-            )}
-            {/* 手填覆盖：上游没连、或要用历史结果时走这里。 */}
-            <input
-              className="nodrag h-7 w-full rounded border border-border-dark bg-bg-dark px-1.5 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
-              value={clipValue}
-              placeholder={t("node.audioGen.suno.clipIdPlaceholder")}
-              onChange={(event) => clipField && onChange({ [clipField]: event.target.value })}
-            />
-            {spec.clipSource === "continue_clip_id" && (
-              <input
-                className="nodrag mt-1 h-7 w-full rounded border border-border-dark bg-bg-dark px-1.5 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
-                value={continueAt}
-                inputMode="decimal"
-                placeholder={t("node.audioGen.suno.continueAtPlaceholder")}
-                onChange={(event) => onChange({ sunoContinueAt: event.target.value })}
-              />
-            )}
-            {clipCandidates.length === 0 && (
-              <p className="mt-1 text-[10px] leading-4 text-text-muted/80">{t("node.audioGen.suno.noUpstreamClip")}</p>
-            )}
-          </div>
+        {/* 源 clip 不再在面板里选：上游音频节点连进来后，点素材右上角的音符角标
+            即可把它设为当前模式的源（见节点顶部的素材条）。这里只留一句说明。 */}
+        {needsClipSource && !coverAudioUrl && clipCandidates.length === 0 && (
+          <p className="shrink-0 text-[10px] leading-4 text-text-muted/85">
+            {t("node.audioGen.suno.clipSourceHint")}
+          </p>
         )}
 
         {/* 歌词 */}

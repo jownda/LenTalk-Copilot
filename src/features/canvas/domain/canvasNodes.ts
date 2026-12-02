@@ -645,6 +645,13 @@ export interface AudioGenNodeData extends NodeDisplayData {
   sunoDurationSeconds?: number | null;
   /** 歌手音色 —— `operation=persona` 产出的 persona_id，仅 song 模式 + 有歌词时可用。 */
   sunoPersonaId?: string;
+  /** 「截一段扩写成歌」的截取区间（秒）；`sample` / `replace_section` 用它，其它模式忽略。 */
+  sunoStartS?: string;
+  sunoEndS?: string;
+  /** 「重写某一段」替换后的新歌词。 */
+  sunoInfillLyrics?: string;
+  /** 「和另一首混搭」的第二首 clip。 */
+  sunoSecondClipId?: string;
   /** 「稳定优先」开关: 开 = v6 标准版(稳), 关 = v6 Wild(奔放)。 */
   sunoStablePriority?: boolean;
   [key: string]: unknown;
@@ -757,6 +764,20 @@ export interface MotionControlNodeData extends NodeDisplayData {
  * 而解析几十个节点本来就只有毫秒级。
  */
 export interface RunningHubWorkflowNodeData extends NodeDisplayData {
+  /**
+   * 「AI 应用」视图：选中的应用 webappId，空 = 显示图库。
+   *
+   * 下面那批 `workflow*` 字段是旧版「自定义工作流」留下的 —— 节点改造成 AI 应用后
+   * 界面已经不再读写它们，但字段保留：老工程里存过的工作流配置不该在打开时被抹掉。
+   */
+  rhAppId?: string;
+  /**
+   * 「AI 应用」各输入项的值，键是 `${appId}.${inputKey}`。
+   *
+   * 用 appId 做前缀而不是直接按 key 存：图库里应用之间常有同名字段（都叫 text），
+   * 平铺会互相覆盖 —— 从一个应用切到另一个，回来发现描述词被换了。
+   */
+  rhAppInputs?: Record<string, string>;
   /** RunningHub 渠道（customApis 的 id）。 */
   providerId: string;
   /** `/workflow/<id>` 里那串数字。 */

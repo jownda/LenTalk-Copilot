@@ -32,7 +32,9 @@ import {
   extractSunoClipId,
   extractSunoLyricsText,
   extractSunoPersonaId,
+  extractSunoTextRef,
   extractSunoTaskId,
+  extractSunoTrackPairs,
   isSunoFailureState,
   normalizeSunoOperation,
   readSunoTaskStatus,
@@ -42,7 +44,7 @@ import {
   SUNO_DRY_RUN_PATH,
   SUNO_OPERATION_SPECS,
   SUNO_POLL_INTERVAL_MS,
-  sunoDryRunCarriesSource,
+  sunoDryRunSourceVerdict,
   validateSunoMusicInput,
   type SunoInvokeBody,
   type SunoMusicBodyInput,
@@ -52,8 +54,11 @@ import type { RunningHubWorkflowNodeValue } from "@/commands/runningHubWorkflow"
 import { extractRunningHubWorkflowJson } from "@/commands/runningHubWorkflow";
 import {
   buildRunningHubCharacterSwapNodeInfoList,
+  collectRunningHubOutputFiles,
   explainRunningHubFailure,
   isRunningHubBaseUrl,
+  isRunningHubSuccessStatus,
+  pickRunningHubOutputFile,
   RUNNINGHUB_CHARACTER_SWAP_APP_ID,
   RUNNINGHUB_VIDEO_TRANSPORT,
 } from "@/commands/runningHubProtocol";
@@ -2581,6 +2586,13 @@ export interface GenerateAudioRequest {
   suno_persona_id?: string;
   /** `operation=persona`(存为歌手音色)必填: 音色名, 1–50 字符。 */
   suno_persona_name?: string;
+  /** `operation=sample` / `replace_section` 的起止秒数。 */
+  suno_start_s?: string;
+  suno_end_s?: string;
+  /** `operation=replace_section` 替换段的新歌词。 */
+  suno_infill_lyrics?: string;
+  /** `operation=mashup` 的第二首 clip。 */
+  suno_second_clip_id?: string;
   /**
    * MiniMax 音色 ID。
    *
@@ -3109,6 +3121,147 @@ export interface CharacterSwapVideoRequest {
 }
 
 /**
+ * RunningHub「AI 应用」的通用执行通道。
+ *
+ * 和 `runRunningHubWorkflow` 是两条不同的网关：
+ *   - 工作流 → `/task/openapi/create`（老网关，得先有整份工作流 JSON）；
+ *   - AI 应用 → `/openapi/v2/run/ai-app/{webappId}`（只认 webappId + 节点粒度参数）。
+ *
+ * 图库里每张卡片都是这条通道 —— 用户在应用详情页填几个框就能跑，不需要理解工作流。
+ * 产物地址只有 24 小时有效期，调用方拿到后必须立刻落到本地（网关层负责）。
+ */
+export interface RunRunningHubAiAppRequest {
+  /** 完整模型 id（含 provider 前缀），如 `custom:<providerId>/runninghub-app`。 */
+  model: string;
+  /** 平台 webappId（`/ai-detail/<id>` 里那串数字）。 */
+  appId: string;
+  /** 由应用目录的 input 映射组装；带 `mediaKind` 的项会先换成公网 URL。 */
+  nodeInfoList: Array<{
+    nodeId: string;
+    fieldName: string;
+    fieldValue: string;
+    mediaKind?: "image" | "video" | "audio";
+  }>;
+  outputKind?: "image" | "video" | "audio";
+  extra_params?: Record<string, unknown>;
+}
+
+export async function runRunningHubAiApp(request: RunRunningHubAiAppRequest): Promise<string> {
+  if (!isCustomModel(request.model)) {
+    throw new Error("RunningHub AI 应用仅支持自定义平台(custom:*)模型");
+  }
+  const workflowName = "AI 应用";
+  const appId = request.appId.trim();
+  // webappId 是 19 位数字；截错了会提交到不存在的应用，平台只会回一个看不懂的错误。
+  if (!/^\d{6,}$/.test(appId)) {
+    throw new Error("还没有选择 AI 应用（或应用 ID 不合法）");
+  }
+  const providerId = request.model.split("/")[0] ?? "";
+  const configuredBaseUrl =
+    typeof request.extra_params?.provider_base_url === "string" ? request.extra_params.provider_base_url : "";
+  const credentials = resolveRunningHubUpscaleCredentials(providerId, configuredBaseUrl);
+  if (!credentials) {
+    throw new Error("请在设置中配置 RunningHub 的 Base URL 与 API Key（AI 应用由 RunningHub 执行）");
+  }
+  const { baseUrl, apiKey } = credentials;
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
+
+  // 素材必须是公网可访问地址：应用侧的 LoadImage / LoadVideo 读不到本地路径与 base64，
+  // 失败发生在平台内部，报错信息对用户没有意义。
+  const mediaItems = request.nodeInfoList.filter((item) => item.mediaKind && item.fieldValue?.trim());
+  const resolvedMedia = new Map<string, string>();
+  await Promise.all(
+    mediaItems.map(async (item) => {
+      const source = item.fieldValue.trim();
+      if (/^https?:\/\//i.test(source)) {
+        resolvedMedia.set(item.nodeId + item.fieldName, source);
+        return;
+      }
+      const url = await uploadRunningHubMedia(source, baseUrl, headers, `素材 ${item.fieldName}`);
+      resolvedMedia.set(item.nodeId + item.fieldName, url);
+    }),
+  );
+
+  const nodeInfoList = request.nodeInfoList
+    .filter((item) => item.fieldValue !== "")
+    .map((item) => ({
+      nodeId: item.nodeId,
+      fieldName: item.fieldName,
+      fieldValue: resolvedMedia.get(item.nodeId + item.fieldName) ?? item.fieldValue,
+    }));
+  if (nodeInfoList.length === 0) {
+    throw new Error(`${workflowName}还没有填写任何参数`);
+  }
+
+  const submitUrl = `${baseUrl}/openapi/v2/run/ai-app/${appId}`;
+  const response = await requestProviderJson(submitUrl, {
+    method: "POST",
+    headers,
+    // `usePersonalQueue` 官方示例给的是字符串 "false"，不是布尔值 —— 照抄。
+    body: JSON.stringify({ nodeInfoList, instanceType: "default", usePersonalQueue: "false" }),
+  });
+  const raw = await response.text();
+  if (!response.ok) {
+    throw new Error(`RunningHub ${workflowName}提交失败: ${buildHttpErrorSummary(response.status, raw, submitUrl)}`);
+  }
+  let payload: unknown;
+  try {
+    payload = raw ? JSON.parse(raw) : {};
+  } catch {
+    throw new Error(`RunningHub ${workflowName}提交返回了非 JSON`);
+  }
+  // 有同步产物就别等轮询（少数应用会直接回结果）。
+  const immediate = pickRunningHubOutputFile(collectRunningHubOutputFiles(payload), request.outputKind);
+  if (immediate) return immediate;
+  const taskId = findRunningHubTaskId(payload);
+  if (!taskId) {
+    throw new Error(`RunningHub ${workflowName}未返回任务 ID: ${describeRunningHubSubmitFailure(payload)}`);
+  }
+
+  // 20 分钟窗口：视频类应用（去水印 / 超分 / 换人）都在这个量级。
+  // 超时只提示去画布看结果，不重新提交 —— 任务已经建了、积分也已预扣。
+  const queryUrl = `${baseUrl}/openapi/v2/query`;
+  // 记下最后一次看到的状态：超时报错时要说「最后一次状态是 RUNNING」，
+  // 而不是笼统地说「仍在运行」（之前即使在跑完边缘也会这么写，容易误导）。
+  let lastStatus = "";
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    const result = await requestProviderJson(queryUrl, { method: "POST", headers, body: JSON.stringify({ taskId }) });
+    const resultRaw = await result.text();
+    if (!result.ok) {
+      throw new Error(`RunningHub ${workflowName}查询失败: ${buildHttpErrorSummary(result.status, resultRaw, queryUrl)}`);
+    }
+    let resultPayload: unknown;
+    try {
+      resultPayload = resultRaw ? JSON.parse(resultRaw) : {};
+    } catch {
+      continue;
+    }
+    const output = pickRunningHubOutputFile(collectRunningHubOutputFiles(resultPayload), request.outputKind);
+    if (output) return output;
+    const status = getVideoTaskStatus(resultPayload);
+    if (["FAILED", "FAILURE", "ERROR", "CANCELED", "CANCELLED", "REJECTED"].includes(status)) {
+      const reason = getRunningHubTaskFailureReason(resultPayload);
+      throw new Error(
+        `RunningHub ${workflowName}生成失败（任务 ${taskId}，状态 ${status}）: ${reason ?? describeVideoResponse(resultPayload)}`,
+      );
+    }
+    // 已经成功、但产物没被识别出来：绝不能继续空转到超时（那会让用户以为没出结果）。
+    lastStatus = status;
+    if (isRunningHubSuccessStatus(status)) {
+      throw new Error(
+        `RunningHub ${workflowName}任务已完成（任务 ${taskId}），但本地没能识别出产物文件。` +
+          `请在平台用任务号 ${taskId} 查看结果；若产物是少见格式，把格式告诉我，我补进识别表。`,
+      );
+    }
+  }
+  throw new Error(
+    `RunningHub ${workflowName}任务已等待 20 分钟仍未出结果（任务 ${taskId}，最后一次状态 ${lastStatus || "未知"}）。` +
+      `请先用任务号到平台确认是否已生成：已生成就在平台取回，不要再重复提交（会重复扣积分）`,
+  );
+}
+
+/**
  * RunningHub AI App「更换视频人物MinimaxH3」：把原视频里的人物替换成参考图里的角色。
  *
  * 链路: 上传两张素材换公网 URL → `POST /openapi/v2/run/ai-app/{appId}`(nodeInfoList)
@@ -3289,49 +3442,6 @@ export interface RunRunningHubWorkflowRequest {
 }
 
 /** 产物扩展名判据（`fileType` 有时是 `png` 有时是 `.png`，两边都归一化成带点再比）。 */
-const RUNNINGHUB_OUTPUT_EXTENSIONS: Record<"image" | "video" | "audio", RegExp> = {
-  image: /\.(?:png|jpe?g|webp|gif|bmp|tiff?)$/i,
-  video: /\.(?:mp4|webm|mov|mkv|m4v|avi)$/i,
-  audio: /\.(?:mp3|wav|flac|m4a|ogg|aac|opus)$/i,
-};
-
-/** 递归收集产物条目（`/task/openapi/outputs` 返回 `{data:[{fileUrl,fileType,…}]}`）。 */
-function collectRunningHubOutputFiles(value: unknown, depth = 0): Array<{ url: string; fileType: string }> {
-  if (depth > 6 || value == null) return [];
-  if (Array.isArray(value)) return value.flatMap((item) => collectRunningHubOutputFiles(item, depth + 1));
-  if (typeof value !== "object") return [];
-  const record = value as Record<string, unknown>;
-  const url =
-    typeof record.fileUrl === "string"
-      ? record.fileUrl.trim()
-      : typeof record.file_url === "string"
-        ? record.file_url.trim()
-        : "";
-  if (/^https?:\/\//i.test(url)) {
-    const rawType =
-      typeof record.fileType === "string"
-        ? record.fileType
-        : typeof record.file_type === "string"
-          ? record.file_type
-          : "";
-    return [{ url, fileType: rawType.trim().toLowerCase() }];
-  }
-  return Object.values(record).flatMap((item) => collectRunningHubOutputFiles(item, depth + 1));
-}
-
-/** 按期望类型挑产物；挑不到就取第一个（工作流可能同时吐预览图和成片）。 */
-function pickRunningHubOutputFile(
-  files: Array<{ url: string; fileType: string }>,
-  kind?: "image" | "video" | "audio",
-): string | null {
-  if (!files.length) return null;
-  if (!kind) return files[0]!.url;
-  const pattern = RUNNINGHUB_OUTPUT_EXTENSIONS[kind];
-  const matches = (file: { url: string; fileType: string }) =>
-    pattern.test(file.url) || (file.fileType ? pattern.test(`.${file.fileType}`) : false);
-  return (files.find(matches) ?? files[0]!).url;
-}
-
 /**
  * 读任务状态。
  *
@@ -3880,6 +3990,14 @@ function collectSunoInput(request: GenerateAudioRequest): SunoMusicBodyInput {
     durationSeconds: request.suno_duration ?? null,
     personaId: request.suno_persona_id,
     personaName: request.suno_persona_name,
+    // 三种「源音频」字段在节点上共用 `suno_cover_audio_url` 一个槽位：
+    // 具体落成平台哪个键，由 `SUNO_OPERATION_SPECS.audioUrlSource` 决定。
+    sourceAudioUrl: request.suno_cover_audio_url,
+    audioUrls: request.suno_cover_audio_url,
+    startS: request.suno_start_s,
+    endS: request.suno_end_s,
+    infillLyrics: request.suno_infill_lyrics,
+    secondClipId: request.suno_second_clip_id,
   };
 }
 
@@ -4011,7 +4129,15 @@ async function assertSunoSourceReachesUpstream(
       `Suno 上传翻唱未提交: 提交前的免费校验(dry-run)失败, 无法确认平台会不会丢源音频 — ${reason} (${dryRunUrl})`,
     );
   }
-  if (sunoDryRunCarriesSource(payload, sourceUrl)) return;
+  const verdict = sunoDryRunSourceVerdict(payload, sourceUrl);
+  if (verdict === "carried") return;
+  if (verdict === "unknown") {
+    // 平台从 2026-12 起把 dry-run 的请求体打码（upstream_field_N / 占位 URL），
+    // 预览里再也看不到源音频，还附了一句「不要用 dry-run 判断参考素材是否生效」。
+    // 这种情况没有证据说明平台会丢源，不能拦 —— 拦了等于把上传翻唱整个禁掉。
+    console.warn("[suno] dry-run 预览已打码, 无法校验源音频是否透传, 继续提交");
+    return;
+  }
   throw new Error(
     "Suno 上传翻唱暂不可用: 平台当前的音乐渠道没有把上传的音频透传给上游 " +
       "(免费 dry-run 显示发出去的请求里不含源音频), 提交只会扣费并生成一首全新的歌。本次未提交、未扣费。" +
@@ -4033,33 +4159,51 @@ async function generateSunoMusic(
   baseUrl: string,
   apiModel: string,
   headers: Record<string, string>,
-): Promise<string> {
+): Promise<string[]> {
   const input = collectSunoInput(request);
   if (input.operation === "lyrics") {
     throw new Error("Suno 的 lyrics 操作产出歌词文本而非音频, 请调用 generateSunoLyrics");
   }
   const spec = SUNO_OPERATION_SPECS[input.operation];
+
+  /**
+   * 源音频必须先换成「公网可直接下载」的地址（画布上它多半是本地 mp3：
+   * 绝对路径 / `asset://` / data URL）。上传不计费且幂等，放在校验之前做没有副作用；
+   * 本地文件读不出来时给的是可定位的报错，而不是一次「钱扣了、返回 400」。
+   */
+  const rawSourceAudio = (input.sourceAudioUrl ?? input.coverAudioUrl ?? "").trim();
+  const wantsSourceAudio = spec.audioUrlSource !== null;
+  /** 平台只认 clip、而用户只给了上传音频时的兜底（见下面的 import）。 */
+  const wantsClipFromAudio = spec.clipSource === "clip_id" && !input.clipId?.trim() && Boolean(rawSourceAudio);
+  if (rawSourceAudio && (wantsSourceAudio || wantsClipFromAudio)) {
+    let publicUrl: string;
+    try {
+      publicUrl = await uploadZhiniaoReferenceAsset(rawSourceAudio, baseUrl, headers, 0);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Suno 上传源音频失败: ${reason}`);
+    }
+    // 三个字段共用同一个槽位，一起指过去，后续按操作取用。
+    input.coverAudioUrl = publicUrl;
+    input.sourceAudioUrl = publicUrl;
+    input.audioUrls = publicUrl;
+  }
+
+  /**
+   * 有些操作（加人声 / 加伴奏 / 截一段扩写）平台只认 `clip_id`，而用户手里可能只有
+   * 一段自己上传的音频。这时先用 `operation=import` 把它换成平台内的 clip 引用，
+   * 再拿这个 clip 去跑真正的操作 —— 否则只能报「缺源 clip」，用户无从下手。
+   */
+  if (spec.clipSource === "clip_id" && !input.clipId?.trim() && input.sourceAudioUrl?.trim()) {
+    input.clipId = await importSunoSourceAudio(input.sourceAudioUrl.trim(), baseUrl, apiModel, headers);
+  }
+
   const invalid = validateSunoMusicInput(input);
   if (invalid) {
     // 平台的鉴权在参数校验之前（无 key 一律 401），客户端不挡就会白扣一次费。
     throw new Error(`Suno 参数不完整: ${describeSunoValidation(invalid)}`);
   }
 
-  // `upload_cover` 的源音频必须先是「公网可直接下载」的地址，而画布上它多半是
-  // 本地 mp3（绝对路径 / `asset://` / data URL）—— 先换成平台 /v1/files 的直链。
-  // 上传不计费且幂等，放在提交前做没有副作用；本地文件读不出来时给的是可定位的报错，
-  // 不会变成一次「钱扣了、返回 400」。
-  if (spec.audioUrlSource === "cover_audio_url") {
-    const rawCoverAudio = input.coverAudioUrl?.trim();
-    if (rawCoverAudio) {
-      try {
-        input.coverAudioUrl = await uploadZhiniaoReferenceAsset(rawCoverAudio, baseUrl, headers, 0);
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        throw new Error(`Suno 上传翻唱源音频失败: ${reason}`);
-      }
-    }
-  }
   const body = buildSunoInvokeBody(apiModel, input);
 
   // 源音频现在一定是公网直链，但**平台未必会把它发给上游** —— 渠道映射可能整段丢弃
@@ -4070,20 +4214,37 @@ async function generateSunoMusic(
   }
 
   const wantsVideo = spec.output === "video";
-  // 顺手记下结果自带的 clip —— 供后续 extend/cover/stems/concat 当源。
-  let clipId: string | null = null;
+  /**
+   * 顺手记下结果自带的 clip —— 供后续续写/翻唱/分离/出片/混搭当源。
+   *
+   * `generate` 一次出**两首**，两首的 `source_id` 不同，所以这里按 URL 逐条配对
+   * （`extractSunoTrackPairs`），不能再只捞第一个。
+   */
+  let trackPairs: Array<{ url: string; clipId: string }> = [];
+  let fallbackClipId: string | null = null;
   const files = await submitAndPollSunoTask(baseUrl, headers, body, "Suno 音乐生成", (payload) => {
     const urls = extractSunoFileUrls(payload, { wantsVideo });
     if (urls.length === 0) return null;
-    clipId = clipId ?? extractSunoClipId(payload);
+    if (trackPairs.length === 0) trackPairs = extractSunoTrackPairs(payload);
+    fallbackClipId = fallbackClipId ?? extractSunoClipId(payload);
     return urls;
   });
 
-  const first = files[0];
-  if (!first) throw new Error("Suno 音乐生成失败: 任务已完成但没有产出文件");
-  const persisted = await downloadSunoMedia(first, wantsVideo);
-  if (clipId) sunoClipIdByResultPath.set(persisted.trim(), clipId);
-  return persisted;
+  if (files.length === 0) throw new Error("Suno 音乐生成失败: 任务已完成但没有产出文件");
+  const clipIdFor = (url: string): string | null => {
+    const hit = trackPairs.find((pair) => pair.url === url);
+    if (hit) return hit.clipId;
+    // 配对不上（回执形状变了）时退回「整条任务一个 clip」—— 至少第一首是对的。
+    return fallbackClipId;
+  };
+  const persistedPaths: string[] = [];
+  for (const file of files) {
+    const persisted = await downloadSunoMedia(file, wantsVideo);
+    const clip = clipIdFor(file);
+    if (clip) sunoClipIdByResultPath.set(persisted.trim(), clip);
+    persistedPaths.push(persisted);
+  }
+  return persistedPaths;
 }
 
 /**
@@ -4102,6 +4263,36 @@ export async function generateSunoLyrics(request: GenerateAudioRequest): Promise
   return await submitAndPollSunoTask(baseUrl, headers, body, "Suno AI 写词", (payload) =>
     extractSunoLyricsText(payload),
   );
+}
+
+/**
+ * `operation=import` —— 把一段音频换成平台内的 clip 引用。
+ *
+ * 平台对「加人声 / 加伴奏 / 截一段扩写」只认 `clip_id`，不认直接传音频；
+ * 用户上传的素材必须先走这一跳。产出是**文本**（clip 引用在 `texts[0]`），
+ * 所以和写词一样走文本产出那条路。
+ *
+ * 这一步同样要计费（按提交次数），所以调用方只在真的缺 clip 时才进来。
+ */
+async function importSunoSourceAudio(
+  sourceAudio: string,
+  baseUrl: string,
+  apiModel: string,
+  headers: Record<string, string>,
+): Promise<string> {
+  // 传进来的已经是公网直链（外层刚上传过），不再重复换。
+  const body = buildSunoInvokeBody(apiModel, {
+    operation: "import",
+    prompt: "",
+    sourceAudioUrl: sourceAudio,
+  });
+  const ref = await submitAndPollSunoTask(baseUrl, headers, body, "Suno 导入音频", (payload) =>
+    extractSunoTextRef(payload),
+  );
+  if (!ref) {
+    throw new Error("Suno 导入音频失败: 任务已完成但没有返回 clip 引用");
+  }
+  return ref;
 }
 
 /**
@@ -4140,29 +4331,35 @@ export async function generateSunoPersona(request: GenerateAudioRequest): Promis
  * `metadata{lyrics_text, music_length_ms}`, 与 Suno 的扁平字段**是两套协议**,
  * 靠 `audio_transport` 标记区分（`isSunoMusicModel` 只认裸 `music`, 不会误判）。
  */
-export async function generateAudio(request: GenerateAudioRequest): Promise<string> {
+/**
+ * 音频生成入口 —— 统一返回**一组**文件路径。
+ *
+ * 只有 Suno 的 `generate` 会一次出两首（平台行为），其余链路都只有一条；
+ * 用数组是为了让「一次生成 → 多个结果节点」这条链路不用再靠旁路表传递。
+ */
+export async function generateAudio(request: GenerateAudioRequest): Promise<string[]> {
   const { baseUrl, apiModel, headers } = resolveAudioCallContext(request);
   if (isRunningHubIndexTts2(baseUrl, apiModel)) {
-    return await generateRunningHubIndexTts25(request, baseUrl, headers);
+    return [await generateRunningHubIndexTts25(request, baseUrl, headers)];
   }
   if (isRunningHubStandardAudioModel(baseUrl, apiModel)) {
-    return await generateRunningHubStandardAudio(request, baseUrl, apiModel, headers);
+    return [await generateRunningHubStandardAudio(request, baseUrl, apiModel, headers)];
   }
   const mmxOperation = resolveMmxVoiceOperation(apiModel);
   if (mmxOperation === "voice-clone" || mmxOperation === "voice-design") {
     throw new Error("音色克隆 / 音色设计不产出音频, 请调用 generateAudioAsset");
   }
   if (mmxOperation === "speech") {
-    return await generateMmxSpeech(request, baseUrl, headers);
+    return [await generateMmxSpeech(request, baseUrl, headers)];
   }
   const zzdhTransport = request.extra_params?.audio_transport === "zzdh-openai-audio" || isZzdhBaseUrl(baseUrl);
   if (!zzdhTransport && resolveSunoMusicOperation(apiModel)) {
     return await generateSunoMusic(request, baseUrl, apiModel, headers);
   }
   if (zzdhTransport) {
-    return await generateZzdhAudio(request, baseUrl, apiModel, headers);
+    return [await generateZzdhAudio(request, baseUrl, apiModel, headers)];
   }
-  return await generateOpenAiCompatAudio(request, baseUrl, apiModel, headers);
+  return [await generateOpenAiCompatAudio(request, baseUrl, apiModel, headers)];
 }
 
 export async function generateJimengCliVideo(request: GenerateJimengCliVideoRequest): Promise<string> {

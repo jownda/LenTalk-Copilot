@@ -300,6 +300,8 @@ export function SettingsDialog({
   const fetchedBalanceKeysRef = useRef<Set<string>>(new Set());
   const [expandedProviderIds, setExpandedProviderIds] = useState<Record<string, boolean>>({});
   const [recommendedApisExpanded, setRecommendedApisExpanded] = useState(false);
+  /** CLI 工具组（即梦 / 即梦画布 / Wan / RunningHub / RHTV）默认折叠，点开才展开。 */
+  const [cliToolsExpanded, setCliToolsExpanded] = useState(false);
   const [showJimengCliSettings, setShowJimengCliSettings] = useState(false);
   const [localJimengCliExecutable, setLocalJimengCliExecutable] = useState(jimengCli.executable);
   /** 升级即梦 CLI：状态就地存, 关掉弹窗即忘 —— 版本信息没有跨会话价值。 */
@@ -2249,7 +2251,38 @@ export function SettingsDialog({
                     )}
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  {/* CLI 工具(可折叠)：与「推荐平台」同一套折叠交互，默认收起 */}
+                  <div className="rounded-lg border border-border-dark bg-bg-dark/60 p-4">
+                    <button
+                      type="button"
+                      onClick={() => setCliToolsExpanded((previous) => !previous)}
+                      className="flex w-full items-center justify-between gap-3 text-left transition-colors hover:opacity-80"
+                    >
+                      <div>
+                        <h3 className="text-sm font-medium text-text-dark">
+                          {t('settings.cliToolsTitle', 'CLI 工具')}
+                        </h3>
+                        <p className="mt-0.5 text-xs text-text-muted">
+                          {t('settings.cliToolsDesc', '即梦 / 即梦画布 / Wan / RunningHub / RHTV 的命令行通道，点开配置登录与参数')}
+                        </p>
+                      </div>
+                      <span className="flex shrink-0 items-center gap-2">
+                        {/* 折叠时也把即梦积分露在外面 —— 之前它挂在被收起的卡片里，收起来就看不见了 */}
+                        {jimengCredit && (
+                          <span className="rounded-full bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                            {t('settings.jimengCliCredit')} {Math.round(jimengCredit.totalCredit)}
+                          </span>
+                        )}
+                        {cliToolsExpanded ? (
+                          <ChevronDown className="h-4 w-4 shrink-0 text-text-muted" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4 shrink-0 text-text-muted" />
+                        )}
+                      </span>
+                    </button>
+
+                    {cliToolsExpanded && (
+                    <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div className="rounded-lg border border-border-dark bg-bg-dark/60 p-4">
                     <button
                       type="button"
@@ -2287,6 +2320,8 @@ export function SettingsDialog({
                   <WanCliSettings />
                   <RunningHubCliSettings />
                   <RhtvCanvasSettings />
+                    </div>
+                    )}
                   </div>
 
                   {/* 自定义平台(OpenAI 兼容) */}

@@ -1515,6 +1515,22 @@ fn humanize_jimeng_failure(reason: &str) -> Option<&'static str> {
              ③ 参考图先减到 1~2 张再试; ④ 若长期失败, 到「设置 - 密钥 - 即梦 CLI」重新登录一次。",
         );
     }
+    // 生成前的安全合规检查（即梦内部叫 pre-TNS = Trust & Safety）。
+    //
+    // 它发生在**真正开始生成之前**，所以既不是网络问题也不是积分问题，而且同一份
+    // 素材+台词重试多少次都会同样被拒 —— 必须让用户知道「换内容」才是出路，
+    // 否则只会反复点生成。
+    if lowered.contains("pre-tns") || lowered.contains("tns check") {
+        return Some(
+            "说明: 平台的内容安全合规检查（pre-TNS）未通过 —— 这次生成在「开始之前」就被拦下了，\
+             与网络、积分、模型版本都无关；同一份台词/素材原样重试仍会被拦。\n\
+             常见触发: ① 把产品与具体病症、疗效挂钩（胸闷、咳嗽、消炎、止痛、治愈之类）；\
+             ② 产品包装上的「治疗 / 消痛」等字样被识别；③ 承诺性、绝对化用语。\n\
+             建议: 把台词改成主观体感与使用场景（“贴上去很服帖”“久坐之后松快些”），\
+             不承诺任何症状改善；先删掉含功效的那一句测一版，能过再加回非功效部分；\
+             若包装文字是触发点，可在参考图上先把那行字弱化或裁掉。",
+        );
+    }
     if lowered.contains("fail_to_fetch_task")
         && (reason.contains("审核")
             || lowered.contains("moderation")
@@ -1667,6 +1683,16 @@ fn is_compliance_blocker(reason: &str) -> bool {
     reason
         .to_ascii_lowercase()
         .contains("aigccomplianceconfirmationrequired")
+}
+
+/// 生成前的内容安全拦截（`pre-TNS check did not pass`）。
+///
+/// 与 `is_compliance_blocker` 不同：那种要用户去网页点一次合规确认，这种只能改内容。
+/// 但两者都该把中文说明**顶到第一行** —— 原始英文（`gen_status="fail"`）对用户没有信息量，
+/// 而错误报告只会取第一行当标题。
+fn is_content_check_rejection(reason: &str) -> bool {
+    let lowered = reason.to_ascii_lowercase();
+    lowered.contains("pre-tns") || lowered.contains("tns check")
 }
 
 /// 轮询阶段失败的完整说明。
@@ -1977,7 +2003,9 @@ fn submit_jimeng_command(
             // 这一类失败(参数错、审核拦截、无法核实的超时等)原来只回一句原始错误,
             // 补上中文说明、日志取证与官方日志位置, 用户才知道下一步该做什么。
             if let Some(hint) = humanize_jimeng_failure(&failure_reason) {
-                if is_compliance_blocker(&failure_reason) {
+                if is_compliance_blocker(&failure_reason)
+                    || is_content_check_rejection(&failure_reason)
+                {
                     // 必须人工去网页做一次, 顶到第一行。
                     message = format!("{hint}\n{message}");
                 } else {
@@ -2004,7 +2032,9 @@ fn submit_jimeng_command(
                 message.push_str(&note.join("\n"));
             }
             if let Some(hint) = humanize_jimeng_failure(&failure_reason) {
-                if is_compliance_blocker(&failure_reason) {
+                if is_compliance_blocker(&failure_reason)
+                    || is_content_check_rejection(&failure_reason)
+                {
                     message = format!("{hint}\n{message}");
                 } else {
                     message.push('\n');
@@ -3749,6 +3779,24 @@ device_code: 8f3a2b9c1d4e5f6a7b8c9d0e
         ));
     }
 
+    /// 用户实报（2026-12-01，`seedance2.0_vip`）：`pre-TNS check did not pass`。
+    ///
+    /// 这是生成前的合规检查，必须给出「改内容、不是改网络」的结论；而且要能被判成
+    /// 不可重试 —— 原样重试只会再被拦一次。
+    #[test]
+    fn pre_tns_failure_explains_content_check_and_never_retries() {
+        let reason = r#"gen_status="fail", fail_reason="generation failed: pre-TNS check did not pass", submit_id="7cfd78dc""#;
+
+        assert!(!is_transient_submit_failure(reason));
+        assert!(!is_presubmit_failure(reason));
+        assert!(!decide_submit_retry(&ServerTaskProbe::Absent, reason));
+
+        let hint = humanize_jimeng_failure(reason).expect("应翻成人话");
+        assert!(hint.contains("pre-TNS"), "{hint}");
+        assert!(hint.contains("合规"), "{hint}");
+        assert!(hint.contains("症状") || hint.contains("疗效"), "{hint}");
+    }
+
     #[test]
     fn content_moderation_is_not_retryable() {
         let reason = "gen_status=\"fail\", fail_reason=\"炳火 API 请求失败: HTTP 500 fail_to_fetch_task 参考素材或提示词触发了上游内容审核\"";
@@ -4196,6 +4244,13 @@ fn describe_canvas_failure(value: &serde_json::Value) -> String {
         .pointer("/error/serviceCode")
         .or_else(|| value.pointer("/error/submissionError/serviceCode"))
         .and_then(serde_json::Value::as_i64);
+    // 服务端的 `requestId` / `traceId` 是向平台核查这次拒绝的**唯一凭据**。
+    // 以前只留在原始 JSON 里，用户截图给我们时往往已经丢了，只能靠猜。
+    let request_id = ["/error/requestId", "/error/traceId", "/error/submissionError/requestId"]
+        .iter()
+        .find_map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let mut base = if code.is_empty() {
         message.to_string()
     } else {
@@ -4229,7 +4284,7 @@ fn describe_canvas_failure(value: &serde_json::Value) -> String {
                 text.push_str(&format!("（字段 {field_path}）"));
             }
         }
-        return text;
+        return append_request_id(text, request_id);
     }
 
     if !detail.is_empty() && !message.contains(detail) {
@@ -4248,7 +4303,7 @@ fn describe_canvas_failure(value: &serde_json::Value) -> String {
         "credit_insufficient" => Some("即梦积分不足"),
         _ => None,
     } {
-        return format!("{base}：{hint}");
+        return append_request_id(format!("{base}：{hint}"), request_id);
     }
 
     if let Some(hint) = match code {
@@ -4257,7 +4312,7 @@ fn describe_canvas_failure(value: &serde_json::Value) -> String {
         // 服务端那一刻还不认这份输入：最常见的是参考素材刚上传完、服务端仍在转码/校验，
         // 拿未就绪的 `res:<id>` 去建节点就会被这样拒掉（报错里完全没提素材）。
         "service.2" => Some(
-            "服务端判定这次请求非法。多半是参考素材刚上传、服务端还在处理，等十几秒重试一次即可；若每次都卡在同一组素材上，请换一组参考图/音频，或改用 Seedance 2.5（正式版）重试",
+            "服务端判定这次请求非法，但没说明是哪个字段（这类多半是参考素材刚上传、服务端还在转码/校验）。程序在带参考素材时会先自动等待并重试，仍出现这句说明这组输入本身不被接受：优先换掉其中一张参考图（尺寸特别大或格式特殊的最可疑）、减少参考图数量，或改用 Seedance 2.5（正式版）重试；提示词很长时也可先删到 4000 字以内，排除字数因素",
         ),
         // 我们按报价×1.1 报上限，但服务端有自己的 minCreditCeiling，报价与它不一致时会撞这里。
         "service.7" => Some(
@@ -4266,14 +4321,25 @@ fn describe_canvas_failure(value: &serde_json::Value) -> String {
         // 回执没拿到（`cli.invalid_service_response` 等）：见 describe_run_rejection。
         other => describe_run_rejection(other),
     } {
-        return format!("{base}：{hint}");
+        return append_request_id(format!("{base}：{hint}"), request_id);
     }
 
     if reason.is_empty() {
-        base
+        append_request_id(base, request_id)
     } else {
-        format!("{base}（reason: {reason}）")
+        append_request_id(format!("{base}（reason: {reason}）"), request_id)
     }
+}
+
+/// 把 `requestId` 挂到错误文案末尾（没有就不加）。
+///
+/// 单独抽出来是为了让「有 ID 就带上」这件事在几条 return 分支里保持一致 ——
+/// 服务端拒绝时用户唯一的追查凭据就是它。
+fn append_request_id(mut message: String, request_id: Option<&str>) -> String {
+    if let Some(id) = request_id {
+        message.push_str(&format!("\n请求 ID（向即梦核查时提供）：{id}"));
+    }
+    message
 }
 
 /// 取 `marker` 之前紧跟在它前面的那个数字。
@@ -5913,6 +5979,112 @@ fn canvas_node_title(prompt: &str) -> String {
     }
 }
 
+/// 建节点阶段撞上「没有明细的 service.2」时的自动等待（毫秒）。
+///
+/// `service.2` 有两种：带 `validation.detail` 的是**确定性**错误（提示词超长、音频太短），
+/// 等再久也一样；不带明细的几乎都是「参考素材刚上传完，服务端还没把它登记成可引用」——
+/// 本地 `resource get` 已经报 success，建节点那一刻仍可能不认。
+/// 建节点不扣积分，所以原地等一会儿重试，比把用户打回去手点第二次更合理。
+const CANVAS_CREATE_RETRY_WAITS_MS: [u64; 3] = [5_000, 10_000, 20_000];
+/// 提交运行阶段的重试等待：比建节点更保守，且每次重试前都要再确认节点没在跑。
+const CANVAS_RUN_RETRY_WAITS_MS: [u64; 2] = [8_000, 15_000];
+
+/// 这次失败是不是「没给字段明细的 service.2」。
+///
+/// 带明细的（`Use no more than 4000 characters`、`1.463 seconds long`、本地字数拦截）
+/// 都算确定性错误，不能靠等解决 —— 重试只会让用户多等半分钟再看到同一句话。
+fn canvas_failure_is_bare_service_2(message: &str) -> bool {
+    if !message.contains("service.2") {
+        return false;
+    }
+    !message.contains("characters")
+        && !message.contains("seconds long")
+        && !message.contains("字以内")
+        && !message.contains("上限")
+}
+
+/// 建节点；只有「带参考素材 + 无明细 service.2」才等待重试。
+///
+/// ⚠️ 理论上重试可能留下一个空的重复节点（首次其实建成了、只是回执丢了）。
+/// 相比「让用户手点一次等十几秒」，这个代价可以接受：空节点在画布上无害，也不会扣积分。
+fn create_canvas_node_with_retry(
+    executable: &str,
+    create_args: &[String],
+    has_references: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, String> {
+    let attempts = if has_references {
+        CANVAS_CREATE_RETRY_WAITS_MS.len() + 1
+    } else {
+        1
+    };
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        if let Some(flag) = cancel {
+            ensure_local_cli_not_canceled(flag)?;
+        }
+        match run_canvas_cli(executable, create_args) {
+            Ok(output) => return Ok(output),
+            Err(error) => {
+                last_error = error;
+                let retryable = canvas_failure_is_bare_service_2(&last_error);
+                if !retryable || attempt + 1 >= attempts {
+                    break;
+                }
+                let wait = CANVAS_CREATE_RETRY_WAITS_MS[attempt.min(CANVAS_CREATE_RETRY_WAITS_MS.len() - 1)];
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+        }
+    }
+    Err(last_error)
+}
+
+/// 提交 `node run`；被拒但服务端没给明细时，等一会儿再试一次。
+///
+/// 判据始终是「节点状态」，不是 CLI 的退出码：`node run` 的回应可能在传输中丢掉，
+/// 而服务端其实已经开始生成。所以每次重试前都先问一句节点有没有在跑 ——
+/// 在跑就说明提交已经生效，绝不能再提交第二次（会重复扣积分）。
+fn submit_canvas_node_run(
+    executable: &str,
+    project_id: &str,
+    node_id: &str,
+    run_args: &[String],
+    has_references: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Option<String>, String> {
+    let attempts = if has_references {
+        CANVAS_RUN_RETRY_WAITS_MS.len() + 1
+    } else {
+        1
+    };
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        if let Some(flag) = cancel {
+            ensure_local_cli_not_canceled(flag)?;
+        }
+        match run_canvas_cli(executable, run_args) {
+            Ok(_) => return Ok(None),
+            Err(error) => {
+                // 节点已经在跑：提交其实生效了，按「报过错但继续等」处理。
+                if canvas_node_is_active(executable, project_id, node_id) {
+                    return Ok(Some(error));
+                }
+                last_error = error;
+                if attempt + 1 >= attempts || !canvas_failure_is_bare_service_2(&last_error) {
+                    break;
+                }
+                let wait = CANVAS_RUN_RETRY_WAITS_MS[attempt.min(CANVAS_RUN_RETRY_WAITS_MS.len() - 1)];
+                std::thread::sleep(Duration::from_millis(wait));
+                // 等待期间也可能自己跑起来了（提交已受理、只是回执丢了）
+                if canvas_node_is_active(executable, project_id, node_id) {
+                    return Ok(Some(last_error));
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
 fn create_quote_confirm_run(
     executable: &str,
     project_id: &str,
@@ -5933,7 +6105,10 @@ fn create_quote_confirm_run(
         "json".to_string(),
     ];
     create_args.extend(content_args.iter().cloned());
-    let created = run_canvas_cli(executable, &create_args)?;
+    // 参考素材刚上传完时，服务端可能还不认这些 `res:<id>`，会回一句没有明细的 service.2。
+    // 建节点不扣积分，这里原地等一会儿重试，别让用户手动再点一遍。
+    let has_references = content_args.iter().any(|argument| argument.starts_with("--ref="));
+    let created = create_canvas_node_with_retry(executable, &create_args, has_references, cancel)?;
     let created_data = parse_canvas_payload(&created)?;
     let node_id = find_json_string_field(&created_data, "nodeId")
         .ok_or_else(|| "即梦画布 CLI 建节点后未返回 nodeId".to_string())?;
@@ -5987,15 +6162,8 @@ fn create_quote_confirm_run(
     //    重试一次，等于白扣一遍积分。所以先问节点状态：已经在跑就当作提交成功往下等。
     // 记下「提交这一步报过错、但节点仍可能在跑」：后面轮询若长时间停在 `empty`，
     // 能据此判断是提交真的没落地（此时原样重试安全、不扣积分），而不是傻等到超时。
-    let run_error = match run_canvas_cli(executable, &run_args) {
-        Ok(_) => None,
-        Err(error) => {
-            if !canvas_node_is_active(executable, project_id, &node_id) {
-                return Err(error);
-            }
-            Some(error)
-        }
-    };
+    let run_error =
+        submit_canvas_node_run(executable, project_id, &node_id, &run_args, has_references, cancel)?;
 
     // 5) 等终态: 直接轮询 `node show` 读 status。
     // 不走 `operation wait <submitId>` —— 那需要先拿到 submitId, 而 run 的返回结构没实测过;
@@ -7775,6 +7943,33 @@ mod image_tests {
     /// 真机抓到的原始错误（即梦画布 CLI 1.1.1，`service.2`，用户实报）。
     const INVALID_REQUEST_ERROR: &str = r#"{"schemaVersion":"1","ok":false,"error":{"code":"service.2","serviceCode":2,"class":"invalid_request","message":"The service rejected the request as invalid. Check the command input and retry.","retryable":false,"requiredAction":"none"}}"#;
 
+    /// 服务端拒绝时，`requestId` 是向即梦核查的唯一凭据，不能再留在原始 JSON 里。
+    #[test]
+    fn failure_message_carries_request_id_when_server_gives_one() {
+        let value = serde_json::json!({
+            "schemaVersion": "1",
+            "ok": false,
+            "error": {
+                "code": "service.2",
+                "serviceCode": 2,
+                "class": "invalid_request",
+                "message": "The service rejected the request as invalid. Check the command input and retry.",
+                "requestId": "20261201120000ABCDEF0123456789"
+            }
+        });
+
+        let message = describe_canvas_failure(&value);
+        assert!(message.contains("20261201120000ABCDEF0123456789"), "{message}");
+        assert!(message.contains("请求 ID"), "{message}");
+        // 没有 requestId 时不该多出一行空壳。
+        let bare = serde_json::json!({
+            "schemaVersion": "1",
+            "ok": false,
+            "error": { "code": "service.2", "message": "rejected" }
+        });
+        assert!(!describe_canvas_failure(&bare).contains("请求 ID"));
+    }
+
     #[test]
     fn service_2_points_at_unready_references() {
         let value: serde_json::Value =
@@ -7786,6 +7981,36 @@ mod image_tests {
         assert!(message.contains("参考素材"), "{message}");
         // 必须给出下一步动作。
         assert!(message.contains("重试"), "{message}");
+    }
+
+    /// 只有「没给明细」的 service.2 才值得等一会儿重试；
+    /// 带明细的是确定性错误，等再久也是同一句话。
+    #[test]
+    fn bare_service_2_is_retryable_but_detailed_one_is_not() {
+        // 用户实报：class=invalid_request、没有 validation —— 参考素材未就绪的典型形态
+        let bare: serde_json::Value =
+            serde_json::from_str(INVALID_REQUEST_ERROR).expect("valid json");
+        let bare_message = describe_canvas_failure(&bare);
+        assert!(canvas_failure_is_bare_service_2(&bare_message), "{bare_message}");
+
+        // 提示词超长：带 `Use no more than 4000 characters`
+        let long_prompt: serde_json::Value =
+            serde_json::from_str(PROMPT_TOO_LONG_ERROR).expect("valid json");
+        let long_prompt_message = describe_canvas_failure(&long_prompt);
+        assert!(
+            !canvas_failure_is_bare_service_2(&long_prompt_message),
+            "字数超限不该重试: {long_prompt_message}"
+        );
+
+        // 音频太短：带 `1.463 seconds long`
+        assert!(!canvas_failure_is_bare_service_2(
+            "音频只有 1.463 seconds long，至少 1.8 秒（service.2）"
+        ));
+
+        // 别的错误码一律不参与重试
+        assert!(!canvas_failure_is_bare_service_2(
+            "即梦画布 CLI 的登录态已失效（cli.credential_missing）"
+        ));
     }
 
     /// 真机抓到的第二种 `service.2`：**提示词超长**（2026-10-31，`seedance_2.0_vip`，6604 字）。

@@ -99,6 +99,11 @@ const ZHINIAO_VIDEO_PRICES: Record<string, Record<string, ZhiniaoUnitPrice>> = {
   "kling-lip-sync": { "default": { unit: "second", amount: 0.9257 } },
   "kling-v3": { "1080p": { unit: "second", amount: 0.8154 }, "720p": { unit: "second", amount: 0.6115 } },
   "kling-v3-motion-control": { "1080p": { unit: "second", amount: 0.8154 }, "720p": { unit: "second", amount: 0.5096 } },
+  // MAGI-2（2026-12-02 用平台估价接口实测）：`unit: "call"`，与时长、分辨率都无关，
+  // 一次 ¥3.57。平台在售清单里它的 category 仍写着 chat，但计费口径与视频一致，
+  // 所以按「按次」登记 —— 若平台后续改成按秒，这里要跟着改。
+  "magi-2": { "default": { unit: "run", amount: 3.57 } },
+  "magi-2-special": { "default": { unit: "run", amount: 3.57 } },
   "kling-v3-omni-cankao": { "default": { unit: "second", amount: 0.6115 } },
   "minimax-h3": { "2k": { unit: "second", amount: 0.2908 }, "768p": { unit: "second", amount: 0.2037 } },
   "minimax-hailuo-2-3": { "1080p": { unit: "second", amount: 0.3363 }, "768p": { unit: "second", amount: 0.3363 } },
