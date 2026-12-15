@@ -9,6 +9,7 @@ import {
   type SyntheticEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Handle, Position } from "@xyflow/react";
@@ -170,6 +171,9 @@ function formatClock(seconds: number): string {
 }
 
 export const AudioNode = memo(({ id, data, selected }: AudioNodeProps) => {
+  const { t } = useTranslation();
+  const postEditStage = (data.jimengPostEdit as { stage?: string } | undefined)?.stage;
+  const postEditNotice = postEditStage === 'paused' || postEditStage === 'approval';
   const updateNodeData = useCanvasStore((state) => state.updateNodeData);
   const syncMediaNodeMediaSize = useCanvasStore((state) => state.syncMediaNodeMediaSize);
   const addDerivedExportNode = useCanvasStore((state) => state.addDerivedExportNode);
@@ -1009,6 +1013,12 @@ export const AudioNode = memo(({ id, data, selected }: AudioNodeProps) => {
             </span>
           </div>
         )
+      ) : hasGenerationError && postEditNotice ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 rounded-[inherit] bg-bg-dark/35 px-4 text-text-muted">
+          <Pause className="h-7 w-7 opacity-70" />
+          <span className="text-center text-[12px] font-medium leading-5">{t(postEditStage === 'paused' ? 'jimengPostEdit.waitPaused' : 'jimengPostEdit.creditTitle')}</span>
+          <span className="break-words text-center text-[11px] leading-5">{generationError}</span>
+        </div>
       ) : hasGenerationError ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 rounded-[inherit] bg-[rgba(127,29,29,0.2)] px-4 text-red-300">
           <AlertTriangle className="h-7 w-7 opacity-90" />
@@ -1081,13 +1091,13 @@ export const AudioNode = memo(({ id, data, selected }: AudioNodeProps) => {
         type="target"
         id="target"
         position={Position.Left}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <Handle
         type="source"
         id="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       {/* 视频形态也放开缩放：store 侧对 `audio` + `mediaType==='video'` 走
           VIDEO_MEDIA_RESIZE_BOUNDS 的等比修正，盒子只是"框住画面"，用户需要能调大小；

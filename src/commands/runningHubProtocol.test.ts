@@ -568,8 +568,9 @@ describe('explainRunningHubFailure', () => {
     expect(explainRunningHubFailure({ errorCode: '9999', errorMessage: '付费积分不足' })).not.toBeNull();
   });
 
-  it('605 余额不足：点明 AI 应用扣的是 RH 币，不是徽章上的 API 积分', () => {
+  it('605 余额不足：按 Key 类型区分钱包 / 积分两本账（2026-12-09 实测）', () => {
     // 实测信封(2026-12-02, 企业级-共享 Key, remainCoins=0 / remainPoint=10530)。
+    // 用户 2026-12-09 实测：企业Key扣钱包、消费Key扣积分，报错那次是企业Key钱包没充。
     const message = explainRunningHubFailure({
       taskId: '',
       status: '',
@@ -584,20 +585,24 @@ describe('explainRunningHubFailure', () => {
       taskUsageList: null,
     });
     expect(message).toContain('605');
-    // 官方错误码表里没有 605，文案要点明这点，并让用户同时看「积分」和「钱包」
+    // 官方错误码表里没有 605，文案要点明这点
     expect(message).toContain('不在官方错误码表');
+    // 核心：让用户先看 Key 类型，再决定充钱包还是充积分
+    expect(message).toContain('API Key 类型');
+    expect(message).toContain('apiType=SHARED');
+    expect(message).toContain('apiType=NORMAL');
     expect(message).toContain('钱包');
-    // 改版后没有 RH 币了：只能说明它并入积分，不能再让用户去充 RH 币
-    expect(message).toContain('RH 币已并入');
-    // 不能翻成 821 那套「付费积分」话术，否则用户会去充错东西
-    expect(message).not.toContain('付费积分不足');
+    expect(message).toContain('remainMoney');
+    expect(message).toContain('remainPoint');
+    // 点明这次报错的根因：企业 Key 钱包没充
+    expect(message).toContain('企业级 Key 而钱包没充');
   });
 
   it('821 与 605 是两本账，互不抢占', () => {
     const paid = explainRunningHubFailure({ errorCode: '821', errorMessage: '付费积分余额不足' });
     const coins = explainRunningHubFailure({ errorCode: '605', errorMessage: '余额不足，请充值' });
     expect(paid).toContain('付费积分不足');
-    expect(coins).toContain('RH 币');
+    expect(coins).toContain('Key 类型');
     expect(paid).not.toBe(coins);
   });
 
@@ -633,9 +638,10 @@ describe('RunningHub 产物解析', () => {
     expect(files).toHaveLength(1);
     expect(files[0]!.url).toContain('ComfyUI_00001_tkfpq.flac');
     expect(files[0]!.fileType).toBe('flac');
-    // 期望音频时要挑得出，期望别的类型时也不能挑空（兜底取第一个）
+    // 不能把音频作为图片/视频返回。
     expect(pickRunningHubOutputFile(files, 'audio')).toContain('.flac');
-    expect(pickRunningHubOutputFile(files, 'video')).toContain('.flac');
+    expect(pickRunningHubOutputFile(files, 'video')).toBeNull();
+    expect(pickRunningHubOutputFile(files, 'image')).toBeNull();
   });
 
   it('仍认 v1 /task/openapi/outputs 的 data[].fileUrl', () => {
@@ -651,6 +657,22 @@ describe('RunningHub 产物解析', () => {
   it('不会把 netWssUrl 之类的普通字段当成产物', () => {
     const payload = { netWssUrl: 'wss://example.com/ws', url: 'https://not-a-result.example.com/x' };
     expect(collectRunningHubOutputFiles(payload)).toHaveLength(0);
+  });
+
+  it('从混合产物里按类型挑选，支持签名 URL、点前缀及媒体类型', () => {
+    const files = [
+      { url: 'https://cdn.example.com/music.wav', fileType: 'wav' },
+      { url: 'https://cdn.example.com/image.PNG?token=abc#result', fileType: '' },
+      { url: 'https://cdn.example.com/video', fileType: '.MP4' },
+    ];
+    expect(pickRunningHubOutputFile(files, 'image')).toBe(files[1].url);
+    expect(pickRunningHubOutputFile(files, 'video')).toBe(files[2].url);
+    expect(pickRunningHubOutputFile(files, 'audio')).toBe(files[0].url);
+    expect(pickRunningHubOutputFile(files)).toBe(files[0].url);
+    for (const fileType of ['image', 'image/png']) {
+      expect(pickRunningHubOutputFile([{ url: 'https://cdn.example.com/result', fileType }], 'image'))
+        .toBe('https://cdn.example.com/result');
+    }
   });
 
   it('SUCCESS 的各种写法都算成功终态', () => {

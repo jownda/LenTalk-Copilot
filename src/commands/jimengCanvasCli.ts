@@ -35,6 +35,18 @@ export interface JimengCanvasCliLoginCheck {
   message: string;
 }
 
+export interface JimengCanvasInstallation {
+  executable: string;
+  installed: boolean;
+  version: string;
+}
+
+/** 登录前确保本机可用；缺失时使用随包的用户级安装器。 */
+export async function ensureJimengCanvasCli(executable: string): Promise<JimengCanvasInstallation> {
+  requireDesktop();
+  return invoke<JimengCanvasInstallation>("jimeng_canvas_cli_ensure", { executable });
+}
+
 export async function queryJimengCanvasCliStatus(
   executable: string
 ): Promise<JimengCanvasCliStatus> {
@@ -56,17 +68,19 @@ export async function startJimengCanvasCliLogin(
 
 /**
  * 等待并完成登录（`auth wait --device-code`）。
- * 每次调用会阻塞最多 4 秒；未完成时返回 `success=false`，调用方继续下一轮。
+ * 同一次设备授权持续等待（最多 5 分钟），由 CLI 完成凭据交换与保存。
  * 🔴 不能用 `auth status` 代替 —— 它只读本地状态，不会拿 device code 去换 token。
  */
 export async function checkJimengCanvasCliLogin(
   executable: string,
-  deviceCode: string
+  deviceCode: string,
+  timeoutSeconds = 300,
 ): Promise<JimengCanvasCliLoginCheck> {
   requireDesktop();
   return await invoke<JimengCanvasCliLoginCheck>("jimeng_canvas_cli_login_check", {
     executable,
     deviceCode,
+    timeoutSeconds,
   });
 }
 
@@ -188,12 +202,22 @@ export async function createJimengCanvasProject(
 export interface JimengCanvasAudioRequest {
   executable: string;
   prompt: string;
-  /** 服务端模型标识：`legacy_tts` / `seed_music_1.0` */
+  /** 服务端模型标识：`legacy_tts` / `seedtts3` / `seed_audio_v1` / `seed_music_1.0` / `minimax_speech_*` */
   model: string;
   mode: "tts" | "music";
   /** music 模式的时长（秒，最小 30） */
   duration?: number;
   referenceAudio?: string[];
+  /**
+   * 模型场景：`text-reading`（朗读）或 `omni-dubbing`（全能配音）。
+   * Seed Audio 系模型的 flag 表里 `--scenario` 是 **required**；其余模型没有这一项，
+   * 传了会被 CLI 拒掉 —— 所以按模型档案传，别一律带上。
+   */
+  scenario?: "text-reading" | "omni-dubbing";
+  /** 音色 ID（`voice list` 的 `voiceId`），与 `voiceName` 互斥，ID 优先。 */
+  voiceId?: string;
+  /** 音色名称（`voice list` 的 `voiceName`）。朗读场景必填其一。 */
+  voiceName?: string;
   projectId?: string;
 }
 
@@ -203,4 +227,72 @@ export async function generateJimengCanvasAudio(
 ): Promise<string> {
   requireDesktop();
   return await invoke<string>("generate_jimeng_canvas_audio", { request });
+}
+
+/** `voice list` 里的一条音色。 */
+export interface JimengVoice {
+  voiceId: string;
+  voiceName: string;
+  platform: string | null;
+  previewAvailable: boolean;
+}
+
+export interface JimengVoiceCatalog {
+  items: JimengVoice[];
+  /** 服务端还有下一页（我们只拉前 3 页 = 300 个） */
+  hasMore: boolean;
+  totalCount: number;
+}
+
+/**
+ * 拉某个 TTS 模型的音色名册（`voice list --model=<model>`）。
+ *
+ * 只读、免费、无副作用；前端按模型缓存，不落库 —— 名册服务端会调，
+ * 存下来容易变成「一条点不动的音色」。
+ */
+export async function listJimengCanvasVoices(
+  executable: string,
+  model: string
+): Promise<JimengVoiceCatalog> {
+  requireDesktop();
+  return await invoke<JimengVoiceCatalog>("jimeng_canvas_voice_list", { executable, model });
+}
+
+/* ── 自动更新 ─────────────────────────────────────────────────────────────── */
+
+export interface JimengCanvasUpdateStatus {
+  /** 当前可执行文件的版本（如 `1.5.2`），跑不起来时为 null */
+  currentVersion: string | null;
+  /** 安装脚本里写的最新发布批次（如 `1_0_0_83`） */
+  remoteBuild: string | null;
+  /** 上次装好时记下的批次；首次检查时为空 */
+  installedBuild: string | null;
+  /** 有更新可装（首次检查恒为 false —— 只落基线不下载） */
+  updateAvailable: boolean;
+  /** 直接展示给人的一句话结论 */
+  message: string;
+}
+
+/**
+ * 查一次更新。
+ *
+ * `manual=false` 时后端按 6 小时节流（每次开 App 都打一次网络没有意义）；
+ * 手动点「检查更新」传 `true` 强制问服务端。
+ */
+export async function checkJimengCanvasCliUpdate(
+  executable: string,
+  manual = true
+): Promise<JimengCanvasUpdateStatus> {
+  requireDesktop();
+  return await invoke<JimengCanvasUpdateStatus>("jimeng_canvas_update_check", { executable, manual });
+}
+
+/**
+ * 下载并替换可执行文件。
+ *
+ * 后端会先把新文件跑一遍 `version` 验活、备份旧版，再替换 —— 失败时保留原版本。
+ */
+export async function applyJimengCanvasCliUpdate(executable: string): Promise<JimengCanvasUpdateStatus> {
+  requireDesktop();
+  return await invoke<JimengCanvasUpdateStatus>("jimeng_canvas_update_apply", { executable });
 }

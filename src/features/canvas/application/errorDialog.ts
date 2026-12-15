@@ -138,8 +138,8 @@ function resolveBalanceInsufficient(
     return { message, details };
   }
   // 平台侧已经点明「是哪一本账」时不要用泛化文案盖掉它：
-  // RunningHub 的 605/821 解释里带着「RH 币 / API 积分」，那正是用户需要的那句话，
-  // 换成「账户余额/积分不足以完成本次生成」等于把答案删了。
+  // RunningHub 的 605 解释里带着「钱包 / 付费积分 + Key 类型」、821 带着「付费积分」，
+  // 那正是用户需要的那句话，换成「账户余额/积分不足以完成本次生成」等于把答案删了。
   if (
     /RH\s*币|API 积分|remainPoint|remainCoins|钱包/.test(message)
     // RunningHub 的解释以「RunningHub …余额…」开头，本身就是结论 + 排查路径，

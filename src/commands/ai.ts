@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { browserTextChat } from "@/commands/browserTextChat";
 import { remove } from "@tauri-apps/plugin-fs";
 import { CUSTOM_API_PROVIDER_PREFIX, useSettingsStore } from "@/stores/settingsStore";
 import { useJimengCanvasCliStore } from "@/stores/jimengCanvasCliStore";
@@ -193,6 +194,29 @@ interface GenerateJimengCliImageUpscaleRequest {
   image: string;
   resolution_type: string;
 }
+
+/** 即梦画布 CLI 视频超清（后编辑 node upscale video）请求。 */
+export interface UpscaleJimengCanvasVideoRequest {
+  client_job_id?: string;
+  executable: string;
+  video_source: string;
+  resolution: string;
+  /** 服务端 model_name 枚举；省略则用平台默认模型。 */
+  model?: string;
+  credit_ceiling?: number;
+}
+
+/**
+ * 即梦画布视频超清可选模型（2026-12-09 `model upscale --kind post_edit --type video` 下发）。
+ * id 直接作为 CLI `--model` 的 model_name；`null` 表示省略（平台默认/基础超清）。
+ */
+export const JIMENG_VIDEO_UPSCALE_MODELS = [
+  { id: "video_upscale_mediakit_professional", label: "火山专业超清", desc: "还原细节、色彩与纹理" },
+  { id: "video_upscale_mediakit_fast", label: "火山快速超清", desc: "快速提升画质，方便预览" },
+  { id: "video_upscale_mediakit_standard", label: "火山标准超清", desc: "减少模糊与压缩痕迹" },
+  { id: "video_upscale_mediakit_generative", label: "火山大模型超清", desc: "画质出色，性价比更高" },
+  { id: "video_upscale_paz", label: "Paz 超分模型", desc: "强化细节与纹理，画质更自然" },
+] as const;
 
 /**
  * 即梦 CLI 图片模型 id 前缀(model 形如 `jimeng-cli/image-5.0`)。
@@ -581,6 +605,60 @@ function buildHttpErrorSummary(status: number, rawResponse: string, url: string)
       ? `: ${truncateText(rawResponse, 240)}`
       : "";
   return `HTTP ${status}${bodySummary} (${url})`;
+}
+
+/**
+ * RunningHub 的 `/openapi/v2/query` 前面挂着 nginx，平台忙的时候会偶发
+ * 504 Gateway Time-out（以及 500/502/503/408/429）。这些都**不代表任务失败**：
+ * 平台上的任务还在跑，积分也已经扣过。旧逻辑一次 504 就 throw，用户既拿不到
+ * 已生成的视频，又容易去平台重提导致二次扣费。这里把瞬态状态码单独分出来，
+ * 交给轮询循环继续等下一轮；401/403/404 这类确定性错误仍然立即失败。
+ */
+export function isRunningHubQueryTransientStatus(status: number): boolean {
+  return status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599);
+}
+
+export interface RunningHubTaskQueryAttempt {
+  ok: boolean;
+  status: number;
+  raw: string;
+  transient: boolean;
+}
+
+/**
+ * 发一次 RunningHub 任务查询，并把「网络层抖动」与「HTTP 瞬态错误」统一成
+ * `transient: true`。调用方收到这个标记就 `continue`，不要终止整条轮询。
+ */
+export async function queryRunningHubTask(
+  queryUrl: string,
+  headers: Record<string, string>,
+  taskId: string,
+): Promise<RunningHubTaskQueryAttempt> {
+  try {
+    const result = await requestProviderJson(queryUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ taskId }),
+    });
+    const raw = await result.text();
+    if (result.ok) {
+      return { ok: true, status: result.status, raw, transient: false };
+    }
+    return {
+      ok: false,
+      status: result.status,
+      raw,
+      transient: isRunningHubQueryTransientStatus(result.status),
+    };
+  } catch (error) {
+    // invoke/fetch 抛错都是网络或本机传输层问题，和 5xx 一样等下一轮即可。
+    return {
+      ok: false,
+      status: 0,
+      raw: error instanceof Error ? error.message : String(error),
+      transient: true,
+    };
+  }
 }
 
 /**
@@ -1854,13 +1932,40 @@ export function resolveRunningHubUpscaleCredentials(
 }
 
 export async function upscaleVideo(request: UpscaleVideoRequest): Promise<string> {
+  const configuredBaseUrl =
+    typeof request.extra_params?.provider_base_url === "string" ? request.extra_params.provider_base_url : "";
+  // 即梦画布 CLI 的后编辑超清：走本地 CLI，不走 HTTP provider。
+  // 注意：这一支必须排在 `custom:*` 校验**之前** —— 它的 model 是 `jimeng-cli/video-upscale`，
+  // 先校验会让即梦超清一进来就被判成「仅支持自定义平台」而失败。
+  if (request.extra_params?.video_upscale_provider === "jimeng-canvas") {
+    // 执行和重试都读画布 CLI 当前设置，避免旧任务里保存的 dreamina 路径覆盖它。
+    const executable = useJimengCanvasCliStore.getState().executable.trim();
+    if (!executable) {
+      throw new Error("请先到「设置 - 密钥 - 即梦画布 CLI」配置可执行命令，再用即梦超清");
+    }
+    const resolution =
+      typeof request.extra_params?.jimeng_resolution === "string"
+        ? request.extra_params.jimeng_resolution.trim()
+        : "4K";
+    const model =
+      typeof request.extra_params?.jimeng_model === "string"
+        ? request.extra_params.jimeng_model.trim()
+        : "";
+    const ceiling = Number(request.extra_params?.jimeng_credit_ceiling);
+    return await upscaleJimengCanvasVideo({
+      executable,
+      video_source: request.videoSource,
+      resolution,
+      model: model || undefined,
+      credit_ceiling: Number.isFinite(ceiling) && ceiling > 0 ? ceiling : undefined,
+    });
+  }
   if (!isCustomModel(request.model)) {
-    throw new Error("视频超分仅支持自定义平台(custom:*)模型");
+    // 带上真实 model：排查「明明是别的渠道却落到这里」时，光看这句话没法定位。
+    throw new Error(`视频超分仅支持自定义平台(custom:*)模型（实际收到的 model="${request.model}"）`);
   }
   const providerId = request.model.split("/")[0] ?? "";
   const apiModel = request.model.split("/").slice(1).join("/").trim();
-  const configuredBaseUrl =
-    typeof request.extra_params?.provider_base_url === "string" ? request.extra_params.provider_base_url : "";
   if (request.extra_params?.video_upscale_provider === "runninghub-topaz") {
     const credentials = resolveRunningHubUpscaleCredentials(providerId, configuredBaseUrl);
     if (!credentials) {
@@ -2778,18 +2883,22 @@ async function generateRunningHubStandardAudio(
   const taskId = findRunningHubTaskId(payload);
   if (!taskId) throw new Error(`RunningHub 音频响应中未找到任务 ID: ${describeVideoResponse(payload)}`);
   const queryUrl = `${baseUrl}/openapi/v2/query`;
+  let lastQueryError = "";
   for (let attempt = 0; attempt < 240; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 2500));
-    const result = await requestProviderJson(queryUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ taskId }),
-    });
-    const resultRaw = await result.text();
-    if (!result.ok) throw new Error(`RunningHub 音频查询失败: ${buildHttpErrorSummary(result.status, resultRaw, queryUrl)}`);
+    const query = await queryRunningHubTask(queryUrl, headers, taskId);
+    if (!query.ok) {
+      if (query.transient) {
+        lastQueryError = query.status > 0
+          ? buildHttpErrorSummary(query.status, query.raw, queryUrl)
+          : query.raw;
+        continue;
+      }
+      throw new Error(`RunningHub 音频查询失败: ${buildHttpErrorSummary(query.status, query.raw, queryUrl)}`);
+    }
     let resultPayload: unknown;
     try {
-      resultPayload = resultRaw ? JSON.parse(resultRaw) : {};
+      resultPayload = query.raw ? JSON.parse(query.raw) : {};
     } catch {
       continue;
     }
@@ -2800,7 +2909,9 @@ async function generateRunningHubStandardAudio(
       throw new Error(`RunningHub 音频生成失败: ${getRunningHubTaskFailureReason(resultPayload) ?? status}`);
     }
   }
-  throw new Error('RunningHub 音频任务超时，请稍后重试');
+  throw new Error(
+    `RunningHub 音频任务超时，请稍后重试${lastQueryError ? `（最后一次查询异常：${truncateText(lastQueryError, 160)}）` : ""}`,
+  );
 }
 
 /**
@@ -2813,8 +2924,19 @@ const RH_INDEXTTS25_APP_ID = "2088185966304518146";
 /** RunningHub AI App「IndexTTS 2.5多音字语音克隆(中文版)」。
  * 公开输入节点为：6=文本、13=手工读音表、2=声线样音、16=语言。 */
 const RH_INDEXTTS25_POLYPHONE_APP_ID = "2089785773884268545";
-/** RunningHub AI App「Topaz Video 高清放大V1（非星光）」：2=视频、4=宽度、5=高度。 */
-const RH_TOPAZ_VIDEO_UPSCALE_APP_ID = "2098790412247982081";
+/**
+ * RunningHub AI App「Topaz Video AI 高清放大」。
+ *
+ * 节点映射（来自平台「API 调用」面板）：
+ *   2=file（源视频）· 4=value（宽）· 5=value（高）·
+ *   6=增强强度 / 6=模型 / 6=输入质量 —— **同一个节点 6 挂三个不同字段名**，
+ *   组装 nodeInfoList 时不能按 nodeId 去重（去重会只剩最后一个参数）。
+ */
+const RH_TOPAZ_VIDEO_UPSCALE_APP_ID = "2126174623397138433";
+/** 平台默认档：`Iris [iris-3]`（ffmpeg 直调 tvai_up，比引擎档快一个量级）。 */
+const RH_TOPAZ_DEFAULT_MODEL = "Iris [iris-3]";
+const RH_TOPAZ_DEFAULT_STRENGTH = "1";
+const RH_TOPAZ_DEFAULT_QUALITY = "14";
 // 角色替换(RunningHub AI App「更换视频人物MinimaxH3」)的应用编号、节点号与画幅枚举
 // 全部放在 `@/commands/runningHubProtocol` —— 那里是 RunningHub 应用知识的唯一来源。
 
@@ -3031,6 +3153,18 @@ function resolveRunningHubTargetDimension(value: unknown, fallback: number): num
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/**
+ * Topaz 的数值档（增强强度 / 输入质量）—— 平台按**字符串**收。
+ *
+ * 不做范围校验：这两档是模型相关的（不同模型的有效区间不一样），本地拦一道
+ * 反而会挡住原本能跑的组合，交给服务端判更准。
+ */
+function resolveRunningHubTopazScalar(value: unknown, fallback: string): string {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return fallback;
+}
+
 async function generateRunningHubTopazVideoUpscale(
   request: UpscaleVideoRequest,
   baseUrl: string,
@@ -3038,8 +3172,14 @@ async function generateRunningHubTopazVideoUpscale(
 ): Promise<string> {
   const width = resolveRunningHubTargetDimension(request.extra_params?.topaz_width, 1920);
   const height = resolveRunningHubTargetDimension(request.extra_params?.topaz_height, 1080);
+  const strength = resolveRunningHubTopazScalar(request.extra_params?.topaz_strength, RH_TOPAZ_DEFAULT_STRENGTH);
+  const quality = resolveRunningHubTopazScalar(request.extra_params?.topaz_quality, RH_TOPAZ_DEFAULT_QUALITY);
+  const model =
+    typeof request.extra_params?.topaz_model === "string" && request.extra_params.topaz_model.trim()
+      ? request.extra_params.topaz_model.trim()
+      : RH_TOPAZ_DEFAULT_MODEL;
   const sourceUrl = await uploadRunningHubMedia(request.videoSource, baseUrl, headers, "视频");
-  const workflowName = "Topaz Video 高清放大V1";
+  const workflowName = "Topaz Video AI 高清放大";
   const submitUrl = `${baseUrl}/openapi/v2/run/ai-app/${RH_TOPAZ_VIDEO_UPSCALE_APP_ID}`;
   const response = await requestProviderJson(submitUrl, {
     method: "POST",
@@ -3049,6 +3189,11 @@ async function generateRunningHubTopazVideoUpscale(
         { nodeId: "2", fieldName: "file", fieldValue: sourceUrl },
         { nodeId: "4", fieldName: "value", fieldValue: String(width) },
         { nodeId: "5", fieldName: "value", fieldValue: String(height) },
+        // 6 号节点挂三个字段：增强强度 / 模型 / 输入质量。
+        // 模型是枚举，平台靠 fieldValue 认档；`fieldData` 只是给界面看的候选表，不用回传。
+        { nodeId: "6", fieldName: "增强强度", fieldValue: strength },
+        { nodeId: "6", fieldName: "模型", fieldValue: model },
+        { nodeId: "6", fieldName: "输入质量", fieldValue: quality },
       ],
     }),
   });
@@ -3066,14 +3211,24 @@ async function generateRunningHubTopazVideoUpscale(
   if (!taskId) throw new Error(`RunningHub ${workflowName} 未返回任务 ID: ${describeRunningHubSubmitFailure(payload)}`);
 
   const queryUrl = `${baseUrl}/openapi/v2/query`;
+  let lastQueryError = "";
   for (let attempt = 0; attempt < 240; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 2500));
-    const result = await requestProviderJson(queryUrl, { method: "POST", headers, body: JSON.stringify({ taskId }) });
-    const resultRaw = await result.text();
-    if (!result.ok) throw new Error(`RunningHub ${workflowName} 查询失败: ${buildHttpErrorSummary(result.status, resultRaw, queryUrl)}`);
+    const query = await queryRunningHubTask(queryUrl, headers, taskId);
+    if (!query.ok) {
+      if (query.transient) {
+        // 504 / 5xx / 网络抖动都不动任务本身，继续轮询；别 throw，
+        // 否则平台已生成的视频拿不回来，用户还以为要重新提交（二次扣费）。
+        lastQueryError = query.status > 0
+          ? buildHttpErrorSummary(query.status, query.raw, queryUrl)
+          : query.raw;
+        continue;
+      }
+      throw new Error(`RunningHub ${workflowName} 查询失败: ${buildHttpErrorSummary(query.status, query.raw, queryUrl)}`);
+    }
     let resultPayload: unknown;
     try {
-      resultPayload = resultRaw ? JSON.parse(resultRaw) : {};
+      resultPayload = query.raw ? JSON.parse(query.raw) : {};
     } catch {
       continue;
     }
@@ -3087,7 +3242,9 @@ async function generateRunningHubTopazVideoUpscale(
       );
     }
   }
-  throw new Error(`RunningHub ${workflowName} 任务超时，请稍后重试`);
+  throw new Error(
+    `RunningHub ${workflowName} 任务超时，请稍后重试${lastQueryError ? `（最后一次查询异常：${truncateText(lastQueryError, 160)}）` : ""}`,
+  );
 }
 
 /**
@@ -3224,16 +3381,22 @@ export async function runRunningHubAiApp(request: RunRunningHubAiAppRequest): Pr
   // 记下最后一次看到的状态：超时报错时要说「最后一次状态是 RUNNING」，
   // 而不是笼统地说「仍在运行」（之前即使在跑完边缘也会这么写，容易误导）。
   let lastStatus = "";
+  let lastQueryError = "";
   for (let attempt = 0; attempt < 400; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
-    const result = await requestProviderJson(queryUrl, { method: "POST", headers, body: JSON.stringify({ taskId }) });
-    const resultRaw = await result.text();
-    if (!result.ok) {
-      throw new Error(`RunningHub ${workflowName}查询失败: ${buildHttpErrorSummary(result.status, resultRaw, queryUrl)}`);
+    const query = await queryRunningHubTask(queryUrl, headers, taskId);
+    if (!query.ok) {
+      if (query.transient) {
+        lastQueryError = query.status > 0
+          ? buildHttpErrorSummary(query.status, query.raw, queryUrl)
+          : query.raw;
+        continue;
+      }
+      throw new Error(`RunningHub ${workflowName}查询失败: ${buildHttpErrorSummary(query.status, query.raw, queryUrl)}`);
     }
     let resultPayload: unknown;
     try {
-      resultPayload = resultRaw ? JSON.parse(resultRaw) : {};
+      resultPayload = query.raw ? JSON.parse(query.raw) : {};
     } catch {
       continue;
     }
@@ -3257,7 +3420,8 @@ export async function runRunningHubAiApp(request: RunRunningHubAiAppRequest): Pr
   }
   throw new Error(
     `RunningHub ${workflowName}任务已等待 20 分钟仍未出结果（任务 ${taskId}，最后一次状态 ${lastStatus || "未知"}）。` +
-      `请先用任务号到平台确认是否已生成：已生成就在平台取回，不要再重复提交（会重复扣积分）`,
+      `请先用任务号到平台确认是否已生成：已生成就在平台取回，不要再重复提交（会重复扣积分）` +
+      (lastQueryError ? ` 最后一次查询异常：${truncateText(lastQueryError, 160)}` : ""),
   );
 }
 
@@ -3329,16 +3493,22 @@ export async function characterSwapVideo(request: CharacterSwapVideoRequest): Pr
   // 换人比超分慢（要先跑 VAE 校正再逐帧重绘），轮询窗口放到 20 分钟；超时只提示
   // 用户去画布查结果，不重新提交 —— 任务已经建了、积分也已经预扣。
   const queryUrl = `${baseUrl}/openapi/v2/query`;
+  let lastQueryError = "";
   for (let attempt = 0; attempt < 400; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
-    const result = await requestProviderJson(queryUrl, { method: "POST", headers, body: JSON.stringify({ taskId }) });
-    const resultRaw = await result.text();
-    if (!result.ok) {
-      throw new Error(`RunningHub ${workflowName} 查询失败: ${buildHttpErrorSummary(result.status, resultRaw, queryUrl)}`);
+    const query = await queryRunningHubTask(queryUrl, headers, taskId);
+    if (!query.ok) {
+      if (query.transient) {
+        lastQueryError = query.status > 0
+          ? buildHttpErrorSummary(query.status, query.raw, queryUrl)
+          : query.raw;
+        continue;
+      }
+      throw new Error(`RunningHub ${workflowName} 查询失败: ${buildHttpErrorSummary(query.status, query.raw, queryUrl)}`);
     }
     let resultPayload: unknown;
     try {
-      resultPayload = resultRaw ? JSON.parse(resultRaw) : {};
+      resultPayload = query.raw ? JSON.parse(query.raw) : {};
     } catch {
       continue;
     }
@@ -3353,7 +3523,8 @@ export async function characterSwapVideo(request: CharacterSwapVideoRequest): Pr
     }
   }
   throw new Error(
-    `RunningHub ${workflowName} 任务仍在生成中（任务 ${taskId}，已等待 20 分钟），请稍后在画布查看结果，不要重复提交`,
+    `RunningHub ${workflowName} 任务仍在生成中（任务 ${taskId}，已等待 20 分钟），请稍后在画布查看结果，不要重复提交` +
+      (lastQueryError ? `。最后一次查询异常：${truncateText(lastQueryError, 160)}` : ""),
   );
 }
 
@@ -3644,12 +3815,20 @@ async function generateRunningHubIndexTts25(request: GenerateAudioRequest, baseU
   const immediate = findRunningHubAudioUrl(payload); if (immediate) return await persistAudioSource(immediate, "mp3");
   const taskId = findRunningHubTaskId(payload); if (!taskId) throw new Error(`RunningHub 未返回任务 ID: ${describeRunningHubSubmitFailure(payload)}`);
   const queryUrl = `${baseUrl}/openapi/v2/query`;
+  let lastQueryError = "";
   for (let attempt = 0; attempt < 240; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 2500));
-    const result = await requestProviderJson(queryUrl, { method: "POST", headers, body: JSON.stringify({ taskId }) });
-    const resultRaw = await result.text();
-    if (!result.ok) throw new Error(`RunningHub ${workflowName} 查询失败: ${buildHttpErrorSummary(result.status, resultRaw, queryUrl)}`);
-    let resultPayload: unknown; try { resultPayload = resultRaw ? JSON.parse(resultRaw) : {}; } catch { continue; }
+    const query = await queryRunningHubTask(queryUrl, headers, taskId);
+    if (!query.ok) {
+      if (query.transient) {
+        lastQueryError = query.status > 0
+          ? buildHttpErrorSummary(query.status, query.raw, queryUrl)
+          : query.raw;
+        continue;
+      }
+      throw new Error(`RunningHub ${workflowName} 查询失败: ${buildHttpErrorSummary(query.status, query.raw, queryUrl)}`);
+    }
+    let resultPayload: unknown; try { resultPayload = query.raw ? JSON.parse(query.raw) : {}; } catch { continue; }
     const audio = findRunningHubAudioUrl(resultPayload); if (audio) return await persistAudioSource(audio, "mp3");
     const status = getVideoTaskStatus(resultPayload);
     if (["FAILED", "FAILURE", "ERROR", "CANCELED", "CANCELLED", "REJECTED"].includes(status)) {
@@ -3659,7 +3838,9 @@ async function generateRunningHubIndexTts25(request: GenerateAudioRequest, baseU
       );
     }
   }
-  throw new Error(`RunningHub ${workflowName} 任务超时，请稍后重试`);
+  throw new Error(
+    `RunningHub ${workflowName} 任务超时，请稍后重试${lastQueryError ? `（最后一次查询异常：${truncateText(lastQueryError, 160)}）` : ""}`,
+  );
 }
 
 /** 按音频类型组装请求体(字段名照抄官方模型页示例)。 */
@@ -4398,6 +4579,24 @@ export async function generateJimengCliImageUpscale(request: GenerateJimengCliIm
   }
 
   return await invoke<string>("generate_jimeng_cli_image_upscale", { request });
+}
+
+/** 即梦画布 CLI 视频超清（后编辑），产出新文件而不覆盖原片。 */
+export async function upscaleJimengCanvasVideo(request: UpscaleJimengCanvasVideoRequest): Promise<string> {
+  if (!isTauri()) {
+    throw new Error("即梦 CLI 只能在桌面端使用，请打开 LenTalk 桌面应用后再生成。");
+  }
+  // Rust 请求使用 serde camelCase；Tauri 不会转换嵌套对象中的字段名。
+  return await invoke<string>("upscale_jimeng_canvas_video", {
+    request: {
+      executable: request.executable,
+      videoSource: request.video_source,
+      resolution: request.resolution,
+      ...(request.client_job_id !== undefined ? { clientJobId: request.client_job_id } : {}),
+      ...(request.model !== undefined ? { model: request.model } : {}),
+      ...(request.credit_ceiling !== undefined ? { creditCeiling: request.credit_ceiling } : {}),
+    },
+  });
 }
 
 /**
@@ -5637,38 +5836,8 @@ export async function chatCompletion(
   messages: ChatCompletionMessage[],
 ): Promise<string> {
   if (shouldUseWebviewProviderRequests()) {
-    const url = `${normalizeBaseUrl(baseUrl)}/v1/chat/completions`;
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (apiKey) {
-      headers["Authorization"] = `Bearer ${apiKey}`;
-    }
-    let response: Response;
-    try {
-      response = await httpFetchWithTimeout(
-        url,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ model, messages, temperature: 0.4 }),
-        },
-        30000,
-      );
-    } catch (error) {
-      const hint = error instanceof Error ? error.message : String(error);
-      throw new Error(`浏览器跨域(CORS)或网络错误:${hint}。请使用桌面版 LenTalk 配置自定义平台。`);
-    }
-    if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      throw new Error(`HTTP ${response.status} ${response.statusText}${body ? `: ${body.slice(0, 200)}` : ""}`);
-    }
-    const payload = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = payload.choices?.[0]?.message?.content;
-    if (typeof content !== "string" || !content) {
-      throw new Error("chat completion 响应缺少 choices[0].message.content");
-    }
-    return content;
+    const base = normalizeBaseUrl(baseUrl).replace(/\/v1$/, "");
+    return browserTextChat(`${base}/v1/chat/completions`, apiKey, { model, messages, temperature: 0.4 });
   }
   return await invoke<string>("chat_completion", { baseUrl, apiKey, model, messages });
 }

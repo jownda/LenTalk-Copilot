@@ -479,7 +479,14 @@ interface DuplicateResult {
 
 const ALT_DRAG_COPY_Z_INDEX = 2000;
 const GENERATION_JOB_POLL_INTERVAL_MS = 1400;
-const CONNECTION_HANDLE_HIT_RADIUS = 18;
+/**
+ * 「靠近端口就显示 + 」的判定半径（**屏幕像素**，不随画布缩放变化）。
+ *
+ * 原来是 18 —— 圆点本身只有 8~12px，18 基本等于「贴上去才提示」，用户反馈要靠很近。
+ * 端口盒子的命中区已经放大到 24~28px 了，这里取 26：指针在圆点外一指宽就亮起，
+ * 提示范围与「真的点得中」的范围大致对齐，不会出现「+ 亮了却连不上」。
+ */
+const CONNECTION_HANDLE_HIT_RADIUS = 26;
 
 interface ConnectionHandlePosition {
   element: HTMLElement;

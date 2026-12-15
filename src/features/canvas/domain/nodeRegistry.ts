@@ -33,6 +33,7 @@ import {
   getDefaultImageModelId,
   getDefaultVideoModelId,
   getImageModel,
+  getPreferredAudioModelId,
   getVideoModel,
   isMusicKindModel,
   isMusicNodeModel,
@@ -345,7 +346,7 @@ const storyboardGenNodeDefinition: CanvasNodeDefinition<StoryboardGenNodeData> =
   type: CANVAS_NODE_TYPES.storyboardGen,
   menuLabelKey: "node.menu.storyboardGen",
   menuIcon: "sparkles",
-  visibleInMenu: true,
+  visibleInMenu: false,
   capabilities: {
     toolbar: true,
     promptInput: false,
@@ -381,7 +382,7 @@ const panoramaNodeDefinition: CanvasNodeDefinition<PanoramaNodeData> = {
   type: CANVAS_NODE_TYPES.panorama,
   menuLabelKey: "node.menu.panorama",
   menuIcon: "orbit",
-  visibleInMenu: true,
+  visibleInMenu: false,
   capabilities: {
     toolbar: true,
     promptInput: false,
@@ -617,11 +618,10 @@ const audioGenNodeDefinition: CanvasNodeDefinition<AudioGenNodeData> = {
   capabilities: { toolbar: true, promptInput: false },
   connectivity: { sourceHandle: true, targetHandle: true, connectMenu: { fromSource: true, fromTarget: false } },
   createDefaultData: () => {
-    // 与「AI 图片」节点同构:默认选中第一个可用音频模型,模型失效时下拉会提示重选。
+    // 首页默认模型 = 即梦 Seed Audio（1.5 优先，没有就 1.0，都没有才退回第一个非音乐模型）。
     // **必须排掉音乐那一批**: 它们已经整批搬到「AI 音乐」节点, 留在这里会建出一个
     // 只有 TTS 面板、模型却对不上的节点。
-    const modelId =
-      listAudioModels().find((model) => !isMusicKindModel(model))?.id ?? getDefaultAudioModelId();
+    const modelId = getPreferredAudioModelId() || getDefaultAudioModelId();
     const model = modelId ? getAudioModel(modelId) : undefined;
     return {
       displayName: DEFAULT_NODE_DISPLAY_NAME[CANVAS_NODE_TYPES.audioGen],
@@ -642,9 +642,10 @@ const audioGenNodeDefinition: CanvasNodeDefinition<AudioGenNodeData> = {
       ...createSunoMusicDefaults(),
     };
   },
-  // 尺寸跟着 MINIMAX 页走(520×620): 所有音频页共用同一份默认画布,
-  // 顶部提示词框的宽高才会一致 —— 见 AudioGenNode 的 AUDIO_PROMPT_DEFAULT_HEIGHT。
-  defaultSize: { width: 520, height: 620 },
+  // 默认尺寸对齐「AI 图片」节点(520×320): 音频节点原先的 620 是按海螺三卡片量的,
+  // 而三卡片只是其中一页 —— 即梦 / Seed Audio 这类只有一排参数条的模型会空掉半张卡片。
+  // 两节点同尺寸后画布上层次一致；需要更高时用户自己往下拖（面板内部本来就能滚）。
+  defaultSize: { width: 520, height: 320 },
 };
 
 /**
@@ -694,7 +695,7 @@ const motionControlNodeDefinition: CanvasNodeDefinition<MotionControlNodeData> =
   type: CANVAS_NODE_TYPES.motionControl,
   menuLabelKey: "node.menu.motionControl",
   menuIcon: "accessibility",
-  visibleInMenu: true,
+  visibleInMenu: false,
   capabilities: { toolbar: true, promptInput: false },
   connectivity: { sourceHandle: true, targetHandle: true, connectMenu: { fromSource: true, fromTarget: false } },
   createDefaultData: () => ({
@@ -755,6 +756,7 @@ const runningHubWorkflowNodeDefinition: CanvasNodeDefinition<RunningHubWorkflowN
     workflowOutputKind: undefined,
     rhAppId: "",
     rhAppInputs: {},
+    rhCardSize: 140,
     isGenerating: false,
     generationError: null,
     outputUrl: null,
@@ -768,8 +770,10 @@ const runningHubWorkflowNodeDefinition: CanvasNodeDefinition<RunningHubWorkflowN
  * 节点定义表 —— **插入顺序就是双击菜单里的排列顺序**(`getMenuNodeDefinitions`
  * 直接按它过滤)。改顺序时只挪这里的行, 不要另建一份排序表。
  *
- * 当前顺序里有一处是刻意排的: 「提示词工作室 → AI 音频 → AI 音乐」连成一排 ——
- * 写提示词、配音、配乐是画布上最常连着做的三步, 放在相邻位置可以少找一轮菜单。
+ * 当前顺序里有一处是刻意排的: 「提示词工作室 → AI 应用 → AI 音频 → AI 音乐」连成
+ * 一排 —— 写提示词、找应用、配音、配乐是画布上最常连着做的四步。
+ * (AI 应用 2026-12 从「动作控制」后面挪到这里, 按用户要求放到提示词工作室正下方;
+ *  `AI 音频 → AI 音乐` 仍保持相邻, `musicNode.test.ts` 钉着。)
  */
 export const canvasNodeDefinitions: Record<CanvasNodeType, CanvasNodeDefinition> = {
   [CANVAS_NODE_TYPES.upload]: uploadNodeDefinition,
@@ -780,6 +784,7 @@ export const canvasNodeDefinitions: Record<CanvasNodeType, CanvasNodeDefinition>
   [CANVAS_NODE_TYPES.group]: groupNodeDefinition,
   [CANVAS_NODE_TYPES.storyboardSplit]: storyboardSplitDefinition,
   [CANVAS_NODE_TYPES.cinematicStudio]: cinematicStudioNodeDefinition,
+  [CANVAS_NODE_TYPES.runningHubWorkflow]: runningHubWorkflowNodeDefinition,
   [CANVAS_NODE_TYPES.audioGen]: audioGenNodeDefinition,
   [CANVAS_NODE_TYPES.musicGen]: musicGenNodeDefinition,
   [CANVAS_NODE_TYPES.storyboardGen]: storyboardGenNodeDefinition,
@@ -787,9 +792,16 @@ export const canvasNodeDefinitions: Record<CanvasNodeType, CanvasNodeDefinition>
   [CANVAS_NODE_TYPES.directorDesk]: directorDeskNodeDefinition,
   [CANVAS_NODE_TYPES.audio]: audioNodeDefinition,
   [CANVAS_NODE_TYPES.motionControl]: motionControlNodeDefinition,
-  [CANVAS_NODE_TYPES.runningHubWorkflow]: runningHubWorkflowNodeDefinition,
   [CANVAS_NODE_TYPES.promptOptimizer]: promptOptimizerNodeDefinition,
   [CANVAS_NODE_TYPES.seamlessMosaic]: seamlessMosaicNodeDefinition,
+  [CANVAS_NODE_TYPES.hypitStudio]: {
+    type: CANVAS_NODE_TYPES.hypitStudio,
+    menuLabelKey: 'hypit.title', menuIcon: 'clapperboard', visibleInMenu: true,
+    capabilities: { toolbar: true, promptInput: false },
+    connectivity: { sourceHandle: true, targetHandle: true, connectMenu: { fromSource: true, fromTarget: false } },
+    createDefaultData: () => ({ projectPath: '', outputName: 'final.video' }),
+    defaultSize: { width: 640, height: 780 },
+  },
 };
 
 export function getNodeDefinition(type: CanvasNodeType): CanvasNodeDefinition {

@@ -215,5 +215,56 @@ export interface AudioModelDefinition {
   endpointVoiceOptions?: string[];
   /** 豆包 TTS 的额外平台参数表单类型。 */
   audioUiProtocol?: "doubao-tts";
+  /**
+   * 即梦画布 CLI 的音频档案 —— 决定「表单长什么样」和「CLI 参数怎么拼」。
+   *
+   * 只有 `jimeng-canvas/*` 的模型有。它的参数不是浏览器能直接发的那种 HTTP body，
+   * 而是 `node create audio --mode/--scenario/--voice-id/--duration` 这几个 flag，
+   * 且**不同模型的 flag 表不一样**（`--scenario` 只有 Seed Audio 系声明为 required），
+   * 所以必须按模型逐个描述，不能按「音频模型」一概而论。
+   */
+  jimengAudio?: JimengAudioProfile;
+  /** 平台侧标注的「新」，只在选择器里显示一个小蓝标。 */
+  isNew?: boolean;
   pricing?: ModelPricingDefinition;
+}
+
+/** 即梦音频模型的 CLI 档案。 */
+export interface JimengAudioProfile {
+  /** 服务端模型标识（`node create audio --model=` 的值，不是节点上的 `jimeng-canvas/…`）。 */
+  model: string;
+  mode: "tts" | "music";
+  /**
+   * 可选场景（`--scenario`）。有这一项的模型，提交时必须二选一 ——
+   * 漏传会被 CLI 以「缺少必填参数」拒掉。
+   */
+  scenarios?: Array<{
+    value: "text-reading" | "omni-dubbing";
+    label: string;
+    /** 该场景是否必须选音色（text-reading 是，omni-dubbing 可选作参考）。 */
+    needsVoice: boolean;
+    /** 该场景能挂几段参考音频（全能配音才收）。 */
+    maxReferenceAudio?: number;
+    /** 该场景能挂几张参考图。 */
+    maxReferenceImages?: number;
+    /** 该场景能挂几段参考视频（Seed Audio 1.5 起才收）。 */
+    maxReferenceVideo?: number;
+    /** 该场景的提示词上限，缺省用档案级的 `maxPromptLength`。 */
+    maxPromptLength?: number;
+  }>;
+  /** tts 模型是否可选音色（`voice list --model=` 有货）。 */
+  supportsVoice?: boolean;
+  /**
+   * 音色是否**必填**（CLI 的 flag 表里 `--voice-id.required = true`）。
+   *
+   * 1.5.0 起所有纯 TTS 模型（Seed TTS / Seed TTS 3.0 / MiniMax 系）都改成了必填 ——
+   * 不选音色提交会被平台拒掉。带场景的模型按场景判断（见 `scenarios[].needsVoice`）。
+   */
+  requiresVoice?: boolean;
+  /** music 的时长区间（秒）。 */
+  duration?: { min: number; max: number; step: number; default: number };
+  /** 提示词长度上限（字），来自 CLI 的 `--prompt` 声明。 */
+  maxPromptLength?: number;
+  /** VIP 专属（免费账号调用会被服务端拒）。 */
+  vipRequired?: boolean;
 }

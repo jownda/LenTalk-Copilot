@@ -6,7 +6,6 @@ import {
   Images,
   Download,
   FileText,
-  Library,
   Maximize2,
   PenLine,
   RefreshCw,
@@ -48,9 +47,12 @@ import { canvasAiGateway, canvasEventBus, graphImageResolver } from "@/features/
 import { getNodeToolPlugins } from "@/features/canvas/tools";
 import { openMosaicEditorForNode } from "@/features/canvas/application/openMosaicEditor";
 import type { ToolIconKey } from "@/features/canvas/tools";
-import { UiChipButton, UiPanel, UiModal, UiButton } from "@/components/ui";
+import { UiChipButton, UiPanel, UiModal, UiButton, UiSelect } from "@/components/ui";
+import { JIMENG_VIDEO_UPSCALE_MODELS } from "@/commands/ai";
 import { useSettingsStore } from "@/stores/settingsStore";
-import { resolveRunningHubUpscaleCredentials, resolveZhiniaoUpscaleCredentials } from "@/commands/ai";
+import { useJimengCanvasCliStore } from "@/stores/jimengCanvasCliStore";
+import { resolveRunningHubUpscaleCredentials } from "@/commands/ai";
+import { splitAudioVideo } from "@/commands/videoEdit";
 import { useCanvasStore } from "@/stores/canvasStore";
 import { sanitizeStoryboardText } from "@/features/canvas/application/storyboardText";
 import {
@@ -71,7 +73,6 @@ import {
   MAX_AUDIO_INLINE_BYTES,
   reversePromptFromAudio,
 } from "@/features/canvas/application/audioPromptReverse";
-import { importVideoUrlToAsset } from "@/features/library/importAssets";
 import {
   buildTemplateFromCanvas,
   createTemplateFromCanvas,
@@ -81,7 +82,8 @@ import { UiInput, UiTextArea } from "@/components/ui/primitives";
 import { PajubenQuickExtractDialog } from "@/features/pajuben/PajubenQuickExtractDialog";
 import { hasPajubenScript, usePajubenQuickRuns } from "@/features/pajuben/pajubenQuickRuns";
 import { VideoEditDialog } from "./VideoEditDialog";
-import { useAssetLibraryStore } from "@/features/library/assetStore";
+import { JimengPostEditActions } from "./JimengPostEditActions";
+import { startJimengPostEdit } from "../application/jimengPostEdit";
 import {
   JIMENG_CLI_IMAGE_UPSCALE_MODEL_ID,
   listImageUpscaleModels,
@@ -100,10 +102,22 @@ interface NodeActionToolbarProps {
 }
 
 const REFERENCE_ENCODINGS = ["data_url", "raw_base64", "url"] as const;
-const ZHINIAO_VIDEO_UPSCALE_MODEL_ID = "custom:zhiniao/aliyun-video-superres";
 const RUNNINGHUB_TOPAZ_VIDEO_UPSCALE_MODEL_ID = "custom:runninghub-国内版/topaz-video-upscale-v1";
+/** 即梦画布 CLI 视频超清用的伪模型 id（走本地 CLI，不查 model registry）。 */
+/** 超分渠道：Topaz（RunningHub 云端）或即梦画布 CLI（本地后编辑）。 */
+type VideoUpscaleProvider = "runninghub-topaz" | "jimeng-canvas";
+const JIMENG_VIDEO_UPSCALE_RESOLUTIONS = ["1080P", "2K", "4K", "6K", "8K"] as const;
 
-type VideoUpscaleProvider = "zhiniao" | "runninghub-topaz";
+/**
+ * Topaz 的模型档固定用平台默认的 `Iris [iris-3]`。
+ *
+ * 原来这里摆了一排 49 个档（含 Astra 引擎档），但绝大多数人只是想把片子放大一档；
+ * 逐个比较模型名里的 `ahq-12 / prob-3 / dtv-4` 没有意义，选错了还更慢。
+ * 需要换档时走 RunningHub 网页端那套应用，不在节点弹窗里做。
+ */
+const TOPAZ_DEFAULT_MODEL = "Iris [iris-3]";
+const TOPAZ_DEFAULT_STRENGTH = "1";
+const TOPAZ_DEFAULT_QUALITY = "14";
 
 function getTopazTargetDimensions(aspectRatio: unknown): { width: string; height: string } {
   switch (typeof aspectRatio === "string" ? aspectRatio.trim() : "") {
@@ -269,25 +283,29 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
   const apiKeys = useSettingsStore((state) => state.apiKeys);
   const canReupload = isUploadNode(node) && Boolean(node.data.imageUrl);
   const canReuploadMedia = isAudioNode(node) && Boolean(node.data.sourcePath);
-  const libraries = useAssetLibraryStore((state) => state.libraries);
-  const categories = useAssetLibraryStore((state) => state.categories);
-  const activeLibraryId = useAssetLibraryStore((state) => state.activeLibraryId);
-  const addAssets = useAssetLibraryStore((state) => state.addAssets);
   const ignoreAtTagWhenCopyingAndGenerating = useSettingsStore((state) => state.ignoreAtTagWhenCopyingAndGenerating);
-  const [isLibraryDialogOpen, setIsLibraryDialogOpen] = useState(false);
   const [isUpscaleDialogOpen, setIsUpscaleDialogOpen] = useState(false);
   const [isImageUpscaleDialogOpen, setIsImageUpscaleDialogOpen] = useState(false);
-  const [videoUpscaleProvider, setVideoUpscaleProvider] = useState<VideoUpscaleProvider>("zhiniao");
-  const [videoUpscaleTier, setVideoUpscaleTier] = useState<string>("1080p");
+  const [imageUpscaleCanvas, setImageUpscaleCanvas] = useState(true);
+  const [canvasImageResolution, setCanvasImageResolution] = useState("4K");
   const [topazWidth, setTopazWidth] = useState("1920");
   const [topazHeight, setTopazHeight] = useState("1080");
+  const [topazStrength, setTopazStrength] = useState<string>(TOPAZ_DEFAULT_STRENGTH);
+  const [topazQuality, setTopazQuality] = useState<string>(TOPAZ_DEFAULT_QUALITY);
+  // 视频超清渠道 + 即梦参数。默认保持原来的 Topaz，避免改变既有行为。
+  const [upscaleProvider, setUpscaleProvider] = useState<VideoUpscaleProvider>("runninghub-topaz");
+  const [jimengUpscaleModel, setJimengUpscaleModel] = useState<string>(
+    JIMENG_VIDEO_UPSCALE_MODELS[0].id,
+  );
+  const [jimengUpscaleResolution, setJimengUpscaleResolution] = useState<string>("4K");
   const [isUpscalingVideo, setIsUpscalingVideo] = useState(false);
   const [imageUpscaleModelId, setImageUpscaleModelId] = useState<string>(JIMENG_CLI_IMAGE_UPSCALE_MODEL_ID);
   const [imageUpscaleResolution, setImageUpscaleResolution] = useState<string>("");
   // 「更换模型」列表默认收起: 弹窗只显示当前高清模型, 避免一屏模型铺开。
   const [isUpscaleModelPickerOpen, setIsUpscaleModelPickerOpen] = useState(false);
   const [isUpscalingImage, setIsUpscalingImage] = useState(false);
-  const [isSavingToLibrary, setIsSavingToLibrary] = useState(false);
+  // 音画分离：一次点击派生「纯画面视频 + 独立音轨」两个下游节点。
+  const [isSplittingAv, setIsSplittingAv] = useState(false);
   // 「反推提示词」：拿本节点的图问视觉模型，结果落成右侧文本节点。
   const [isReversingPrompt, setIsReversingPrompt] = useState(false);
   // 音频版：把 mp3 交给能听音频的对话模型，反推风格 / 歌词 / 台词。
@@ -340,11 +358,11 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canvasInputRevision, node.id, node.type]);
   useEffect(() => {
-    if (!isUpscaleDialogOpen || videoUpscaleProvider !== "runninghub-topaz") return;
+    if (!isUpscaleDialogOpen) return;
     const dimensions = getTopazTargetDimensions(node.data.aspectRatio);
     setTopazWidth(dimensions.width);
     setTopazHeight(dimensions.height);
-  }, [isUpscaleDialogOpen, node.data.aspectRatio, videoUpscaleProvider]);
+  }, [isUpscaleDialogOpen, node.data.aspectRatio]);
   const canSaveVideoTemplate =
     isVideoMediaNode &&
     Boolean(videoSource) &&
@@ -396,6 +414,16 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
     ? imageUpscaleResolution
     : (selectedUpscaleModel?.defaultResolution ?? upscaleResolutionOptions[0]?.value ?? "2K");
   const handleUpscaleImage = useCallback(async () => {
+    if (imageUpscaleCanvas && imageSource && !isUpscalingImage) {
+      setIsUpscalingImage(true);
+      try {
+        await startJimengPostEdit(node.id, imageSource, { operation: 'upscale-image', resolution: canvasImageResolution });
+        setIsImageUpscaleDialogOpen(false);
+      } catch (error) {
+        void showErrorDialog(String(error), t('common.error'));
+      } finally { setIsUpscalingImage(false); }
+      return;
+    }
     if (!imageSource || !selectedUpscaleModel || isUpscalingImage) {
       return;
     }
@@ -471,6 +499,8 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
     apiKeys,
     findNodePosition,
     imageSource,
+    imageUpscaleCanvas,
+    canvasImageResolution,
     isUpscalingImage,
     node.data.aspectRatio,
     node.id,
@@ -481,37 +511,57 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
   ]);
   const handleUpscaleVideo = useCallback(async () => {
     if (!videoSource || isUpscalingVideo) return;
-    const isRunningHubTopaz = videoUpscaleProvider === "runninghub-topaz";
-    const credentials = isRunningHubTopaz
-      ? resolveRunningHubUpscaleCredentials("custom:runninghub-国内版", "")
-      : resolveZhiniaoUpscaleCredentials("custom:zhiniao", "");
-    if (!credentials) {
-      void showErrorDialog(t("nodeToolbar.videoUpscaleApiKeyMissing"), t("common.error"));
+
+    let modelId: string;
+    let extraParams: Record<string, unknown>;
+    let displayName: string;
+
+    if (upscaleProvider === "jimeng-canvas") {
+      // 即梦画布 CLI：本地链路，先确认 executable 已配置。
+      const executable = useJimengCanvasCliStore.getState().executable?.trim();
+      if (!executable) {
+        void showErrorDialog(t("nodeToolbar.jimengUpscaleCliMissing"), t("common.error"));
+        return;
+      }
+      setIsUpscalingVideo(true);
+      try {
+        await startJimengPostEdit(node.id, videoSource, {
+          operation: 'upscale-video', resolution: jimengUpscaleResolution, model: jimengUpscaleModel,
+        });
+        setIsUpscaleDialogOpen(false);
+      } catch (error) {
+        void showErrorDialog(error instanceof Error ? error.message : String(error), t("common.error"));
+      } finally { setIsUpscalingVideo(false); }
       return;
-    }
-    const topazTargetWidth = Number(topazWidth);
-    const topazTargetHeight = Number(topazHeight);
-    if (
-      isRunningHubTopaz &&
-      (!Number.isInteger(topazTargetWidth) ||
+    } else {
+      // Topaz（RunningHub 云端）：检查 Key + 宽高。
+      const credentials = resolveRunningHubUpscaleCredentials("custom:runninghub-国内版", "");
+      if (!credentials) {
+        void showErrorDialog(t("nodeToolbar.videoUpscaleApiKeyMissing"), t("common.error"));
+        return;
+      }
+      const topazTargetWidth = Number(topazWidth);
+      const topazTargetHeight = Number(topazHeight);
+      if (
+        !Number.isInteger(topazTargetWidth) ||
         topazTargetWidth < 1 ||
         !Number.isInteger(topazTargetHeight) ||
-        topazTargetHeight < 1)
-    ) {
-      void showErrorDialog("请填写有效的目标宽度和高度（正整数）。", t("common.error"));
-      return;
+        topazTargetHeight < 1
+      ) {
+        void showErrorDialog("请填写有效的目标宽度和高度（正整数）。", t("common.error"));
+        return;
+      }
+      modelId = RUNNINGHUB_TOPAZ_VIDEO_UPSCALE_MODEL_ID;
+      extraParams = {
+        video_upscale_provider: "runninghub-topaz",
+        topaz_width: topazTargetWidth,
+        topaz_height: topazTargetHeight,
+        topaz_strength: topazStrength,
+        topaz_quality: topazQuality,
+      };
+      displayName = `${t("nodeToolbar.upscale")} Topaz ${TOPAZ_DEFAULT_MODEL} ${topazTargetWidth}×${topazTargetHeight}`;
     }
-    const model = isRunningHubTopaz ? RUNNINGHUB_TOPAZ_VIDEO_UPSCALE_MODEL_ID : ZHINIAO_VIDEO_UPSCALE_MODEL_ID;
-    const extraParams = isRunningHubTopaz
-      ? {
-          video_upscale_provider: "runninghub-topaz",
-          topaz_width: topazTargetWidth,
-          topaz_height: topazTargetHeight,
-        }
-      : undefined;
-    const displayName = isRunningHubTopaz
-      ? `${t("nodeToolbar.upscale")} Topaz Video ${topazTargetWidth}×${topazTargetHeight}`
-      : `${t("nodeToolbar.upscale")} ${videoUpscaleTier}`;
+
     setIsUpscalingVideo(true);
     const newNodeId = addNode(CANVAS_NODE_TYPES.audio, findNodePosition(node.id, 360, 240), {
       displayName,
@@ -526,17 +576,17 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
       generationClientSessionId: CURRENT_RUNTIME_SESSION_ID,
       generationRequest: {
         kind: "video-upscale",
-        model,
+        model: modelId,
         videoSource,
-        ...(isRunningHubTopaz ? { extraParams } : { tier: videoUpscaleTier }),
+        extraParams,
       },
     });
     addEdge(node.id, newNodeId);
     try {
       const videoUrl = await canvasAiGateway.upscaleVideo({
         videoSource,
-        model,
-        ...(isRunningHubTopaz ? { extraParams } : { tier: videoUpscaleTier }),
+        model: modelId,
+        extraParams,
       });
       updateNodeData(newNodeId, {
         sourcePath: videoUrl,
@@ -563,16 +613,86 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
     addNode,
     findNodePosition,
     isUpscalingVideo,
+    jimengUpscaleModel,
+    jimengUpscaleResolution,
     node.data.aspectRatio,
     node.id,
     t,
     topazHeight,
+    topazQuality,
+    topazStrength,
     topazWidth,
     updateNodeData,
+    upscaleProvider,
     videoSource,
-    videoUpscaleProvider,
-    videoUpscaleTier,
   ]);
+  /**
+   * 音画分离：点一下就在右侧派生两个节点 —— 上面是无声画面，下面是独立音轨。
+   *
+   * 两个占位节点先落画布再跑 ffmpeg，用户能立刻看到「正在处理」；Rust 完成后
+   * 分别回填 sourcePath。源视频没有音轨时后端会造一条等长静音轨，仍然交付两个节点。
+   */
+  const handleSplitAv = useCallback(async () => {
+    if (!videoSource || isSplittingAv) return;
+    setIsSplittingAv(true);
+
+    const aspectRatio =
+      typeof node.data.aspectRatio === "string" && node.data.aspectRatio.trim()
+        ? node.data.aspectRatio
+        : DEFAULT_ASPECT_RATIO;
+    const videoNodeId = addNode(CANVAS_NODE_TYPES.audio, findNodePosition(node.id, 360, 240), {
+      displayName: t("nodeToolbar.avSplitVideoName"),
+      mediaType: "video",
+      aspectRatio,
+      isGenerating: true,
+      generationStartedAt: Date.now(),
+      generationDurationMs: 30000,
+    });
+    addEdge(node.id, videoNodeId);
+    const audioNodeId = addNode(CANVAS_NODE_TYPES.audio, findNodePosition(node.id, 360, 200), {
+      displayName: t("nodeToolbar.avSplitAudioName"),
+      mediaType: "audio",
+      isGenerating: true,
+      generationStartedAt: Date.now(),
+      generationDurationMs: 30000,
+    });
+    addEdge(node.id, audioNodeId);
+
+    try {
+      const result = await splitAudioVideo(videoSource);
+      updateNodeData(videoNodeId, {
+        sourcePath: result.videoPath,
+        displayName: t("nodeToolbar.avSplitVideoName"),
+        isGenerating: false,
+        generationStartedAt: null,
+        generationError: null,
+        generationResultProtected: true,
+      });
+      updateNodeData(audioNodeId, {
+        sourcePath: result.audioPath,
+        displayName: result.hasAudio
+          ? t("nodeToolbar.avSplitAudioName")
+          : t("nodeToolbar.avSplitSilentAudioName"),
+        isGenerating: false,
+        generationStartedAt: null,
+        generationError: null,
+        generationResultProtected: true,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const failedPatch = {
+        isGenerating: false,
+        generationStartedAt: null,
+        generationError: message,
+      };
+      updateNodeData(videoNodeId, failedPatch);
+      updateNodeData(audioNodeId, failedPatch);
+      void showErrorDialog(t("nodeToolbar.avSplitFailed"), t("common.error"), message);
+    } finally {
+      setIsSplittingAv(false);
+    }
+  }, [addEdge, addNode, findNodePosition, isSplittingAv, node.data.aspectRatio, node.id, t, updateNodeData, videoSource]);
+
   const handleDownloadMedia = useCallback(async () => {
     if (!downloadSource) {
       return;
@@ -744,10 +864,6 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
     t,
     updateNodeData,
   ]);
-  const libraryCategories = useMemo(
-    () => categories.filter((category) => category.libraryId === (activeLibraryId || libraries[0]?.id)),
-    [activeLibraryId, categories, libraries],
-  );
   const generationError =
     (isExportImageNode(node) || isVideoMediaNode) &&
     typeof (node.data as { generationError?: unknown }).generationError === "string"
@@ -916,31 +1032,6 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
     });
   }, [canRetryGeneration, generationError, generationErrorDetails, node, node.id, resumableJobId, t, updateNodeData]);
 
-  const handleAddVideoToLibrary = useCallback(
-    async (categoryId: string | null) => {
-      if (!videoSource || isSavingToLibrary) {
-        return;
-      }
-      const libraryId = activeLibraryId || libraries[0]?.id;
-      if (!libraryId) {
-        return;
-      }
-      setIsSavingToLibrary(true);
-      try {
-        const asset = await importVideoUrlToAsset(videoSource, libraryId, categoryId);
-        if (asset) {
-          addAssets([asset]);
-          setIsLibraryDialogOpen(false);
-        }
-      } catch (error) {
-        console.error("Failed to add video to asset library", error);
-      } finally {
-        setIsSavingToLibrary(false);
-      }
-    },
-    [activeLibraryId, addAssets, isSavingToLibrary, libraries, videoSource],
-  );
-
   const handleSaveTemplate = useCallback(async () => {
     if (!templateDraft?.valid || isSavingTemplate) return;
     setIsSavingTemplate(true);
@@ -971,6 +1062,7 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
       className={NODE_TOOLBAR_CLASS}
     >
       <UiPanel className="flex items-center gap-1 rounded-full p-1">
+        <JimengPostEditActions key={node.id} node={node} imageSource={imageSource} videoSource={videoSource} />
         {!isImageEdit && isTextAnnotation && (
           <>
             <UiChipButton
@@ -1266,16 +1358,21 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
         )}
         {!isImageEdit && isVideoMediaNode && videoSource && (
           <UiChipButton
-            key="video-library"
+            key="av-split"
             className={`h-8 ${TOOLBAR_BUTTON_RADIUS_CLASS} px-2.5 text-xs ${TOOLBAR_NEUTRAL_BUTTON_CLASS}`}
-            disabled={isSavingToLibrary}
+            disabled={isSplittingAv}
+            title={t("nodeToolbar.avSplitHint")}
             onClick={(event) => {
               event.stopPropagation();
-              setIsLibraryDialogOpen(true);
+              void handleSplitAv();
             }}
           >
-            <Library className="h-3.5 w-3.5" />
-            {isSavingToLibrary ? "保存中…" : "添加到素材库"}
+            {isSplittingAv ? (
+              <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <AudioLines className="h-3.5 w-3.5" />
+            )}
+            {isSplittingAv ? t("nodeToolbar.avSplitRunning") : t("nodeToolbar.avSplit")}
           </UiChipButton>
         )}
         {!isImageEdit && isGroupNode(node) && (
@@ -1381,50 +1478,6 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
 
       {!isImageEdit && (
         <UiModal
-          isOpen={isLibraryDialogOpen}
-          title="添加到素材库"
-          onClose={() => setIsLibraryDialogOpen(false)}
-          widthClassName="w-[360px]"
-        >
-          <div className="space-y-2">
-            {!activeLibraryId && libraries.length === 0 ? (
-              <p className="py-4 text-center text-xs text-text-muted/70">请先在素材库面板创建一个素材库</p>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  disabled={isSavingToLibrary}
-                  className="flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs text-text-dark transition-colors hover:bg-bg-dark disabled:opacity-50"
-                  onClick={() => void handleAddVideoToLibrary(null)}
-                >
-                  <Library className="h-3.5 w-3.5 text-text-muted" />
-                  未分类
-                </button>
-                <div className="max-h-60 space-y-1 overflow-y-auto border-t border-white/10 pt-2">
-                  {libraryCategories.map((category) => (
-                    <button
-                      key={category.id}
-                      type="button"
-                      disabled={isSavingToLibrary}
-                      className="flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs text-text-dark transition-colors hover:bg-bg-dark disabled:opacity-50"
-                      onClick={() => void handleAddVideoToLibrary(category.id)}
-                    >
-                      <Library className="h-3.5 w-3.5 text-accent" />
-                      <span className="truncate">{category.name}</span>
-                    </button>
-                  ))}
-                  {libraryCategories.length === 0 && (
-                    <p className="py-3 text-center text-xs text-text-muted/60">暂无分组, 将保存到未分类</p>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        </UiModal>
-      )}
-
-      {!isImageEdit && (
-        <UiModal
           isOpen={isUpscaleDialogOpen}
           title={t("nodeToolbar.upscale")}
           onClose={() => setIsUpscaleDialogOpen(false)}
@@ -1432,34 +1485,65 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
         >
           <div className="space-y-3">
             <p className="text-xs leading-relaxed text-text-muted">{t("nodeToolbar.upscaleDesc")}</p>
-            <div className="space-y-1">
-              <label className="text-xs text-text-muted">{t("nodeToolbar.videoUpscaleModel")}</label>
-              <div className="grid grid-cols-2 gap-2">
+
+            {/* 超清渠道：Topaz（RunningHub 云端）或即梦画布 CLI（本地后编辑） */}
+            <div className="space-y-1.5">
+              <span className="block text-xs text-text-muted">{t("nodeToolbar.upscaleProvider")}</span>
+              <div className="flex gap-2">
                 <UiChipButton
                   type="button"
-                  active={videoUpscaleProvider === "zhiniao"}
-                  className="h-auto min-h-12 items-start justify-start px-3 py-2 text-left"
-                  onClick={() => setVideoUpscaleProvider("zhiniao")}
+                  active={upscaleProvider === "runninghub-topaz"}
+                  className="h-8 flex-1 justify-center text-xs"
+                  onClick={() => setUpscaleProvider("runninghub-topaz")}
                 >
-                  <span>
-                    <span className="block text-xs font-medium">知鸟视频超分</span>
-                    <span className="mt-0.5 block text-[11px] text-text-muted">2× 放大</span>
-                  </span>
+                  Topaz（RunningHub）
                 </UiChipButton>
                 <UiChipButton
                   type="button"
-                  active={videoUpscaleProvider === "runninghub-topaz"}
-                  className="h-auto min-h-12 items-start justify-start px-3 py-2 text-left"
-                  onClick={() => setVideoUpscaleProvider("runninghub-topaz")}
+                  active={upscaleProvider === "jimeng-canvas"}
+                  className="h-8 flex-1 justify-center text-xs"
+                  onClick={() => setUpscaleProvider("jimeng-canvas")}
                 >
-                  <span>
-                    <span className="block text-xs font-medium">Topaz Video 高清放大 V1</span>
-                    <span className="mt-0.5 block text-[11px] text-text-muted">RunningHub · 指定尺寸</span>
-                  </span>
+                  即梦火山超清
                 </UiChipButton>
               </div>
             </div>
-            {videoUpscaleProvider === "runninghub-topaz" ? (
+
+            {upscaleProvider === "jimeng-canvas" ? (
+              <>
+                <label className="block space-y-1">
+                  <span className="text-xs text-text-muted">{t("nodeToolbar.jimengUpscaleModel")}</span>
+                  <UiSelect
+                    value={jimengUpscaleModel}
+                    onChange={(event) => setJimengUpscaleModel(event.target.value)}
+                    className="w-full"
+                  >
+                    {JIMENG_VIDEO_UPSCALE_MODELS.map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.label} — {model.desc}
+                      </option>
+                    ))}
+                  </UiSelect>
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs text-text-muted">{t("nodeToolbar.jimengUpscaleResolution")}</span>
+                  <UiSelect
+                    value={jimengUpscaleResolution}
+                    onChange={(event) => setJimengUpscaleResolution(event.target.value)}
+                    className="w-full"
+                  >
+                    {JIMENG_VIDEO_UPSCALE_RESOLUTIONS.map((res) => (
+                      <option key={res} value={res}>
+                        {res}
+                      </option>
+                    ))}
+                  </UiSelect>
+                  <span className="block text-[10px] text-text-muted/70">
+                    具体档位以所选模型报价为准；积分按即梦 CLI 实际用量结算。
+                  </span>
+                </label>
+              </>
+            ) : (
               <>
                 <div className="grid grid-cols-2 gap-2">
                   <label className="space-y-1">
@@ -1512,25 +1596,22 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
                     </div>
                   ))}
                 </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-xs text-text-muted">增强强度</span>
+                    <UiInput value={topazStrength} onChange={(event) => setTopazStrength(event.target.value)} />
+                    <span className="block text-[10px] text-text-muted/70">平台默认 1，越大越激进</span>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-xs text-text-muted">输入质量</span>
+                    <UiInput value={topazQuality} onChange={(event) => setTopazQuality(event.target.value)} />
+                    <span className="block text-[10px] text-text-muted/70">平台默认 14</span>
+                  </label>
+                </div>
                 <p className="text-[11px] leading-relaxed text-text-muted/80">
-                  点上方预设一键填入尺寸（悬停可见具体像素），也可手动微调。输出尺寸会直接提交给 Topaz 工作流；打开时会按当前视频画幅预填。RunningHub 按实际用量结算。
+                  点上方预设一键填入尺寸（悬停可见具体像素），也可手动微调。尺寸会直接提交给 Topaz 工作流；打开时会按当前视频画幅预填。RunningHub 按实际用量结算。
                 </p>
               </>
-            ) : (
-              <div className="space-y-1">
-                <label className="text-xs text-text-muted">{t("nodeToolbar.videoUpscaleTier")}</label>
-                <div className="flex gap-2">
-                  {["720p", "1080p", "4K"].map((tier) => (
-                    <UiChipButton
-                      key={tier}
-                      className={`h-8 px-3 text-xs ${videoUpscaleTier === tier ? "ring-1 ring-primary" : ""}`}
-                      onClick={() => setVideoUpscaleTier(tier)}
-                    >
-                      {tier}
-                    </UiChipButton>
-                  ))}
-                </div>
-              </div>
             )}
             <div className="flex justify-end gap-2">
               <UiButton type="button" variant="ghost" size="sm" onClick={() => setIsUpscaleDialogOpen(false)}>
@@ -1561,6 +1642,20 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
           widthClassName="w-[420px]"
         >
           <div className="space-y-3">
+            <label className="block space-y-1 text-xs text-text-muted">
+              <span>{t('nodeToolbar.upscaleProvider')}</span>
+              <UiSelect value={imageUpscaleCanvas ? 'canvas' : 'existing'} onChange={(e) => setImageUpscaleCanvas(e.target.value === 'canvas')}>
+                <option value="canvas">{t('jimengPostEdit.provider')}</option>
+                <option value="existing">{t('jimengPostEdit.otherModels')}</option>
+              </UiSelect>
+            </label>
+            {imageUpscaleCanvas ? <label className="block space-y-1 text-xs text-text-muted">
+              <span>{t('nodeToolbar.imageUpscaleResolution')}</span>
+              <UiSelect value={canvasImageResolution} onChange={(e) => setCanvasImageResolution(e.target.value)}>
+                {['2K', '4K', '8K'].map((value) => <option key={value} value={value}>{value}</option>)}
+              </UiSelect>
+              <p>{t('jimengPostEdit.providerHint')}</p>
+            </label> : <>
             <div>
               <span className="mb-1.5 block text-xs text-text-muted">{t("nodeToolbar.imageUpscaleModel")}</span>
               <div className="flex items-center gap-2">
@@ -1632,6 +1727,7 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
               </div>
             </div>
 
+            </>}
             <div className="flex justify-end gap-2 border-t border-white/10 pt-3">
               <UiButton type="button" variant="ghost" size="sm" onClick={() => setIsImageUpscaleDialogOpen(false)}>
                 {t("common.cancel")}
@@ -1640,7 +1736,7 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
                 type="button"
                 variant="primary"
                 size="sm"
-                disabled={isUpscalingImage || !selectedUpscaleModel}
+                disabled={isUpscalingImage || (!imageUpscaleCanvas && !selectedUpscaleModel)}
                 onClick={() => void handleUpscaleImage()}
               >
                 {isUpscalingImage ? t("nodeToolbar.imageUpscaleRunning") : t("canvas.generate")}

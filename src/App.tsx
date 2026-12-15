@@ -23,6 +23,7 @@ import {
 import { subscribeOpenGlobalErrorDialog, type GlobalErrorDialogDetail } from './features/app/errorDialogEvents';
 import { subscribeOpenSettingsDialog, type SettingsCategory } from './features/settings/settingsEvents';
 import { bootstrapJimengCatalog } from './features/canvas/models/jimengCatalog';
+import { runJimengCanvasAutoUpdate } from './features/settings/jimengCanvasAutoUpdate';
 import { bootstrapRhtvCatalog } from './features/canvas/models/rhtvCatalog';
 import { TemplatePage } from './features/templates/TemplatePage';
 import { TemplateDetailPage } from './features/templates/TemplateDetailPage';
@@ -292,6 +293,34 @@ function AppShell() {
       cancelled = true;
     };
   }, [isHydrated, autoCheckAppUpdateOnLaunch, enableUpdateDialog]);
+
+  /**
+   * 即梦画布 CLI 的自动更新 —— 每次启动静默检查一次。
+   *
+   * 这个 CLI 升级会改命令名（1.5.0：`model list` → `model ls`）和必填参数，
+   * 不跟版的表现是「模型列表空了、音色选不了」，用户不会想到是本地 CLI 太旧。
+   * 更新成功后再拉一次模型目录，免得界面还挂着旧清单。
+   * 失败静默（设置里有手动入口），启动流程不能因为它变慢或报错。
+   */
+  useEffect(() => {
+    if (!isHydrated) {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const status = await runJimengCanvasAutoUpdate();
+      if (cancelled || !status) {
+        return;
+      }
+      // `updateAvailable` 在 apply 之后会被重新计算成 false，所以看 message 前缀判断是否真装上了。
+      if (status.message.startsWith('已更新到')) {
+        void bootstrapJimengCatalog();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isHydrated]);
 
   const handleManualCheckUpdate = async (): Promise<'has-update' | 'up-to-date' | 'failed'> => {
     const result = await checkForUpdate();

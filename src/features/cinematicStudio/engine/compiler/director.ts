@@ -58,9 +58,6 @@ export function directorLayerLabel(key: DirectorLayerKey, locale: "zh" | "en"): 
   return found ? found[locale] : key;
 }
 
-/** 台词或非语言人声事件（叹息、喘息、笑、哭、咳嗽等）会被模型听到。 */
-const VOCAL_AUDIO_RE = /叹息|喘息|呼吸|呻吟|喊|叫|笑|哭|咳嗽|哼|sigh|breath|groan|shout|yell|laugh|cry|cough|hum/i;
-
 /** 去掉句尾标点：段内用「；」拼接，末尾标点由该行统一补，避免出现「。。」。 */
 const fragment = (text: string) => text.trim().replace(/[。．.!！?？][”」』)）"']?$/, "");
 
@@ -325,34 +322,23 @@ function renderOpticsLayer(scene: SceneV2, locale: PromptLocale): string {
  * Audio defaults are explicit: no score and no subtitles. User-selected audio
  * plan fields are authoritative, while character voice locks remain attached
  * to every active character that has voice configuration, including silent shots.
+ *
+ * 台词归属只有一处：ACTION TIMING 的时间块。本层只写声音身份（声音锁 /
+ * @audioN 声音参考）、环境声与配乐字幕，不再复述任何一句台词或逐拍人声，
+ * 避免同一句台词在最终提示词里出现两次、让模型分不清哪处才是要说的内容。
  */
 function renderDialogueSoundLayer(project: ProjectV2, scene: SceneV2, locale: PromptLocale): string {
   const zh = locale === "zh";
   const assetsById = new Map((project.assets ?? []).map((asset) => [asset.id, asset]));
   const imageTokensByAssetId = buildSceneImageTokenMap(project, scene);
-  // 对白归属名统一带 @ 与 [imageN]，与活动引用一致。
-  const ref = (assetId: string) => {
-    const asset = assetsById.get(assetId);
-    if (!asset) return assetId;
-    const referenceName = asset.referenceTag?.trim() || asset.name.trim() || asset.id;
-    const imageToken = imageTokensByAssetId.get(assetId);
-    return `@${referenceName}${imageToken ? ` ${imageToken}` : ""}`;
-  };
-  const dialogueOrder: string[] = [];
-  const voiceEvents: Array<{ characterId: string; shotIndex: number; beat: ActionBeat }> = [];
+  // 只记录「谁开口过」，用于给该角色的声音块补一句沉默规则。
+  const speakingCharacterIds = new Set<string>();
   for (const shot of scene.shots ?? []) {
-    const shotIndex = scene.shots.indexOf(shot);
-    for (const beat of [...(shot.beats ?? [])].sort((a, b) => a.order - b.order)) {
-      if (!beat.dialogue?.trim() || !beat.actorId) continue;
-      const name = ref(beat.actorId);
-      dialogueOrder.push(zh ? `${name}说“${beat.dialogue.trim()}”` : `${name} says "${beat.dialogue.trim()}"`);
-      voiceEvents.push({ characterId: beat.actorId, shotIndex, beat });
-    }
-    for (const beat of [...(shot.beats ?? [])].sort((a, b) => a.order - b.order)) {
-      if (beat.dialogue?.trim() || !beat.actorId || !beat.audio?.trim() || !VOCAL_AUDIO_RE.test(beat.audio)) continue;
-      voiceEvents.push({ characterId: beat.actorId, shotIndex, beat });
+    for (const beat of shot.beats ?? []) {
+      if (beat.dialogue?.trim() && beat.actorId) speakingCharacterIds.add(beat.actorId);
     }
   }
+  const hasDialogue = speakingCharacterIds.size > 0;
   const audio = project.audioPlan;
   const lines: string[] = [];
   lines.push(zh
@@ -369,16 +355,15 @@ function renderDialogueSoundLayer(project: ProjectV2, scene: SceneV2, locale: Pr
   lines.push(zh
     ? `配乐：${hasScore ? "原始配乐" : "无"}。字幕：${hasSubtitles ? "烧录字幕" : "无"}。`
     : `Score: ${hasScore ? "original score" : "none"}. Subtitles: ${hasSubtitles ? "burned-in" : "none"}.`);
-  if (dialogueOrder.length > 0) {
-    lines.push(zh ? `对白顺序：${dialogueOrder.join("；")}。` : `Dialogue order: ${dialogueOrder.join("; ")}.`);
+  if (hasDialogue) {
+    // 归属声明放在声音段开头：台词本体只在动作节奏里，音频只负责怎么让声音落地。
     lines.push(zh
-      ? "每句对白结束后保留约 0.5–1 秒环境声尾巴；只有明确的抢话或即时打断才省略该尾巴。"
-      : "After each line, retain roughly 0.5–1 second of environmental sound tail; omit it only for an explicit interruption or immediate overlap.");
+      ? "台词归属：所有角色台词只写在动作节奏的对应时间块内，逐字照说，不得在此重复；每句台词结束后保留约 0.5–1 秒环境声尾巴，只有明确的抢话或即时打断才省略该尾巴。"
+      : "Dialogue ownership: every character line lives only in its ACTION TIMING time block and is spoken verbatim; never repeat a line here. After each line retain roughly 0.5–1 second of environmental sound tail, and omit it only for an explicit interruption or immediate overlap.");
   }
 
-  // Voice locks belong beside their shot-local delivery, not inside the asset
-  // identity line. This preserves the stable acoustic identity while making
-  // the actual line, sigh, and silence executable in the AUDIO section.
+  // Voice locks stay attached to the character identity, not to a per-line
+  // recital: 声音身份锁负责「谁的声音」，台词与逐拍人声由动作节奏承载。
   // 声音参考顺序与媒体引用共用同一全量注册表顺序（sceneVoiceCharacterIds），
   // 保证 @audioN 与上传的音频一一对应，不随对白出现顺序漂移。
   // 场景内有声音配置的角色必须保留声音锁，即使本镜头暂时没有对白；
@@ -392,17 +377,12 @@ function renderDialogueSoundLayer(project: ProjectV2, scene: SceneV2, locale: Pr
       return source ? [[source, candidate] as const] : [];
     }),
   );
-  const voiceEventsByCharacter = new Map<string, typeof voiceEvents>(allVoiceCharacterIds.map((id) => [id, []]));
-  for (const event of voiceEvents) {
-    voiceEventsByCharacter.get(event.characterId)?.push(event);
-  }
   const activeCharacterIds = buildSceneAssetRegistry(project, scene).orderedAssets
     .filter((asset) => asset.kind === "character")
     .map((asset) => asset.id);
   for (const characterId of activeCharacterIds) {
     const asset = assetsById.get(characterId);
     if (!asset || asset.kind !== "character") continue;
-    const characterEvents = voiceEventsByCharacter.get(characterId) ?? [];
     const referenceName = asset.referenceTag?.trim() || asset.name.trim() || asset.id;
     const imageToken = imageTokensByAssetId.get(asset.id);
     const tag = `@${referenceName}${imageToken ? ` ${imageToken}` : ""}`;
@@ -420,28 +400,12 @@ function renderDialogueSoundLayer(project: ProjectV2, scene: SceneV2, locale: Pr
         ? `@${voiceName} [audio${audioIndex + 1}]`
         : `@audio${audioIndex + 1}`
       : "";
-    if (characterEvents.length === 0 && !voicePrompt && !voiceReference) continue;
+    if (!voicePrompt && !voiceReference) continue;
     const label = zh ? `${asset.name.trim() || asset.id}声音` : `${asset.name.trim() || asset.id} VOICE`;
     const linesForCharacter = [
       `${label}${zh ? "：" : ": "}${tag}${voicePrompt ? (zh ? `；声音锁：${voicePrompt}` : `; voice lock: ${voicePrompt}`) : ""}${voiceReference ? (zh ? `；声音参考：${voiceReference}` : `; voice reference: ${voiceReference}`) : ""}${zh ? "。" : "."}`,
     ];
-    for (const event of characterEvents) {
-      const beat = event.beat;
-      const shotLabel = scene.shots[event.shotIndex]?.label || `${event.shotIndex + 1}`;
-      const localCues = [
-        beat.tactic?.trim() ? (zh ? `策略为${beat.tactic.trim()}` : `the tactic is ${beat.tactic.trim()}`) : "",
-        beat.beatChange?.trim() ? beat.beatChange.trim() : "",
-      ].filter(Boolean).join(zh ? "，" : ", ");
-      const delivery = localCues ? (zh ? `；本镜头${localCues}` : `; in this shot ${localCues}`) : "";
-      const content = beat.dialogue?.trim()
-        ? (zh ? `台词：“${beat.dialogue.trim()}”` : `line: "${beat.dialogue.trim()}"`)
-        : (zh ? `非语言人声：${beat.audio!.trim()}` : `non-verbal vocalization: ${beat.audio!.trim()}`);
-      linesForCharacter.push(zh
-        ? `镜头 ${event.shotIndex + 1}（${shotLabel}）：${content}${delivery}。`
-        : `SHOT ${event.shotIndex + 1} (${shotLabel}): ${content}${delivery}.`);
-    }
-    const lastEvent = characterEvents[characterEvents.length - 1];
-    if (lastEvent?.beat.dialogue?.trim()) {
+    if (speakingCharacterIds.has(characterId)) {
       linesForCharacter.push(zh ? "最后一句台词结束后保持沉默，不添加额外对白。" : "After the final line, remain silent with no extra dialogue.");
     }
     lines.push(...linesForCharacter);
@@ -682,7 +646,10 @@ function renderShotExecutionLayer(
         : requestedStart;
       const blockEnd = blockStart + duration;
       cursor = Math.max(cursor, blockEnd);
-      if (!beat.actorId || !participantIds.has(beat.actorId)) continue;
+      // 台词只在动作节奏里出现一次（音频段不再承载台词）：即使说话角色漏填
+      // 参与者，带台词的节拍也必须进入时间块，否则这句对白会彻底消失。
+      if (!beat.actorId) continue;
+      if (!participantIds.has(beat.actorId) && !beat.dialogue?.trim()) continue;
       const parts = renderBeatParts(beat, beat.actorId);
       if (parts.length === 0) continue;
       timedBeats.push({ beat, actorId: beat.actorId, blockStart, blockEnd, parts });

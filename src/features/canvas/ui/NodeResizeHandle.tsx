@@ -34,21 +34,38 @@ export function NodeResizeHandle({
   return (
     <>
       {/*
-        右边框: 只改宽度。
-        基础类 `.react-flow__resize-control.handle.right` 已经给了 `left: 100%` 与
-        `translate: -50% -50%`, 所以热区天然骑在右边框上; 把高度铺满整条边、
-        再把 `top` 回调到中线, 减去一半自身高度后就正好覆盖 [0, H]。
-        `autoScale={false}`: 热区是按节点比例铺满整条边的, 跟着缩放做反向补偿
-        会把长度算错(节点越矮热区越长)。
+        右边框: **上下两段**, 中间空出 56px 给连线圆点(上下各让 28px)。
+        
+        原来是一条铺满整边的热区, 结果和右侧中点那个 `source` Handle 完全重叠 ——
+        想拉一条线出去, pointerdown 先被 resize 热区吃掉, 节点被拉宽了、线没连上。
+        连线是高频操作、resize 是低频操作, 冲突时应该让连线赢。
+
+        用两个 control 各管半段而不是「一个 control 加 mask」: 命中测试跟着元素走,
+        空出来的那一段是**真的没有元素**, 不存在「透明但要挡」的层级问题。
+
+        定位只用 top + height, **不动基础类的 `translate(-50%, -50%)`**:
+        基础类把元素自身中心对齐到 `top`, 所以要覆盖 [0, 50%-28px] 这一段,
+        中心放在 `25%-14px`、高度取 `50%-28px` 即可 —— 比「归零 translate 再算 top」
+        少一层容易出错的覆盖(Tailwind 的 translate 工具类和 React Flow 用的
+        `transform` 不一定同一套实现, 强改会把水平方向的 -50% 一起弄丢)。
       */}
       <NodeResizeControl
         {...bounds}
         position="right"
         resizeDirection="horizontal"
         autoScale={false}
-        className={`${RESIZE_CONTROL_BASE_CLASS} !top-1/2 !h-full !w-2`}
+        className={`${RESIZE_CONTROL_BASE_CLASS} !top-[calc(25%_-_14px)] !h-[calc(50%_-_28px)] !w-2`}
       >
-        <div className={`${EDGE_HINT_CLASS} left-1/2 top-1/2 h-10 w-[3px] -translate-x-1/2 -translate-y-1/2`} />
+        <div className={`${EDGE_HINT_CLASS} left-1/2 top-1/2 h-6 w-[3px] -translate-x-1/2 -translate-y-1/2`} />
+      </NodeResizeControl>
+      <NodeResizeControl
+        {...bounds}
+        position="right"
+        resizeDirection="horizontal"
+        autoScale={false}
+        className={`${RESIZE_CONTROL_BASE_CLASS} !top-[calc(75%_+_14px)] !h-[calc(50%_-_28px)] !w-2`}
+      >
+        <div className={`${EDGE_HINT_CLASS} left-1/2 top-1/2 h-6 w-[3px] -translate-x-1/2 -translate-y-1/2`} />
       </NodeResizeControl>
 
       {/*

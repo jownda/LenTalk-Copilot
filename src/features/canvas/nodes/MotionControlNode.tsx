@@ -525,13 +525,13 @@ export const MotionControlNode = memo(({ id, data, selected, width, height }: Mo
         type="target"
         position={Position.Left}
         id="target"
-        className="!h-3 !w-3 !border-2 !border-surface-dark !bg-accent"
+        className="!h-7 !w-7 !border-[8px] !border-surface-dark !bg-accent"
       />
       <Handle
         type="source"
         position={Position.Right}
         id="source"
-        className="!h-3 !w-3 !border-2 !border-surface-dark !bg-accent"
+        className="!h-7 !w-7 !border-[8px] !border-surface-dark !bg-accent"
       />
 
       <div className="mt-7 flex gap-1 rounded-lg bg-bg-dark p-1">

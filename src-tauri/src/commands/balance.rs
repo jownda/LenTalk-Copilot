@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(balance.unit, "积分");
         assert_eq!(
             balance.detail.as_deref(),
-            Some("RH 币 3209（改版前遗留）· Key 消费级-会员 · 运行中任务 2")
+            Some("RH 币 3209（改版前遗留） · Key 消费级-会员 · 运行中任务 2")
         );
     }
 

@@ -1,4 +1,5 @@
 import { chatCompletion } from "@/commands/ai";
+import i18n from "@/i18n";
 
 /**
  * 文本节点「AI 修改」的核心逻辑。
@@ -37,24 +38,29 @@ function stripJsonFence(value: string): string {
 
 export function parseAiEditResult(raw: string): AiEditResult {
   const cleaned = stripJsonFence(raw);
+  let parsed: Partial<AiEditResult> | null = null;
   try {
-    const parsed = JSON.parse(cleaned) as Partial<AiEditResult>;
-    if (typeof parsed.text === "string" && parsed.text.trim()) {
-      return {
-        text: parsed.text,
-        assessment: typeof parsed.assessment === "string" ? parsed.assessment : "",
-        issues: Array.isArray(parsed.issues)
-          ? parsed.issues.filter((item): item is string => typeof item === "string")
-          : [],
-        changes: Array.isArray(parsed.changes)
-          ? parsed.changes.filter((item): item is string => typeof item === "string")
-          : [],
-      };
-    }
+    parsed = JSON.parse(cleaned) as Partial<AiEditResult> | null;
   } catch {
-    // Some compatible endpoints ignore the JSON instruction. Keep their plain-text result usable.
+    if (/^[{[]/.test(cleaned)) {
+      throw new Error(i18n.t("textNodeEdit.aiInvalidResult"));
+    }
+    // Some compatible endpoints ignore the JSON instruction. Keep complete plain text usable.
+    return { text: cleaned, assessment: "", issues: [], changes: [] };
   }
-  return { text: cleaned, assessment: "", issues: [], changes: [] };
+  if (parsed && typeof parsed.text === "string" && parsed.text.trim()) {
+    return {
+      text: parsed.text,
+      assessment: typeof parsed.assessment === "string" ? parsed.assessment : "",
+      issues: Array.isArray(parsed.issues)
+        ? parsed.issues.filter((item): item is string => typeof item === "string")
+        : [],
+      changes: Array.isArray(parsed.changes)
+        ? parsed.changes.filter((item): item is string => typeof item === "string")
+        : [],
+    };
+  }
+  throw new Error(i18n.t("textNodeEdit.aiInvalidResult"));
 }
 
 export function buildAiUserPrompt(

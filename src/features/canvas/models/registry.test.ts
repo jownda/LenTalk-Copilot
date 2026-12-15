@@ -5,7 +5,9 @@ import {
   JIMENG_CLI_IMAGE_UPSCALE_MODEL_ID,
   JIMENG_CLI_PROVIDER_ID,
   RUNNINGHUB_CLI_PROVIDER_ID,
+  getAudioModel,
   getImageModel,
+  getPreferredAudioModelId,
   getVideoModel,
   isApiKeylessProvider,
   listAudioModels,
@@ -1413,5 +1415,80 @@ describe("即梦 CLI（旧 dreamina）视频模型", () => {
     );
     expect(models.length).toBeGreaterThan(0);
     expect(models.every((model) => model.profileId === "jimeng-cli")).toBe(true);
+  });
+});
+
+describe("即梦画布 CLI 音频模型", () => {
+  const jimengAudio = () =>
+    listAudioModels().filter((model) => model.providerId === JIMENG_CANVAS_CLI_PROVIDER_ID);
+
+  it("接入了平台音频生成页的 6 个模型 + 2 个 2.6 版本 + Seed Audio 1.5", () => {
+    const ids = jimengAudio().map((model) => model.jimengAudio?.model);
+    for (const expected of [
+      "legacy_tts",
+      "seedtts3",
+      "seed_audio_v1",
+      // 1.5.2 的 CLI 里 1.5 的 id 是 `seed_audio_v1_5`（不是 seed_audio_1.5）。
+      "seed_audio_v1_5",
+      "seed_music_1.0",
+      "minimax_speech_2.8_hd",
+      "minimax_speech_2.8_turbo",
+      "minimax_speech_2.6_hd",
+      "minimax_speech_2.6_turbo",
+    ]) {
+      expect(ids).toContain(expected);
+    }
+    // 每个模型都必须带档案 —— 没有档案，网关就不知道该按哪套 flag 提交。
+    expect(jimengAudio().every((model) => Boolean(model.jimengAudio?.model))).toBe(true);
+  });
+
+  it("Seed Audio 1.0 的两个场景：全能配音 / 文本朗读，只有朗读强制音色", () => {
+    const seedAudio = jimengAudio().find((model) => model.jimengAudio?.model === "seed_audio_v1");
+    const scenarios = seedAudio?.jimengAudio?.scenarios ?? [];
+    expect(scenarios.map((item) => item.value)).toEqual(["omni-dubbing", "text-reading"]);
+    expect(scenarios.find((item) => item.value === "text-reading")?.needsVoice).toBe(true);
+    expect(scenarios.find((item) => item.value === "omni-dubbing")?.needsVoice).toBe(false);
+    // 全能配音收参考素材：图 1、音 3（CLI 目录里 references.types 的原值）。
+    expect(scenarios.find((item) => item.value === "omni-dubbing")?.maxReferenceAudio).toBe(3);
+  });
+
+  it("音乐模型带时长区间，语音模型不带", () => {
+    const music = jimengAudio().find((model) => model.jimengAudio?.model === "seed_music_1.0");
+    expect(music?.audioKind).toBe("music");
+    expect(music?.jimengAudio?.duration).toEqual({ min: 30, max: 360, step: 1, default: 30 });
+    const speech = jimengAudio().find((model) => model.jimengAudio?.model === "seedtts3");
+    expect(speech?.jimengAudio?.duration).toBeUndefined();
+  });
+
+  it("纯 TTS 模型的音色是必填（1.5.0 起 --voice-id required）", () => {
+    for (const model of ["legacy_tts", "seedtts3", "minimax_speech_2.8_hd", "minimax_speech_2.8_turbo"]) {
+      const entry = jimengAudio().find((item) => item.jimengAudio?.model === model);
+      expect(entry?.jimengAudio?.supportsVoice, model).toBe(true);
+      expect(entry?.jimengAudio?.requiresVoice, model).toBe(true);
+    }
+  });
+
+  it("Seed Audio 1.5：全能配音收 6 段音频 + 1 段视频，且不要求会员", () => {
+    const model = jimengAudio().find((item) => item.jimengAudio?.model === "seed_audio_v1_5");
+    const profile = model?.jimengAudio;
+    const omni = profile?.scenarios?.find((item) => item.value === "omni-dubbing");
+    expect(omni?.maxReferenceAudio).toBe(6);
+    expect(omni?.maxReferenceVideo).toBe(1);
+    expect(omni?.maxPromptLength).toBe(10000);
+    expect(profile?.vipRequired).toBeUndefined();
+    // 朗读场景的提示词上限只有 300 —— 两个场景的上限不一样，不能共用档案级的值。
+    const reading = profile?.scenarios?.find((item) => item.value === "text-reading");
+    expect(reading?.maxPromptLength).toBe(300);
+    expect(reading?.needsVoice).toBe(true);
+  });
+});
+
+describe("AI 音频首页默认模型", () => {
+  it("没有自定义平台时默认即梦 Seed Audio（1.0 现役，1.5 上线后自动优先）", () => {
+    const preferred = getPreferredAudioModelId();
+    // 本机没配自定义中转时，默认必须是即梦的 Seed Audio，而不是「列表第一个」。
+    expect(preferred.startsWith(`${JIMENG_CANVAS_CLI_PROVIDER_ID}/`)).toBe(true);
+    const model = getAudioModel(preferred);
+    expect(model?.jimengAudio?.model).toMatch(/^seed_audio/);
   });
 });

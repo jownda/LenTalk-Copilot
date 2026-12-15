@@ -651,13 +651,13 @@ export const PanoramaNode = memo(({ id, data, selected, width, height }: Panoram
         type="target"
         id="target"
         position={Position.Left}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <Handle
         type="source"
         id="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <NodeResizeHandle minWidth={240} minHeight={160} maxWidth={1400} maxHeight={1400} />
     </div>

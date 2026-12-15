@@ -29,6 +29,7 @@ import { generateJimengCanvasAudio, generateJimengCanvasVideo } from "@/commands
 import { ensureJimengCanvasProject } from "@/features/canvas/application/jimengCanvasProject";
 import { isApiKeylessProvider, JIMENG_CANVAS_CLI_PROVIDER_ID, JIMENG_CLI_PROVIDER_ID, resolveVideoModelProfile } from "@/features/canvas/models";
 import { getVideoModel } from "@/features/canvas/models";
+import { getAudioModel } from "@/features/canvas/models";
 import { RHTV_CANVAS_PROVIDER_ID, RUNNINGHUB_CLI_PROVIDER_ID } from "@/features/canvas/models";
 import { useRunningHubCliStore } from "@/stores/runningHubCliStore";
 import { useRhtvCanvasStore } from "@/stores/rhtvCanvasStore";
@@ -931,7 +932,7 @@ export const tauriAiGateway: AiGateway = {
       // 用户的选择覆盖掉。注意本分支现在只承载本地 CLI 模型；RunningHub 官网
       // 新增但 rh-cli 目录尚未同步的模型会在上面改走可恢复的后端协议：
       // 8 条远程协议已全部由后端任务执行器承载, 不再走这里。
-      void tauriAiGateway.generateVideo(routedPayload).then(
+      void tauriAiGateway.generateVideo({ ...routedPayload, clientJobId: localClientJobId }).then(
         (result: string) =>
           compatibilityVideoJobs.set(jobId, {
             job_id: jobId,
@@ -1152,7 +1153,9 @@ export const tauriAiGateway: AiGateway = {
           mode,
           duration: payload.duration,
           aspectRatio: payload.aspectRatio,
-          resolution: requestedResolution || definition?.defaultResolution || "720p",
+          resolution: supportedResolutions.find(
+            (value) => value.toLowerCase() === requestedResolution.toLowerCase(),
+          ) || requestedResolution || definition?.defaultResolution || "720p",
           referenceImages,
           referenceVideos,
           // 音频参考同样要带上: m2v 支持最多 10 个, 少了这一步模型只看到图片。
@@ -1402,9 +1405,36 @@ export const tauriAiGateway: AiGateway = {
   generateAudio: async (payload: GenerateAudioPayload) => {
     if (payload.model.startsWith(`${JIMENG_CANVAS_CLI_PROVIDER_ID}/`)) {
       const model = payload.model.slice(`${JIMENG_CANVAS_CLI_PROVIDER_ID}/`.length);
-      // 目前只有两个音频模型: legacy_tts(配音) 与 seed_music_1.0(音乐)。
-      const isMusic = model === "seed_music_1.0";
+      /**
+       * 参数全部由模型档案决定，不再按模型名写死。
+       *
+       * 以前这里只有「是不是 seed_music_1.0」这一条判断：音乐固定 30 秒、其余统统按
+       * `--mode=tts` 提交。接入 Seed Audio 之后不够用了 —— 它的 flag 表要求
+       * `--scenario`，文档里还有 `--voice-id/--voice-name`，胡传一个都会被 CLI 拒掉。
+       * 档案来自 `registry.ts` 的 `jimengAudio`（与节点表单同源）。
+       */
+      const profile = getAudioModel(payload.model)?.jimengAudio;
+      const isMusic = profile ? profile.mode === "music" : model === "seed_music_1.0";
       const referenceAudio = payload.referenceAudio?.trim() ? [payload.referenceAudio.trim()] : undefined;
+      // 场景：节点把它放在 extraParams 里（不进 GenerateAudioPayload 的类型，
+      // 免得所有平台都被迫认识一个只有即梦用的字段）。
+      const scenarioRaw = payload.extraParams?.jimeng_scenario;
+      const scenario =
+        typeof scenarioRaw === "string" && scenarioRaw.trim() === "omni-dubbing"
+          ? ("omni-dubbing" as const)
+          : typeof scenarioRaw === "string" && scenarioRaw.trim() === "text-reading"
+            ? ("text-reading" as const)
+            : undefined;
+      // 音色：档案声明可选音色的模型，`voice` 字段装的是 `voice list` 的 voiceId。
+      const voiceId = profile?.supportsVoice && payload.voice?.trim() ? payload.voice.trim() : undefined;
+      const durationRange = profile?.duration;
+      const requestedDuration = Math.round((payload.musicLengthMs ?? 0) / 1000);
+      const duration = isMusic
+        ? Math.min(
+            durationRange?.max ?? 360,
+            Math.max(durationRange?.min ?? 30, requestedDuration || (durationRange?.default ?? 30)),
+          )
+        : undefined;
       const canvasExecutable = useJimengCanvasCliStore.getState().executable;
       const canvasProjectId = await ensureJimengCanvasProject(canvasExecutable);
       return [await persistAudioLocally(
@@ -1414,8 +1444,10 @@ export const tauriAiGateway: AiGateway = {
           prompt: payload.prompt,
           model,
           mode: isMusic ? "music" : "tts",
-          duration: isMusic ? 30 : undefined,
+          duration,
           referenceAudio,
+          scenario,
+          voiceId,
         }),
       )];
     }

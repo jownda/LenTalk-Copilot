@@ -26,6 +26,15 @@ export const useJimengCanvasCliStore = create<{
    * （本机历史上就出现过两张都叫 `LenTalk` 的画布），靠名字匹配随时可能挑错。
    */
   bindings: Record<string, JimengCanvasBinding>;
+  /**
+   * 每次打开 LenTalk 时自动检查并安装 CLI 更新。
+   *
+   * 默认开：这个 CLI 升级会改命令名和必填参数（1.5.0 就把 `model list` 换成了
+   * `model ls`），不跟版会让「模型列表拉不到、音色选不了」表现为「功能坏了」，
+   * 而指望用户自己去换一个 40MB 的 exe 不现实。
+   */
+  autoUpdate: boolean;
+  setAutoUpdate: (enabled: boolean) => void;
   setExecutable: (executable: string) => void;
   setBinding: (projectKey: string, binding: JimengCanvasBinding) => void;
   /** 只解绑本地记账，**不删**云端画布（CLI 也没有删除命令）。 */
@@ -35,6 +44,8 @@ export const useJimengCanvasCliStore = create<{
     (set) => ({
       executable: "dreamina-canvas",
       bindings: {},
+      autoUpdate: true,
+      setAutoUpdate: (enabled) => set({ autoUpdate: enabled }),
       setExecutable: (executable) => set({ executable: executable.trim() || "dreamina-canvas" }),
       setBinding: (projectKey, binding) =>
         set((state) => ({
@@ -50,7 +61,7 @@ export const useJimengCanvasCliStore = create<{
     }),
     {
       name: "lentalk-jimeng-canvas-cli",
-      partialize: ({ executable, bindings }) => ({ executable, bindings }),
+      partialize: ({ executable, bindings, autoUpdate }) => ({ executable, bindings, autoUpdate }),
     }
   )
 );

@@ -21,6 +21,7 @@ export const CANVAS_NODE_TYPES = {
   promptOptimizer: "promptOptimizerNode",
   seamlessMosaic: "seamlessMosaicNode",
   runningHubWorkflow: "runningHubWorkflowNode",
+  hypitStudio: "hypitStudioNode",
 } as const;
 
 export type CanvasNodeType = (typeof CANVAS_NODE_TYPES)[keyof typeof CANVAS_NODE_TYPES];
@@ -328,6 +329,14 @@ export interface CinematicStudioNodeData extends NodeDisplayData {
   /** 极简模式专用的 Chat 模型选择；不改动全局/高级工作台设置。 */
   quickChatProvider?: string;
   quickChatModel?: string;
+  /**
+   * 音频格式（SeedAudio 1.5）专用：是否授权「按总时长编排时间轴」。
+   *
+   * SeedAudio 的规则手册默认认为「只给总时长」不构成分段授权，因此成品里不会出现
+   * 时间标签。用户在节点上显式勾选后，才把这条授权写进生成请求 —— 不勾等于维持
+   * 原来的自然语言顺序写法。
+   */
+  quickAudioTimeline?: boolean;
   /** 首次由简化节点编辑或高级编辑回传后启用双向字段同步。 */
   quickSyncInitialized?: boolean;
   /** 高级编辑器中与极简节点双向同步的场景 id。 */
@@ -514,6 +523,15 @@ export interface AudioGenNodeData extends NodeDisplayData {
   creativeMode?: "voice-clone" | "voice-design" | "speech" | "music";
   /** 当前模型家族(minimax / indextts / openai / gemini / doubao / elevenlabs / suno / other), 决定节点主体布局。 */
   audioFamily?: string;
+  /**
+   * 即梦 Seed Audio 系的场景：`text-reading`（文本朗读）/ `omni-dubbing`（全能配音）。
+   *
+   * 这两个场景的 CLI flag 表不一样（朗读要音色、全能配音收参考素材），所以必须一个
+   * 一个存在节点上；不选时由模型档案的第一个场景兜底。
+   */
+  jimengScenario?: string;
+  /** 即梦 TTS 的音色 ID（`voice list` 的 `voiceId`，比名字稳，重名也不怕）。 */
+  jimengVoiceId?: string;
   /** 音色(语音合成) */
   voice?: string;
   /**
@@ -778,6 +796,11 @@ export interface RunningHubWorkflowNodeData extends NodeDisplayData {
    * 平铺会互相覆盖 —— 从一个应用切到另一个，回来发现描述词被换了。
    */
   rhAppInputs?: Record<string, string>;
+  /**
+   * 图库卡片的目标宽度（px）。一行放几个由它和节点宽度算出来 ——
+   * 和项目管理页那个「卡片大小」滑杆同一套逻辑：拉大 = 卡片变宽、每行变少。
+   */
+  rhCardSize?: number;
   /** RunningHub 渠道（customApis 的 id）。 */
   providerId: string;
   /** `/workflow/<id>` 里那串数字。 */
@@ -799,7 +822,39 @@ export interface RunningHubWorkflowNodeData extends NodeDisplayData {
   [key: string]: unknown;
 }
 
+export interface HypitStudioNodeData extends NodeDisplayData {
+  replicationAnalysis?: import('./hypitReplication').ReplicationAnalysis;
+  replicationRun?: import('./hypitReplication').ReplicationRun;
+  replicationVideoModel?: string;
+  replicationDuration?: number;
+  replicationSegments?: import('./hypitReplication').ReplicationSegment[];
+  replicationPlanSource?: string;
+  replicationAspectRatio?: string;
+  replicationResolution?: string;
+  replicationSource?: string;
+  replicationSampleInterval?: number;
+  replicationChat?: import('../application/hypitDiscussion').HypitDiscussionTurn[];
+  replicationBrief?: string;
+  replicationTreatment?: string;
+  replicationAudioTranscript?: string;
+  replicationApiProviderId?: string;
+  replicationApiModel?: string;
+  replicationProviderSnapshot?: string;
+  projectPath: string;
+  referencePaths?: string[];
+  buildId?: string;
+  requestId?: string;
+  buildState?: string;
+  outputName?: string;
+  importedBuildId?: string;
+  error?: string;
+  brief?: string;
+  chatProviderId?: string;
+  chatModel?: string;
+}
+
 export type CanvasNodeData =
+  | HypitStudioNodeData
   | UploadImageNodeData
   | ExportImageNodeData
   | TextAnnotationNodeData

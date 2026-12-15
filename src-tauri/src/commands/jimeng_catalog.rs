@@ -6,10 +6,11 @@
 //! `dreamina-canvas model list`、抄档位、抄画幅上限、补一条价格、发版。漏一次的表现是
 //! 「平台已经有 5.5 了，但软件里选不到」，而且没人知道漏了。
 //!
-//! 画布 CLI 自带机器可读的模型清单：
+//! 画布 CLI 自带机器可读的模型清单（1.5.0 起子命令从 `list` 改名 `ls`，
+//! `fetch_model_list` 先试新名再退回旧名）：
 //!
 //! ```text
-//! dreamina-canvas model list --type=image|video|audio --format json
+//! dreamina-canvas model ls --type=image|video|audio|model3d --format json   # 1.5.0 起叫 ls
 //! {"data":{"items":[{"type":"image","model":"seedream_5.5","displayName":"Seedream 5.5",
 //!   "modes":[{"name":"t2i","flags":[{"flag":"--resolution","values":["1.5K","2K"]}, ...],
 //!            "references":{"min":0,"max":14}}]}]}}
@@ -528,24 +529,19 @@ fn fetch_cli_version(executable: &str) -> String {
     .unwrap_or_default()
 }
 
-fn fetch_catalog(executable: &str) -> Result<ModelCatalog, String> {
-    let cli_version = fetch_cli_version(executable);
-
-    let mut image = Vec::new();
-    let mut video = Vec::new();
-    let mut audio = Vec::new();
+/// 拉某一类型的模型清单，兼容两种 CLI 写法。
+///
+/// **1.5.0 起 `model list` 改名为 `model ls`**（旧名直接回 `parameters are invalid`），
+/// 而用户机器上的 CLI 版本不受我们控制 —— 所以先试新名，失败再退回旧名。
+/// 反过来（先旧后新）会让 1.5 用户每次同步都多打一次无效请求。
+fn fetch_model_list(executable: &str, kind: &str) -> Result<serde_json::Value, String> {
     let mut last_error = String::new();
-
-    for (kind, bucket) in [
-        ("image", &mut image),
-        ("video", &mut video),
-        ("audio", &mut audio),
-    ] {
+    for verb in ["ls", "list"] {
         let output = match run_canvas_cli_with_timeout(
             executable,
             &canvas_cli_args(&[
                 "model",
-                "list",
+                verb,
                 &format!("--type={kind}"),
                 "--non-interactive",
                 "--format",
@@ -560,6 +556,27 @@ fn fetch_catalog(executable: &str) -> Result<ModelCatalog, String> {
             }
         };
         match parse_canvas_payload(&output) {
+            Ok(data) => return Ok(data),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+fn fetch_catalog(executable: &str) -> Result<ModelCatalog, String> {
+    let cli_version = fetch_cli_version(executable);
+
+    let mut image = Vec::new();
+    let mut video = Vec::new();
+    let mut audio = Vec::new();
+    let mut last_error = String::new();
+
+    for (kind, bucket) in [
+        ("image", &mut image),
+        ("video", &mut video),
+        ("audio", &mut audio),
+    ] {
+        match fetch_model_list(executable, kind) {
             Ok(data) => *bucket = parse_catalog_items(&data),
             Err(error) => last_error = error,
         }
@@ -1008,6 +1025,146 @@ pub fn jimeng_canvas_cached_model_prices(app: AppHandle) -> Option<ModelPriceRep
 /// 给 Rust 侧校验用的价目快照。
 pub fn load_cached_prices(app: &AppHandle) -> Option<ModelPriceReport> {
     read_cached_prices(app)
+}
+
+// ── 命令：TTS 音色目录 ─────────────────────────────────────────────────────
+
+/// `voice list` 里的一条音色。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceCatalogItem {
+    pub voice_id: String,
+    pub voice_name: String,
+    /// 来源平台（`dmop` 等），只用于说明，不参与调用。
+    pub platform: Option<String>,
+    pub preview_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceCatalogPage {
+    pub items: Vec<VoiceCatalogItem>,
+    /// 服务端还有下一页。命中分页上限（`MAX_VOICE_PAGES`）时为 true，
+    /// 前端只提示「只加载了前 N 个」，不做无限翻页 —— 音色名册是按需看的。
+    pub has_more: bool,
+    pub total_count: i64,
+}
+
+/// 分页上限。`voice list` 单页最多 100，Seed TTS 3.0 实测 143 个 —— 三页足够；
+/// 上限存在的意义是别让一次打开节点打出几十个请求。
+const MAX_VOICE_PAGES: usize = 3;
+const VOICE_PAGE_SIZE: i32 = 100;
+
+/// 列出某个 TTS 模型可用的音色（`voice list --model=<model>`）。
+///
+/// 只读、免费、不带副作用；结果由前端按模型缓存，不做持久化 —— 音色名册服务端会调，
+/// 存下来反而容易过期成「一条点不动的音色」。
+#[tauri::command]
+pub async fn jimeng_canvas_voice_list(
+    executable: String,
+    model: String,
+) -> Result<VoiceCatalogPage, String> {
+    let executable = executable.trim().to_string();
+    let model = model.trim().to_string();
+    if executable.is_empty() {
+        return Err("请先填写即梦画布 CLI 的可执行命令".to_string());
+    }
+    if model.is_empty() {
+        return Err("拉取音色需要指定模型".to_string());
+    }
+    tokio::task::spawn_blocking(move || fetch_voice_catalog(&executable, &model))
+        .await
+        .map_err(|error| format!("即梦画布 CLI 音色清单任务中断: {error}"))?
+}
+
+fn fetch_voice_catalog(executable: &str, model: &str) -> Result<VoiceCatalogPage, String> {
+    let mut items: Vec<VoiceCatalogItem> = Vec::new();
+    let mut offset = 0i32;
+    let mut total_count = 0i64;
+    let mut has_more = false;
+
+    for _ in 0..MAX_VOICE_PAGES {
+        // 同上：1.5.0 起 `voice list` → `voice ls`，两种都要能跑。
+        let mut page: Option<serde_json::Value> = None;
+        let mut page_error = String::new();
+        for verb in ["ls", "list"] {
+            let output = match run_canvas_cli_with_timeout(
+                executable,
+                &canvas_cli_args(&[
+                    "voice",
+                    verb,
+                    "--non-interactive",
+                    "--format=json",
+                    &format!("--model={model}"),
+                    &format!("--offset={offset}"),
+                    &format!("--count={VOICE_PAGE_SIZE}"),
+                ]),
+                MODEL_LIST_TIMEOUT,
+            ) {
+                Ok(output) => output,
+                Err(error) => {
+                    page_error = error;
+                    continue;
+                }
+            };
+            match parse_canvas_payload(&output) {
+                Ok(data) => {
+                    page = Some(data);
+                    break;
+                }
+                Err(error) => page_error = error,
+            }
+        }
+        let data = page.ok_or(page_error)?;
+        // 结构是 `data.models.<model>.{items,hasMore,nextOffset,totalCount}`
+        let bucket = data
+            .get("models")
+            .and_then(|value| value.get(model))
+            .ok_or_else(|| format!("即梦画布 CLI 没有返回 {model} 的音色名册"))?;
+        for item in bucket
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let voice_id = find_json_string_field(&item, "voiceId").unwrap_or_default();
+            let voice_name = find_json_string_field(&item, "voiceName").unwrap_or_default();
+            if voice_id.is_empty() || voice_name.is_empty() {
+                continue;
+            }
+            items.push(VoiceCatalogItem {
+                voice_id,
+                voice_name,
+                platform: find_json_string_field(&item, "platform"),
+                preview_available: item
+                    .get("previewAvailable")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        total_count = bucket
+            .get("totalCount")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(items.len() as i64);
+        has_more = bucket
+            .get("hasMore")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !has_more {
+            break;
+        }
+        offset = bucket
+            .get("nextOffset")
+            .and_then(serde_json::Value::as_i64)
+            .map(|value| value as i32)
+            .unwrap_or(offset + VOICE_PAGE_SIZE);
+    }
+
+    Ok(VoiceCatalogPage {
+        items,
+        has_more,
+        total_count,
+    })
 }
 
 #[cfg(test)]

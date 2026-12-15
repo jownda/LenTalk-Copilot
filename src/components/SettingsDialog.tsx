@@ -52,6 +52,7 @@ import { JimengCanvasCliSettings } from '@/features/settings/JimengCanvasCliSett
 import { RhtvCanvasSettings } from '@/features/settings/RhtvCanvasSettings';
 import { RunningHubCliSettings } from '@/features/settings/RunningHubCliSettings';
 import { isZhenjianProvider } from '@/commands/zhenjianApi';
+import { formatApiKeyTail } from '@/features/settings/apiKeyTail';
 
 const JIMENG_LOGIN_POLL_INTERVAL_MS = 3000;
 // 授权码有效期约 10 分钟; 6 分钟封顶, 别等到过期后还在空转轮询。
@@ -1995,6 +1996,14 @@ export function SettingsDialog({
                                       ? t('settings.providerConfigured')
                                       : t('settings.providerNotConfigured')}
                                   </span>
+                                  {hasConfiguredKey && (
+                                    <span
+                                      className="shrink-0 font-mono text-[10px] tracking-wide text-text-muted/70"
+                                      title={t('settings.apiKeyTailHint')}
+                                    >
+                                      {formatApiKeyTail(localApiKeys[provider.id])}
+                                    </span>
+                                  )}
                                 </div>
                                 {PROVIDER_DESCRIPTIONS[provider.id] && (
                                   <p className="mt-1 text-[10px] leading-4 text-text-muted/80">
@@ -2068,6 +2077,11 @@ export function SettingsDialog({
                                     )}
                                   </button>
                                 </div>
+                                {hasConfiguredKey && (
+                                  <p className="mt-1 font-mono text-[10px] tracking-wide text-text-muted/70">
+                                    {t('settings.apiKeyTailHint')}：{formatApiKeyTail(localApiKeys[provider.id])}
+                                  </p>
+                                )}
 
                               </div>
                             )}
@@ -2094,24 +2108,32 @@ export function SettingsDialog({
                                 {api.name}
                               </span>
                               {hasApiKey ? (
-                                /* 「已连接」顺带显示余额(查得到才有); 点一下重新查询。
-                                   查不到的平台(如 ModelScope 没有额度接口)只显示「已连接」。 */
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (connected) {
-                                      void refreshRecommendedApiBalance(api, connected);
+                                <>
+                                  {/* 「已连接」顺带显示余额(查得到才有); 点一下重新查询。
+                                     查不到的平台(如 ModelScope 没有额度接口)只显示「已连接」。 */}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (connected) {
+                                        void refreshRecommendedApiBalance(api, connected);
+                                      }
+                                    }}
+                                    title={
+                                      balance?.detail ?? t('settings.recommendedApisBalanceHint')
                                     }
-                                  }}
-                                  title={
-                                    balance?.detail ?? t('settings.recommendedApisBalanceHint')
-                                  }
-                                  className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
-                                >
-                                  {t('settings.recommendedApisConnected')}
-                                  {balance ? ` · ${formatProviderBalance(balance)}` : ''}
-                                  {!balance && isBalanceLoading ? ' · …' : ''}
-                                </button>
+                                    className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
+                                  >
+                                    {t('settings.recommendedApisConnected')}
+                                    {balance ? ` · ${formatProviderBalance(balance)}` : ''}
+                                    {!balance && isBalanceLoading ? ' · …' : ''}
+                                  </button>
+                                  <span
+                                    className="shrink-0 font-mono text-[10px] tracking-wide text-text-muted/70"
+                                    title={t('settings.apiKeyTailHint')}
+                                  >
+                                    {formatApiKeyTail(connected?.apiKey)}
+                                  </span>
+                                </>
                               ) : (
                                 <button
                                   type="button"
@@ -2698,6 +2720,14 @@ export function SettingsDialog({
                             <span className="mt-0.5 block truncate text-[11px] text-text-muted">
                               {api.models.length} {t('settings.customApiModelCount')} ·{' '}
                               {api.apiKey ? t('settings.customApiKeySet') : t('settings.customApiKeyMissing')}
+                              {api.apiKey && (
+                                <span
+                                  className="ml-1 font-mono tracking-wide text-text-muted/70"
+                                  title={t('settings.apiKeyTailHint')}
+                                >
+                                  {formatApiKeyTail(api.apiKey)}
+                                </span>
+                              )}
                             </span>
                           </div>
                           <div className="flex shrink-0 items-center gap-1">

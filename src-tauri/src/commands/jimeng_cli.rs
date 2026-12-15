@@ -612,7 +612,7 @@ fn materialize_audio_files(
 ///
 /// 与音频那条并行而不是合并：「参考音频」的历史包袱是它可能**装在视频文件里**
 /// （从 mp4 抽音轨时落盘的 mime 就是 video/*），合并成一条会把 mp4 当音频扩名。
-fn materialize_video_files(
+pub(crate) fn materialize_video_files(
     sources: &[String],
     directory: &Path,
 ) -> Result<Vec<PathBuf>, String> {
@@ -1039,7 +1039,7 @@ fn resolve_video_command(
     Ok("multimodal2video")
 }
 
-fn resolve_download_dir(app: &AppHandle, run_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_download_dir(app: &AppHandle, run_id: &str) -> Result<PathBuf, String> {
     let app_data_dir = app
         .path()
         .app_data_dir()
@@ -1544,7 +1544,7 @@ fn humanize_jimeng_failure(reason: &str) -> Option<&'static str> {
     }
     if lowered.contains("creditpredeductnotenough") || reason.contains("积分不足") {
         return Some(
-            "说明: 即梦账户积分不足, 任务在「预扣积分」这一步就被拒了 —— 任务没有创建成功, 也没有扣费。\n             建议: 在终端运行 `dreamina user_credit` 查看余额, 到即梦账户补充积分或开通会员后重试。",
+            "说明: 即梦账户积分不足, 任务在「预扣积分」这一步就被拒了 —— 任务没有创建成功, 也没有扣费。\n             建议: 在终端运行 `dreamina-canvas auth account` 查看余额, 到即梦账户补充积分或开通会员后重试。",
         );
     }
     if lowered.contains("aigccomplianceconfirmationrequired") {
@@ -2311,8 +2311,13 @@ fn build_cli_command(resolved: &str, extra_env: &[(String, String)]) -> Command 
         #[cfg(target_os = "windows")]
         {
             command.env("USERPROFILE", &home);
-            command.env("APPDATA", PathBuf::from(&home).join("AppData/Roaming"));
-            command.env("LOCALAPPDATA", PathBuf::from(&home).join("AppData/Local"));
+            // 企业/漫游用户的数据目录可能被重定向，保留系统传入的真实路径。
+            if std::env::var_os("APPDATA").is_none() {
+                command.env("APPDATA", PathBuf::from(&home).join("AppData/Roaming"));
+            }
+            if std::env::var_os("LOCALAPPDATA").is_none() {
+                command.env("LOCALAPPDATA", PathBuf::from(&home).join("AppData/Local"));
+            }
         }
         if let Some(parent) = Path::new(resolved).parent() {
             let mut paths = vec![parent.to_path_buf()];
@@ -2489,7 +2494,7 @@ fn current_user_home() -> Option<PathBuf> {
 /// - 命令名 → 先查当前进程 PATH, 再查常见安装目录。
 /// macOS GUI 应用(从 Finder 启动)不继承 shell 的 PATH(~/.local/bin 不在其中),
 /// 因此必须主动探测常见安装位置, 否则会报 "No such file or directory"。
-fn resolve_executable(requested: &str) -> Result<String, String> {
+pub(crate) fn resolve_executable(requested: &str) -> Result<String, String> {
     let trimmed = requested.trim().trim_matches(['"', '\'']);
     if trimmed.is_empty() {
         return Err("请先在「设置 - 密钥 - 即梦 CLI」中填写 CLI 可执行命令".to_string());
@@ -2628,6 +2633,10 @@ fn common_locations(command: &str) -> Vec<String> {
             directories.push(PathBuf::from(app_data).join("npm"));
         }
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            if command == "dreamina-canvas" || command == "dreamina-canvas.exe" {
+                directories.push(PathBuf::from(&local_app_data)
+                    .join("com.storyboard.copilot/tools/dreamina-canvas"));
+            }
             directories.push(PathBuf::from(local_app_data.clone()).join("Programs"));
             directories.push(PathBuf::from(local_app_data).join("dreamina"));
         }
@@ -3258,6 +3267,45 @@ fn extract_url_field(output: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn canvas_run_failure_invokes_the_cli_once_without_replay() {
+        // A real subprocess fixture, never a remote/paid generation.
+        let root = std::env::temp_dir().join(format!("lentalk-run-fixture-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        // Launch a native executable directly: this fixture tests run count,
+        // independently of the separate cmd.exe batch-file quoting path.
+        let executable = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let marker = root.join("calls.txt").to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Add-Content -LiteralPath '{marker}' -Value 'run'; [Console]::WriteLine('{{\"schemaVersion\":\"1\",\"ok\":false,\"error\":{{\"code\":\"service.503\",\"message\":\"The request could not be completed.\"}}}}'); exit 1"
+        );
+        let arguments = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+        let error = submit_canvas_node_run(executable.to_str().unwrap(), &arguments, None).unwrap().unwrap();
+        assert!(error.contains("service.503"), "{error}");
+        assert_eq!(fs::read_to_string(root.join("calls.txt")).unwrap().lines().count(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn video_upscale_accepts_current_and_legacy_request_fields() {
+        for fields in [
+            serde_json::json!({"videoSource":"C:/clips/source.mp4","creditCeiling":120,"clientJobId":"upscale-1"}),
+            serde_json::json!({"video_source":"C:/clips/source.mp4","credit_ceiling":120,"client_job_id":"upscale-1"}),
+        ] {
+            let mut value = serde_json::json!({"executable":"dreamina-canvas","resolution":"4K"});
+            value.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let request: UpscaleJimengCanvasVideoRequest = serde_json::from_value(value).unwrap();
+            assert_eq!(request.video_source, "C:/clips/source.mp4");
+            assert_eq!(request.credit_ceiling, Some(120));
+            assert_eq!(request.client_job_id.as_deref(), Some("upscale-1"));
+        }
+        assert!(serde_json::from_value::<UpscaleJimengCanvasVideoRequest>(serde_json::json!({
+            "executable":"dreamina-canvas","resolution":"4K"
+        })).is_err());
+    }
+
     /// `canvas create` 的实测返回体（2026-11-18 真机）——projectId 嵌在 `project` 里。
     #[test]
     fn parse_created_canvas_project_reads_nested_project() {
@@ -3510,6 +3558,25 @@ device_code: 8f3a2b9c1d4e5f6a7b8c9d0e
         let locations = common_locations("dreamina").into_iter().map(|p| p.replace('\\', "/")).collect::<Vec<_>>();
         assert!(locations.iter().any(|p| p.ends_with(".local/bin/dreamina") || p.ends_with(".local/bin/dreamina.exe")));
         assert!(locations.iter().any(|p| p.ends_with(".cargo/bin/dreamina") || p.ends_with(".cargo/bin/dreamina.exe")));
+    }
+
+    /// 诊断用：把本机对 `dreamina-canvas` 的解析过程打出来。
+    ///
+    /// 跑法: `cargo test --lib diag_resolve_dreamina_canvas -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn diag_resolve_dreamina_canvas() {
+        println!("USERPROFILE={:?}", std::env::var_os("USERPROFILE"));
+        println!("HOME={:?}", std::env::var_os("HOME"));
+        println!("home resolved={:?}", current_user_home());
+        println!("in PATH={:?}", find_in_path("dreamina-canvas"));
+        for candidate in common_locations("dreamina-canvas") {
+            let exists = Path::new(&candidate).is_file();
+            if exists || candidate.contains("bin") {
+                println!("  [{}] {}", if exists { "HIT" } else { "-" }, candidate);
+            }
+        }
+        println!("resolve={:?}", resolve_executable("dreamina-canvas"));
     }
 
     #[test]
@@ -4214,7 +4281,10 @@ pub(crate) fn parse_canvas_payload(output: &str) -> Result<serde_json::Value, St
 /// `service.10000` + `Access was denied` 本身没有信息量 —— 真正的原因是
 /// **本地登录凭证的授权范围不够**（CLI 升级后要求的 scope 变多了，旧 token 没到期但不含新权限）。
 /// 这种情况光看报错会以为是模型/参数/配额问题，实测排查花了很久，所以在这里直接给出解法。
-fn describe_canvas_failure(value: &serde_json::Value) -> String {
+pub(crate) fn describe_canvas_failure(value: &serde_json::Value) -> String {
+    if let Some(message) = super::jimeng_canvas_diagnostics::describe_v2_failure(value) {
+        return message;
+    }
     let message = value
         .pointer("/error/message")
         .and_then(serde_json::Value::as_str)
@@ -4246,7 +4316,7 @@ fn describe_canvas_failure(value: &serde_json::Value) -> String {
         .and_then(serde_json::Value::as_i64);
     // 服务端的 `requestId` / `traceId` 是向平台核查这次拒绝的**唯一凭据**。
     // 以前只留在原始 JSON 里，用户截图给我们时往往已经丢了，只能靠猜。
-    let request_id = ["/error/requestId", "/error/traceId", "/error/submissionError/requestId"]
+    let request_id = ["/meta/requestId", "/error/requestId", "/error/traceId", "/error/submissionError/requestId"]
         .iter()
         .find_map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str))
         .map(str::trim)
@@ -4263,6 +4333,12 @@ fn describe_canvas_failure(value: &serde_json::Value) -> String {
         if !code.ends_with(&number.to_string()) {
             base.push_str(&format!(" serviceCode={number}"));
         }
+    }
+    // CLI 把 5xx / 限流压成一句没有字段明细的英文，用户只看这句等于什么都没说。
+    // 这里补上「会重试 + 没扣分 + 仍失败怎么办」，并保留原文供反馈。
+    if canvas_failure_is_transient_generic(message) {
+        let hint = "即梦服务端临时无法完成这次请求。运行提交不会自动重发；节点状态不能确认是否受理或计费，请核对原任务。";
+        return append_request_id(format!("{base}：{hint}"), request_id);
     }
     // 提交被拒（`node run`）单独走一条路：CLI 只给一句英文壳子，真实原因是
     // 服务端对某个字段的校验，用户既看不懂也猜不到怎么改。这里按字段路径翻成人话，
@@ -4307,12 +4383,9 @@ fn describe_canvas_failure(value: &serde_json::Value) -> String {
     }
 
     if let Some(hint) = match code {
-        // 服务端把请求判成非法。走到这一步时 CLI 的**本地校验已经通过** ——
-        // 我们甚至已经建好节点、拿到过报价，所以问题不在这条命令的写法上，而在
-        // 服务端那一刻还不认这份输入：最常见的是参考素材刚上传完、服务端仍在转码/校验，
-        // 拿未就绪的 `res:<id>` 去建节点就会被这样拒掉（报错里完全没提素材）。
+        // A generic rejection cannot identify the failing parameter or media item.
         "service.2" => Some(
-            "服务端判定这次请求非法，但没说明是哪个字段（这类多半是参考素材刚上传、服务端还在转码/校验）。程序在带参考素材时会先自动等待并重试，仍出现这句说明这组输入本身不被接受：优先换掉其中一张参考图（尺寸特别大或格式特殊的最可疑）、减少参考图数量，或改用 Seedance 2.5（正式版）重试；提示词很长时也可先删到 4000 字以内，排除字数因素",
+            "服务端判定这次请求非法。请查看报告中的字段、实际时长、分辨率、画幅及参考素材数量；没有具体诊断时无法确定原因。请保留完整报告和请求 ID 供核查，不要连续点击重试",
         ),
         // 我们按报价×1.1 报上限，但服务端有自己的 minCreditCeiling，报价与它不一致时会撞这里。
         "service.7" => Some(
@@ -4459,11 +4532,12 @@ pub(crate) fn run_canvas_cli_with_timeout(
     arguments: &[String],
     timeout: Duration,
 ) -> Result<String, String> {
-    let (success, output) = spawn_cli_capture(executable, arguments, timeout, &[])?;
+    let (success, output) = spawn_cli_capture(executable, arguments, timeout, &[])
+        .map_err(|error| super::jimeng_canvas_diagnostics::stage_error(arguments, error))?;
     if success {
         Ok(output)
     } else {
-        Err(canvas_cli_failure_reason(&output))
+        Err(super::jimeng_canvas_diagnostics::stage_error(arguments, canvas_cli_failure_reason(&output)))
     }
 }
 
@@ -4491,7 +4565,7 @@ const CLI_DOWNLOAD_ATTEMPTS: usize = 3;
 const CLI_DOWNLOAD_RETRY_DELAYS: [u64; CLI_DOWNLOAD_ATTEMPTS - 1] = [2, 6];
 
 /// 下载产物资源到本地, 失败自动重试。
-fn download_canvas_resource(
+pub(crate) fn download_canvas_resource(
     executable: &str,
     project_id: &str,
     resource_id: &str,
@@ -4662,7 +4736,7 @@ fn await_canvas_resource_ready(
 /// 🔴 幂等键由 `canvas_resource_key` 生成并**贯穿所有重试**, 这是把
 /// `cli.upload_state_unknown`(要求人工介入)变成自动恢复的关键: 失败后先 `resource get`
 /// 问一句远端建成了没有 —— 建好了就直接复用, 没建好就用同一个键重传。
-fn upload_canvas_resource(
+pub(crate) fn upload_canvas_resource(
     executable: &str,
     project_id: &str,
     path: &Path,
@@ -4701,7 +4775,8 @@ fn upload_canvas_resource(
             CANVAS_UPLOAD_TIMEOUT
         };
         let (success, output) =
-            spawn_cli_capture(executable, &arguments, upload_timeout, &[])?;
+            spawn_cli_capture(executable, &arguments, upload_timeout, &[])
+                .map_err(|error| super::jimeng_canvas_diagnostics::stage_error(&arguments, error))?;
         let parsed = parse_canvas_payload(&output);
         if success {
             if let Ok(data) = &parsed {
@@ -4714,6 +4789,10 @@ fn upload_canvas_resource(
             Err(message) => message.clone(),
             Ok(_) => output_summary(&output),
         };
+        // A v2 rejection carries structured facts; explanatory text must not trigger upload retries.
+        if last_reason.contains("CLI 错误码") {
+            return Err(super::jimeng_canvas_diagnostics::stage_error(&arguments, last_reason));
+        }
 
         // `service.5 already submitted` = 同一个幂等键提交过了, 对象就在服务端。
         // 再查一次就能确认, 不该把它当失败。
@@ -4731,12 +4810,12 @@ fn upload_canvas_resource(
         }
     }
 
-    Err(describe_canvas_upload_failure(
+    Err(super::jimeng_canvas_diagnostics::stage_error(&arguments, describe_canvas_upload_failure(
         label,
         &resource_id,
         project_id,
         &last_reason,
-    ))
+    )))
 }
 
 /// 上传最终失败时的用户可读说明。
@@ -4787,7 +4866,7 @@ fn describe_canvas_upload_failure(
 
 /// 从 `auth account` 的返回里挑一个能展示的账号名。
 /// 字段名在不同版本里可能不一样, 按常见顺序试, 再尝试剥一层嵌套对象。
-fn canvas_account_label(data: &serde_json::Value) -> Option<String> {
+pub(crate) fn canvas_account_label(data: &serde_json::Value) -> Option<String> {
     const KEYS: [&str; 6] = ["name", "nickname", "userName", "displayName", "email", "uid"];
     for key in KEYS {
         if let Some(text) = data.get(key).and_then(serde_json::Value::as_str) {
@@ -4807,238 +4886,6 @@ fn canvas_account_label(data: &serde_json::Value) -> Option<String> {
         }
     }
     None
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JimengCanvasCliStatus {
-    /// 可执行文件能否跑起来(`dreamina-canvas version` 成功)。
-    pub found: bool,
-    pub version: Option<String>,
-    pub logged_in: bool,
-    /// 当前登录账号(`auth account`); 未登录或取不到时为 None。
-    pub account: Option<String>,
-    pub message: String,
-}
-
-/// 检测即梦画布 CLI: 版本 + 登录态 + 当前账号。
-#[tauri::command]
-pub async fn jimeng_canvas_cli_status(executable: String) -> Result<JimengCanvasCliStatus, String> {
-    let executable = executable.trim().to_string();
-    if executable.is_empty() {
-        return Err("请先填写即梦画布 CLI 的可执行命令".to_string());
-    }
-    tokio::task::spawn_blocking(move || -> Result<JimengCanvasCliStatus, String> {
-        let version_output =
-            match run_cli(&executable, &canvas_cli_args(&["version", "--format", "json"])) {
-                Ok(output) => output,
-                // 跑不起来 = 没装 / 路径不对。这不是异常, 是要展示给用户的状态。
-                Err(error) => {
-                    return Ok(JimengCanvasCliStatus {
-                        found: false,
-                        version: None,
-                        logged_in: false,
-                        account: None,
-                        message: error,
-                    })
-                }
-            };
-        let version = parse_canvas_payload(&version_output)
-            .ok()
-            .and_then(|data| {
-                data.get("version")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-            });
-
-        let logged_in = run_cli(
-            &executable,
-            &canvas_cli_args(&["auth", "status", "--format", "json"]),
-        )
-        .ok()
-        .and_then(|output| parse_canvas_payload(&output).ok())
-        .and_then(|data| data.get("loggedIn").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false);
-
-        let account = if logged_in {
-            run_cli(
-                &executable,
-                &canvas_cli_args(&["auth", "account", "--format", "json"]),
-            )
-            .ok()
-            .and_then(|output| parse_canvas_payload(&output).ok())
-            .and_then(|data| canvas_account_label(&data))
-        } else {
-            None
-        };
-
-        Ok(JimengCanvasCliStatus {
-            found: true,
-            version,
-            logged_in,
-            account,
-            message: if logged_in {
-                "已登录".to_string()
-            } else {
-                "未登录".to_string()
-            },
-        })
-    })
-    .await
-    .map_err(|error| format!("即梦画布 CLI 检测中断: {error}"))?
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JimengCanvasCliLoginStart {
-    pub need_auth: bool,
-    pub verification_uri: Option<String>,
-    pub user_code: Option<String>,
-    pub device_code: Option<String>,
-    pub expires_at: Option<String>,
-    pub message: String,
-}
-
-/// 申请即梦画布 CLI 的授权材料(OAuth Device Flow)。
-/// `force=true` 会带 `--force`: 清掉当前 profile 的登录态再重新授权(切换账号)。
-#[tauri::command]
-pub async fn jimeng_canvas_cli_login_start(
-    executable: String,
-    force: Option<bool>,
-) -> Result<JimengCanvasCliLoginStart, String> {
-    let executable = executable.trim().to_string();
-    if executable.is_empty() {
-        return Err("请先填写即梦画布 CLI 的可执行命令".to_string());
-    }
-    let force = force.unwrap_or(false);
-    let output = tokio::task::spawn_blocking(move || {
-        let mut args = canvas_cli_args(&["auth", "login", "--non-interactive", "--format", "json"]);
-        if force {
-            args.push("--force".to_string());
-        }
-        run_canvas_cli(&executable, &args)
-    })
-    .await
-    .map_err(|error| format!("即梦画布 CLI 登录任务中断: {error}"))??;
-
-    let data = parse_canvas_payload(&output)?;
-    // 已经登录时不会返回 challenge —— 说明这次点的是「登录」而不是「切换账号」。
-    let Some(challenge) = data.get("challenge") else {
-        return Ok(JimengCanvasCliLoginStart {
-            need_auth: false,
-            verification_uri: None,
-            user_code: None,
-            device_code: None,
-            expires_at: None,
-            message: "当前已登录即梦画布账号".to_string(),
-        });
-    };
-    let field = |key: &str| {
-        challenge
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-    };
-    Ok(JimengCanvasCliLoginStart {
-        need_auth: true,
-        // 优先用 Complete 版: 授权码已拼进链接, 少一步手输。
-        verification_uri: field("verificationUriComplete").or_else(|| field("verificationUri")),
-        user_code: field("userCode"),
-        device_code: field("deviceCode"),
-        expires_at: field("expiresAt"),
-        message: "请在内置窗口中完成授权".to_string(),
-    })
-}
-
-/// 等待并完成即梦画布 CLI 的登录(`auth wait --device-code`)。
-///
-/// 🔴 必须用 `auth wait` 而不是 `auth status`: status 只读本地登录态, **不会拿 device code
-/// 去后端换 token** —— 只用 status 轮询会一直 loggedIn=false, 直到授权码过期(表现为「等待授权超时」)。
-/// `wait` 是阻塞的, 这里给一个短超时(4s); 未完成时 CLI 回
-/// `error.code = cli.login_wait_timeout` + `retryable: true`, 前端据此继续下一轮。
-#[tauri::command]
-pub async fn jimeng_canvas_cli_login_check(
-    executable: String,
-    device_code: String,
-) -> Result<JimengCliLoginCheckResult, String> {
-    let executable = executable.trim().to_string();
-    if executable.is_empty() {
-        return Err("请先填写即梦画布 CLI 的可执行命令".to_string());
-    }
-    let device_code = device_code.trim().to_string();
-    if device_code.is_empty() {
-        return Err("缺少设备授权码，请重新发起登录".to_string());
-    }
-    let (_exit_ok, output) = tokio::task::spawn_blocking(move || {
-        spawn_cli_capture(
-            &executable,
-            &[
-                "auth".to_string(),
-                "wait".to_string(),
-                format!("--device-code={device_code}"),
-                "--timeout=4s".to_string(),
-                "--format".to_string(),
-                "json".to_string(),
-            ],
-            CLI_COMMAND_TIMEOUT,
-            &[],
-        )
-    })
-    .await
-    .map_err(|error| format!("即梦画布 CLI 登录检查中断: {error}"))??;
-
-    let raw = extract_json_object(&output).ok_or_else(|| {
-        let preview: String = output.trim().chars().take(200).collect();
-        format!("即梦画布 CLI 未返回 JSON: {preview}")
-    })?;
-    let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|_| "即梦画布 CLI 返回的 JSON 无法解析".to_string())?;
-
-    if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-        return Ok(JimengCliLoginCheckResult {
-            success: true,
-            message: "登录成功".to_string(),
-        });
-    }
-    let code = value
-        .pointer("/error/code")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    // 本轮没等到授权: 这是预期分支(CLI 以非零退出码表达), 不是失败。
-    if code == "cli.login_wait_timeout" {
-        return Ok(JimengCliLoginCheckResult {
-            success: false,
-            message: "等待授权完成…".to_string(),
-        });
-    }
-    let message = value
-        .pointer("/error/message")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("即梦画布授权失败");
-    Err(if code.is_empty() {
-        message.to_string()
-    } else {
-        format!("{message}（{code}）")
-    })
-}
-
-/// 退出即梦画布 CLI 的登录态(`auth logout`)。
-#[tauri::command]
-pub async fn jimeng_canvas_cli_logout(
-    executable: String,
-) -> Result<JimengCliLoginCheckResult, String> {
-    let executable = executable.trim().to_string();
-    if executable.is_empty() {
-        return Err("请先填写即梦画布 CLI 的可执行命令".to_string());
-    }
-    let output =
-        tokio::task::spawn_blocking(move || run_canvas_cli(&executable, &canvas_cli_args(&["auth", "logout"])))
-            .await
-            .map_err(|error| format!("即梦画布 CLI 退出登录中断: {error}"))??;
-    Ok(JimengCliLoginCheckResult {
-        success: true,
-        message: output.trim().to_string(),
-    })
 }
 
 /// 在 JSON 里递归找第一个指定键的字符串值。
@@ -5114,7 +4961,7 @@ pub(crate) fn collect_json_string_values(value: &serde_json::Value, key: &str) -
 ///
 /// 刻意不「取最近更新的一个」—— 用户自己的画布里全是他的作品节点, 往里塞自动生成的节点
 /// 会把他的画布搞乱。宁可新建一张专供 LenTalk 用的。
-fn ensure_canvas_project(executable: &str) -> Result<String, String> {
+pub(crate) fn ensure_canvas_project(executable: &str) -> Result<String, String> {
     if let Ok(output) = run_cli(
         executable,
         &canvas_cli_args(&["canvas", "ls", "--format", "json"]),
@@ -5334,6 +5181,8 @@ fn generate_canvas_video_blocking(
     // 真正的句子藏在 `validation.detail` 里（`Use no more than 4000 characters (currently 6604).`）。
     // 等 `node create` 才炸，前面那几轮素材上传就白跑了，而且用户完全看不出是字数问题。
     ensure_canvas_prompt_fits(&request.model, &request.prompt)?;
+    super::jimeng_canvas_video_validation::validate(&request)
+        .map_err(|error| format!("{error}\n失败阶段：本地参数检查"))?;
     let project_id = match request
         .project_id
         .as_deref()
@@ -5345,6 +5194,14 @@ fn generate_canvas_video_blocking(
     };
 
     let run_id = Uuid::new_v4().to_string();
+    let receipt_root = app.path().app_data_dir()
+        .map_err(|error| format!("无法定位即梦提交记录目录：{error}"))?
+        .join("jimeng-canvas-submissions");
+    let request_id = request.client_job_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).unwrap_or(&run_id);
+    let mut receipt = match super::jimeng_canvas_submission::VideoReceipt::begin(&receipt_root, request_id, &project_id)? {
+        super::jimeng_canvas_submission::VideoRequest::New(receipt) => receipt,
+        super::jimeng_canvas_submission::VideoRequest::Completed(path) => return Ok(path),
+    };
     // 从这一刻起这次提交进入「可取消」状态。画布 CLI 最贵的一步是 `node run`
     // （真实扣积分），所以检查点铺在素材规整、每张素材上传、以及 run 之前。
     let cancel = LocalCliCancelGuard::new(request.client_job_id.as_deref());
@@ -5359,6 +5216,9 @@ fn generate_canvas_video_blocking(
             &input_dir,
             "image",
         )?;
+
+        super::jimeng_canvas_video_validation::validate_images(&request.model, &request.mode, &images)
+            .map_err(|error| format!("{error}\n失败阶段：检查参考图片（上传前）"))?;
 
         // 参考图必须先登记成项目资源, `--ref` 才能用 `res:<id>` 引用。
         let mut references: Vec<String> = Vec::new();
@@ -5429,6 +5289,7 @@ fn generate_canvas_video_blocking(
             &canvas_node_title(&request.prompt),
             &content_args,
             Some(cancel.flag()),
+            Some(&mut receipt),
         )?;
         if let Some(credits) = quoted {
             eprintln!("即梦画布 CLI 报价: {credits} 积分");
@@ -5471,6 +5332,11 @@ fn generate_canvas_video_blocking(
     })();
 
     let _ = fs::remove_dir_all(&input_dir);
+    if let Ok(path) = &result {
+        if let Err(error) = receipt.complete(path) {
+            eprintln!("视频已下载，但完成记录保存失败：{error}");
+        }
+    }
     result
 }
 
@@ -5619,6 +5485,7 @@ fn generate_canvas_image_blocking(
             &canvas_node_title(&request.prompt),
             &content_args,
             None,
+            None,
         )?;
 
         let show_output = run_canvas_cli(
@@ -5686,6 +5553,16 @@ pub struct GenerateJimengCanvasAudioRequest {
     pub duration: Option<u32>,
     /// 全能配音的参考音频（本地文件或 data URL）
     pub reference_audio: Option<Vec<String>>,
+    /// 模型场景 —— `text-reading`（朗读）/ `omni-dubbing`（全能配音）。
+    ///
+    /// Seed Audio 系模型**必填**（CLI 的 flag 表里 `--scenario` 是 required），
+    /// 漏传时服务端只会回一句泛化的参数错误。老模型的 flag 表里没有它，传了反而报错，
+    /// 所以这里必须是 Option，由模型档案决定传不传。
+    pub scenario: Option<String>,
+    /// 公共目录音色 ID（`voice list` 里的 `voiceId`）。与 `voice_name` 互斥。
+    pub voice_id: Option<String>,
+    /// 音色名称（`voice list` 里的 `voiceName`）。text-reading 场景必填其一。
+    pub voice_name: Option<String>,
     pub project_id: Option<String>,
 }
 
@@ -5752,6 +5629,33 @@ fn generate_canvas_audio_blocking(
             if let Some(duration) = request.duration.filter(|value| *value >= 30) {
                 content_args.push(format!("--duration={duration}"));
             }
+        } else {
+            // 场景只有 Seed Audio 系模型声明（`--scenario` 在它们的 flag 表里是 required）；
+            // 其余 TTS 模型的 flag 里没有这一项，多传会直接被 CLI 拒掉。
+            if let Some(scenario) = request
+                .scenario
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                content_args.push(format!("--scenario={scenario}"));
+            }
+            // --voice-id 与 --voice-name 互斥，ID 更稳（名册里可能重名）。
+            if let Some(voice_id) = request
+                .voice_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                content_args.push(format!("--voice-id={voice_id}"));
+            } else if let Some(voice_name) = request
+                .voice_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                content_args.push(format!("--voice-name={voice_name}"));
+            }
         }
         for reference in &references {
             content_args.push(format!("--ref={reference}"));
@@ -5762,6 +5666,7 @@ fn generate_canvas_audio_blocking(
             "audio",
             &canvas_node_title(&request.prompt),
             &content_args,
+            None,
             None,
         )?;
 
@@ -5896,61 +5801,13 @@ fn confirm_canvas_node(
     Err(canvas_cli_failure_reason(&output))
 }
 
-/// 建节点 → 报价 → 按报价批准 → 运行 → 等终态。
-///
-/// 不用 `node create --run`: 那条命令虽然会在内部「报价 → 批准 → 运行」, 但**用户看不到
-/// 要花多少积分**, 而且 ceiling 只能猜一个写死的值。拆开之后:
-/// ① 积分是服务端报的真实数字; ② 批准额度按报价给, 不会因为猜小了被拒、猜大了失控。
-/// 返回 `(node_id, 报价积分)`。
-/// 节点是否已经进入「服务端在跑」的状态。
-///
-/// `node run` 的回应可能在传输中丢掉（CLI 报 `cli.invalid_service_response`），但
-/// **节点状态不会说谎**：真受理了就是 running/queued，被拒了还是 empty。用它来区分
-/// 「提交失败」与「只是没收到回执」，避免让用户重试一次白扣积分。
-fn canvas_node_is_active(executable: &str, project_id: &str, node_id: &str) -> bool {
-    let arguments = canvas_cli_args(&[
-        "node",
-        "show",
-        &format!("--node-id={node_id}"),
-        &format!("--project-id={project_id}"),
-        "--format",
-        "json",
-    ]);
-    // 传输失败时**保守返回 true**：`node run` 很可能已经受理并开始扣积分，
-    // 这时判成「没提交」会让用户重试一次、白扣一遍（实测 26 秒 480p 样片 234 积分）。
-    // 真正的兜底交给后续轮询 —— 它会重新查状态，连续连不上时也会给出可照做的提示。
-    const ATTEMPTS: usize = 3;
-    for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_secs(2 * attempt as u64));
-        }
-        let output = match run_canvas_cli(executable, &arguments) {
-            Ok(output) => output,
-            // 服务端明确报错（不是连不上）→ 当作没提交，原样把原因交回去。
-            Err(reason) if !is_canvas_transport_reason(&reason) => return false,
-            Err(_) => continue,
-        };
-        let Ok(data) = parse_canvas_payload(&output) else {
-            return false;
-        };
-        let status = find_json_string_field(&data, "status")
-            .unwrap_or_default()
-            .to_lowercase();
-        return matches!(
-            status.as_str(),
-            "running" | "queued" | "pending" | "success" | "partial_success"
-        );
-    }
-    true
-}
-
 /// 提交被拒（`node run`）的英文壳子 → 人话。
 ///
-/// 这几句都在同一处：服务端接受了提交但回执没回来。
+/// 回执不完整不能判断受理事实，只观察原任务。
 fn describe_run_rejection(code: &str) -> Option<&'static str> {
     match code {
         "cli.invalid_service_response" => Some(
-            "服务端的回应不完整（网络或服务端瞬断）。程序会先核对节点状态：如果已经在生成就继续等，不会重复扣积分；若节点确实还是空的，重试一次即可",
+            "服务端回应不完整。程序只查询原节点，不自动重新提交；节点为空也不能确认未受理，请核对原提交记录",
         ),
         _ => None,
     }
@@ -5986,8 +5843,6 @@ fn canvas_node_title(prompt: &str) -> String {
 /// 本地 `resource get` 已经报 success，建节点那一刻仍可能不认。
 /// 建节点不扣积分，所以原地等一会儿重试，比把用户打回去手点第二次更合理。
 const CANVAS_CREATE_RETRY_WAITS_MS: [u64; 3] = [5_000, 10_000, 20_000];
-/// 提交运行阶段的重试等待：比建节点更保守，且每次重试前都要再确认节点没在跑。
-const CANVAS_RUN_RETRY_WAITS_MS: [u64; 2] = [8_000, 15_000];
 
 /// 这次失败是不是「没给字段明细的 service.2」。
 ///
@@ -6003,6 +5858,24 @@ fn canvas_failure_is_bare_service_2(message: &str) -> bool {
         && !message.contains("上限")
 }
 
+/// Generic failures are retry candidates only for non-billable node creation.
+fn canvas_failure_is_transient_generic(message: &str) -> bool {
+    let lowered = message.to_ascii_lowercase();
+    lowered.contains("the request could not be completed")
+        || lowered.contains("the queue is full")
+        || lowered.contains("service.500")
+        || lowered.contains("service.503")
+}
+
+/// Whether non-billable node creation may retry; never used to replay node run.
+fn canvas_failure_is_retryable(message: &str) -> bool {
+    // CLI v2 diagnostics are explanatory text, never permission to replay a write.
+    if message.contains("CLI 错误码") {
+        return false;
+    }
+    canvas_failure_is_bare_service_2(message) || canvas_failure_is_transient_generic(message)
+}
+
 /// 建节点；只有「带参考素材 + 无明细 service.2」才等待重试。
 ///
 /// ⚠️ 理论上重试可能留下一个空的重复节点（首次其实建成了、只是回执丢了）。
@@ -6010,14 +5883,11 @@ fn canvas_failure_is_bare_service_2(message: &str) -> bool {
 fn create_canvas_node_with_retry(
     executable: &str,
     create_args: &[String],
-    has_references: bool,
+    _has_references: bool,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<String, String> {
-    let attempts = if has_references {
-        CANVAS_CREATE_RETRY_WAITS_MS.len() + 1
-    } else {
-        1
-    };
+    // 建节点不花钱：即使没有参考素材， transient 5xx/限流也值得重试。
+    let attempts = CANVAS_CREATE_RETRY_WAITS_MS.len() + 1;
     let mut last_error = String::new();
     for attempt in 0..attempts {
         if let Some(flag) = cancel {
@@ -6027,7 +5897,7 @@ fn create_canvas_node_with_retry(
             Ok(output) => return Ok(output),
             Err(error) => {
                 last_error = error;
-                let retryable = canvas_failure_is_bare_service_2(&last_error);
+                let retryable = canvas_failure_is_retryable(&last_error);
                 if !retryable || attempt + 1 >= attempts {
                     break;
                 }
@@ -6039,50 +5909,21 @@ fn create_canvas_node_with_retry(
     Err(last_error)
 }
 
-/// 提交 `node run`；被拒但服务端没给明细时，等一会儿再试一次。
-///
-/// 判据始终是「节点状态」，不是 CLI 的退出码：`node run` 的回应可能在传输中丢掉，
-/// 而服务端其实已经开始生成。所以每次重试前都先问一句节点有没有在跑 ——
-/// 在跑就说明提交已经生效，绝不能再提交第二次（会重复扣积分）。
+/// Submit exactly once. Preserve any error while observing the original node.
 fn submit_canvas_node_run(
     executable: &str,
-    project_id: &str,
-    node_id: &str,
     run_args: &[String],
-    has_references: bool,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Option<String>, String> {
-    let attempts = if has_references {
-        CANVAS_RUN_RETRY_WAITS_MS.len() + 1
-    } else {
-        1
-    };
-    let mut last_error = String::new();
-    for attempt in 0..attempts {
-        if let Some(flag) = cancel {
-            ensure_local_cli_not_canceled(flag)?;
-        }
-        match run_canvas_cli(executable, run_args) {
-            Ok(_) => return Ok(None),
-            Err(error) => {
-                // 节点已经在跑：提交其实生效了，按「报过错但继续等」处理。
-                if canvas_node_is_active(executable, project_id, node_id) {
-                    return Ok(Some(error));
-                }
-                last_error = error;
-                if attempt + 1 >= attempts || !canvas_failure_is_bare_service_2(&last_error) {
-                    break;
-                }
-                let wait = CANVAS_RUN_RETRY_WAITS_MS[attempt.min(CANVAS_RUN_RETRY_WAITS_MS.len() - 1)];
-                std::thread::sleep(Duration::from_millis(wait));
-                // 等待期间也可能自己跑起来了（提交已受理、只是回执丢了）
-                if canvas_node_is_active(executable, project_id, node_id) {
-                    return Ok(Some(last_error));
-                }
-            }
-        }
+    if let Some(flag) = cancel {
+        ensure_local_cli_not_canceled(flag)?;
     }
-    Err(last_error)
+    Ok(super::jimeng_canvas_submission::submit_once(|| {
+        run_canvas_cli(executable, run_args).and_then(|output| {
+            parse_canvas_payload(&output)?;
+            Ok(output)
+        })
+    }))
 }
 
 fn create_quote_confirm_run(
@@ -6092,6 +5933,7 @@ fn create_quote_confirm_run(
     title: &str,
     content_args: &[String],
     cancel: Option<&Arc<AtomicBool>>,
+    mut receipt: Option<&mut super::jimeng_canvas_submission::VideoReceipt>,
 ) -> Result<(String, Option<f64>), String> {
     // 1) 建节点(不触发生成)
     // `--title` 必带：纯保存（不带 --run）时 CLI 要求非空标题，见 `canvas_node_title`。
@@ -6113,7 +5955,7 @@ fn create_quote_confirm_run(
     let node_id = find_json_string_field(&created_data, "nodeId")
         .ok_or_else(|| "即梦画布 CLI 建节点后未返回 nodeId".to_string())?;
 
-    // 2) 报价 —— 失败不致命: 拿不到就退回让服务端在运行前自行判断。
+    // 2) 报价失败时保留真实原因并停止，不能用猜测的积分上限继续提交。
     let quoted = run_canvas_cli(
         executable,
         &canvas_cli_args(&[
@@ -6124,14 +5966,18 @@ fn create_quote_confirm_run(
             "--format",
             "json",
         ]),
-    )
-    .ok()
-    .and_then(|output| parse_canvas_payload(&output).ok())
-    .and_then(|data| find_json_number_field(&data, &CANVAS_QUOTE_KEYS));
+    )?;
+    let quoted_data = parse_canvas_payload(&quoted)
+        .map_err(|error| format!("{error}\n失败阶段：获取积分报价"))?;
+    let quoted = find_json_number_field(&quoted_data, &CANVAS_QUOTE_KEYS);
+    if !quoted.is_some_and(|credits| credits.is_finite() && credits >= 0.0) {
+        return Err("即梦画布未返回有效积分报价，本次未继续提交生成。\n失败阶段：获取积分报价".into());
+    }
 
     // 3) 按报价批准(留 10% 余量, 服务端报价可能因分辨率微调), 拿短期凭证
     let ceiling = quoted.map(|value| (value * 1.1).ceil() as i64).unwrap_or(2000);
-    let confirmed = confirm_canvas_node(executable, project_id, &node_id, ceiling)?;
+    let confirmed = confirm_canvas_node(executable, project_id, &node_id, ceiling)
+        .map_err(|error| format!("{error}\n失败阶段：确认积分上限"))?;
     let confirmed_data = parse_canvas_payload(&confirmed)?;
     let credit_token = find_json_string_field(&confirmed_data, "creditConfirmationToken")
         .or_else(|| find_json_string_field(&confirmed_data, "token"));
@@ -6152,29 +5998,28 @@ fn create_quote_confirm_run(
         "--format".to_string(),
         "json".to_string(),
     ];
+    // Freeze the identity before the first billable command. Never mint a new
+    // submit ID after a timeout, empty node state, or an incomplete receipt.
+    let submit_id = Uuid::new_v4().to_string();
+    run_args.push(format!("--submit-id={submit_id}"));
+    if let Some(receipt) = receipt.as_mut() {
+        receipt.record_run(&node_id, &submit_id)?;
+    }
     if let Some(token) = &credit_token {
         run_args.push(format!("--credit-token={token}"));
     }
-    // 提交这一步的失败分两类，处理方式完全不同：
-    // ① 服务端明确拒绝（节点仍是 `empty`，没扣分）→ 原样报错，用户改参数；
-    // ② CLI **没看懂回应**（`cli.invalid_service_response` / 传输中断）→ 服务端往往
-    //    已经受理并开始扣分（实测 26 秒 480p 样片 234 积分）。这时直接抛错会让用户
-    //    重试一次，等于白扣一遍积分。所以先问节点状态：已经在跑就当作提交成功往下等。
-    // 记下「提交这一步报过错、但节点仍可能在跑」：后面轮询若长时间停在 `empty`，
-    // 能据此判断是提交真的没落地（此时原样重试安全、不扣积分），而不是傻等到超时。
-    let run_error =
-        submit_canvas_node_run(executable, project_id, &node_id, &run_args, has_references, cancel)?;
+    let run_error = submit_canvas_node_run(executable, &run_args, cancel)?;
 
     // 5) 等终态: 直接轮询 `node show` 读 status。
-    // 不走 `operation wait <submitId>` —— 那需要先拿到 submitId, 而 run 的返回结构没实测过;
-    // 而 show 是后面取产物必经的一步, status 字段已经确认存在(`success` / `empty` / `failed`)。
+    // Keep the existing read-only node polling for resource lookup. The frozen
+    // submit ID remains available for operation status recovery on any failure.
     let deadline = std::time::Instant::now() + CLI_TASK_TIMEOUT;
     // 轮询期间的传输失败不能当终态：一次网络抖动就把已经扣过费、很可能已经生成好的任务判死，
     // 代价完全不对等。连续失败到上限才放弃，且放弃时把 nodeId 与手工取回命令一起给出去。
     const MAX_TRANSPORT_STREAK: usize = 6;
     const TRANSPORT_BACKOFF_SECS: [u64; MAX_TRANSPORT_STREAK] = [2, 5, 10, 20, 30, 30];
     let mut transport_streak = 0usize;
-    // run 报过错时，节点若一直停在 `empty` 就说明提交确实没落地。
+    // A long-empty node after a lost receipt remains unknown, never retryable.
     let mut empty_streak_with_run_error = 0usize;
     loop {
         let show = match run_canvas_cli(
@@ -6237,16 +6082,16 @@ fn create_quote_confirm_run(
             _ => {}
         }
 
-        // 提交报过错 + 节点长时间仍是 `empty` = `node run` 确实没落地。
-        // 这时原样重试是安全的（一个积分都没扣），比傻等到 30 分钟超时有用得多。
+        // Stop with the original identity; eventual node state cannot prove non-acceptance.
         if status == "empty" && run_error.is_some() {
             empty_streak_with_run_error += 1;
             if empty_streak_with_run_error >= 12 {
                 let reason = run_error.as_deref().unwrap_or("未知原因");
                 return Err(format!(
-                    "即梦画布节点 {node_id} 提交后一直为空（60 秒内没有进入生成）。\
-                     提交这一步报的是：{reason}\n\
-                     任务没有真正开始，重新点生成即可，不会重复扣积分。"
+                    "即梦画布节点 {node_id} 提交后尚未观察到生成，当前提交结果未知。\
+                     提交报错：{reason}\n未自动重发。请先核对原任务与积分记录，勿直接重新生成。\n\
+                     projectId={project_id}\nsubmitId={submit_id}\n\
+                     只读查询：dreamina-canvas operation status {submit_id} --project-id={project_id}"
                 ));
             }
         } else if status != "empty" {
@@ -6256,7 +6101,8 @@ fn create_quote_confirm_run(
         if std::time::Instant::now() >= deadline {
             return Err(format!(
                 "即梦画布 CLI 节点 {node_id} 等待超时（当前状态 {status}）。\
-                 任务可能仍在服务端运行, 稍后用 dreamina-canvas node show --node-id={node_id} 查看"
+                 任务可能仍在服务端运行，未重新提交。\nsubmitId={submit_id}\n\
+                 只读查询：dreamina-canvas operation status {submit_id} --project-id={project_id}"
             ));
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -6265,7 +6111,10 @@ fn create_quote_confirm_run(
     Ok((node_id, quoted))
 }
 
-/// 即梦 CLI 的账户积分(`dreamina user_credit`)。
+/// 即梦 CLI 的账户积分。
+///
+/// CLI 1.5.x 把 `user_credit` 换成了 `auth account`（响应包在 `data` 里、字段改成 camelCase），
+/// 这里先试新命令、失败再回退旧命令，兼容用户机器上没升级的旧 CLI。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JimengCliCredit {
@@ -6280,7 +6129,7 @@ pub struct JimengCliCredit {
 }
 
 /// CLI 输出里除 JSON 外还常夹带日志行, 取第一个 `{` 到最后一个 `}` 之间的部分。
-fn extract_json_object(output: &str) -> Option<&str> {
+pub(crate) fn extract_json_object(output: &str) -> Option<&str> {
     let start = output.find('{')?;
     let end = output.rfind('}')?;
     (end > start).then(|| &output[start..=end])
@@ -6294,7 +6143,11 @@ pub async fn jimeng_cli_credit(executable: String) -> Result<JimengCliCredit, St
         return Err("请先在「设置 - 密钥 - 即梦 CLI」中填写 CLI 可执行命令".to_string());
     }
     let output = tokio::task::spawn_blocking(move || {
-        run_cli(&executable, &["user_credit".to_string()])
+        // 新版优先；失败（旧 CLI 不认识 auth account）回退 user_credit。
+        match run_cli(&executable, &["auth".to_string(), "account".to_string()]) {
+            Ok(output) => Ok(output),
+            Err(_) => run_cli(&executable, &["user_credit".to_string()]),
+        }
     })
     .await
     .map_err(|error| format!("即梦 CLI 积分查询中断: {error}"))??;
@@ -6306,35 +6159,43 @@ pub async fn jimeng_cli_credit(executable: String) -> Result<JimengCliCredit, St
         })?)
         .map_err(|_| "即梦 CLI 返回的积分信息无法解析".to_string())?;
 
-    let total_credit = payload
-        .get("total_credit")
-        .and_then(|value| match value {
-            serde_json::Value::Number(number) => number.as_f64(),
-            serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+    // 新版 `auth account` 把所有字段包在 `data` 信封里；旧版 `user_credit` 是平铺的。
+    let credit_data = payload.get("data").unwrap_or(&payload);
+    let num = |value: Option<&serde_json::Value>| -> Option<f64> {
+        match value {
+            Some(serde_json::Value::Number(number)) => number.as_f64(),
+            Some(serde_json::Value::String(text)) => text.trim().parse::<f64>().ok(),
             _ => None,
-        })
-        .ok_or_else(|| "即梦 CLI 未返回积分字段".to_string())?;
-    let vip_level = payload
-        .get("vip_level")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    // `user_id` 在 JSON 里是数字(可能超出 i64, 一律按字符串取), 昵称常常是空串。
-    let user_id = payload.get("user_id").and_then(|value| match value {
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        serde_json::Value::String(text) => {
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
         }
-        _ => None,
-    });
-    let user_name = payload
-        .get("user_name")
+    };
+    // 新版字段 availableCredits / available；旧版 total_credit。
+    let total_credit = num(credit_data.get("availableCredits"))
+        .or_else(|| num(credit_data.get("available")))
+        .or_else(|| num(credit_data.get("total_credit")))
+        .or_else(|| num(payload.get("total_credit")))
+        .ok_or_else(|| "即梦 CLI 未返回积分字段".to_string())?;
+    let vip_level = credit_data
+        .get("vipLevel")
+        .or_else(|| credit_data.get("vip_level"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
+    // user_id 可能是数字(超出 i64, 按字符串取), 昵称常常是空串。
+    let read_string = |value: Option<&serde_json::Value>| -> Option<String> {
+        match value {
+            Some(serde_json::Value::Number(number)) => Some(number.to_string()),
+            Some(serde_json::Value::String(text)) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => None,
+        }
+    };
+    let user_id = read_string(credit_data.get("userId"))
+        .or_else(|| read_string(credit_data.get("user_id")));
+    let user_name = read_string(credit_data.get("displayName"))
+        .or_else(|| read_string(credit_data.get("user_name")));
     Ok(JimengCliCredit {
         total_credit,
         vip_level,
@@ -7327,7 +7188,7 @@ pub async fn generate_jimeng_cli_image(
         .map_err(|error| format!("即梦 CLI 图片任务执行中断: {error}"))?
 }
 
-/// 图片超清: 对一张已有图片做 2k / 4k / 8k 超分, 产出新文件而不是覆盖原图。
+/// 图片超清: 对一段已有图片做 2k / 4k / 8k 超分, 产出新文件而不是覆盖原图。
 #[tauri::command]
 pub async fn generate_jimeng_cli_image_upscale(
     app: AppHandle,
@@ -7336,6 +7197,176 @@ pub async fn generate_jimeng_cli_image_upscale(
     tokio::task::spawn_blocking(move || upscale_image_blocking(&app, request))
         .await
         .map_err(|error| format!("即梦 CLI 图片超清任务执行中断: {error}"))?
+}
+
+/// 即梦画布 CLI 视频超清（后编辑 `node upscale video`）请求。
+///
+/// 与图片超清走旧 CLI 的 `image_upscale` 不同，视频超清是新画布 CLI 的后编辑能力，
+/// 要求源视频先是画布上的**节点**：本地视频上传到项目资源 → 建成导入视频节点 →
+/// 对该节点做 upscale。四款火山模型由服务端目录 `model upscale --kind post_edit --type video`
+/// 下发的 `model_name` 枚举决定，前端把标识传进来即可。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpscaleJimengCanvasVideoRequest {
+    #[serde(alias = "client_job_id")]
+    pub client_job_id: Option<String>,
+    pub executable: String,
+    /// 源视频：本地路径 / data URL / asset:// / 公网 URL。
+    #[serde(alias = "video_source")]
+    pub video_source: String,
+    /// 目标分辨率：1080P / 2K / 4K / 6K / 8K。
+    pub resolution: String,
+    /// 超清模型标识（服务端 `model_name` 枚举），如 `video_upscale_mediakit_professional`。
+    /// 省略时用平台默认模型。
+    pub model: Option<String>,
+    /// 已批准的积分上限；服务端报价高于它时 CLI 会在运行前停止，不会扣费。
+    #[serde(alias = "credit_ceiling")]
+    pub credit_ceiling: Option<i64>,
+}
+
+/// 即梦画布 CLI 视频超清：上传本地视频 → 建成画布节点 → `node upscale video` → 下载产物。
+#[tauri::command]
+pub async fn upscale_jimeng_canvas_video(
+    app: AppHandle,
+    request: UpscaleJimengCanvasVideoRequest,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || upscale_canvas_video_blocking(&app, request))
+        .await
+        .map_err(|error| format!("即梦画布 CLI 视频超清任务执行中断: {error}"))?
+}
+
+/// 视频超清可用的分辨率档（服务端 `model upscale` 目录声明）。
+const JIMENG_VIDEO_UPSCALE_RESOLUTIONS: [&str; 5] = ["1080P", "2K", "4K", "6K", "8K"];
+
+fn upscale_canvas_video_blocking(
+    app: &AppHandle,
+    request: UpscaleJimengCanvasVideoRequest,
+) -> Result<String, String> {
+    let executable = request.executable.trim().to_string();
+    if executable.is_empty() {
+        return Err("请先在「设置 - 密钥 - 即梦画布 CLI」中填写可执行命令".to_string());
+    }
+    let resolution = request.resolution.trim().to_ascii_uppercase();
+    if !JIMENG_VIDEO_UPSCALE_RESOLUTIONS.contains(&resolution.as_str()) {
+        return Err(format!(
+            "即梦画布视频超清仅支持 {}，当前是 {}",
+            JIMENG_VIDEO_UPSCALE_RESOLUTIONS.join(" / "),
+            resolution
+        ));
+    }
+
+    let project_id = ensure_canvas_project(&executable)?;
+    let run_id = Uuid::new_v4().to_string();
+    let cancel = LocalCliCancelGuard::new(request.client_job_id.as_deref());
+    let input_dir = std::env::temp_dir().join(format!("lentalk-jimeng-video-upscale-{run_id}"));
+    fs::create_dir_all(&input_dir)
+        .map_err(|error| format!("无法创建即梦视频超清临时目录: {error}"))?;
+
+    let result = (|| {
+        ensure_local_cli_not_canceled(cancel.flag())?;
+
+        // 1) 源视频规整成本地文件（公网 URL 直接作为 source-url 上传也可，但统一走本地路径更简单）。
+        let videos = materialize_video_files(std::slice::from_ref(&request.video_source), &input_dir)?;
+        let source = videos
+            .first()
+            .ok_or_else(|| "即梦视频超清需要一段源视频".to_string())?;
+
+        // 2) 上传到画布项目资源，拿到 `res:<id>`。
+        ensure_local_cli_not_canceled(cancel.flag())?;
+        let resource_ref = upload_canvas_resource(
+            &executable,
+            &project_id,
+            source,
+            "video",
+            "超清源视频",
+        )?;
+        let resource_id = resource_ref
+            .strip_prefix("res:")
+            .unwrap_or(&resource_ref)
+            .to_string();
+
+        // 3) 把资源登记成一个导入视频节点（不触发生成），拿到 nodeId。
+        //    `--title` 必带：纯保存时 CLI 要求非空标题。
+        let create_args = vec![
+            "node".to_string(),
+            "create".to_string(),
+            "video".to_string(),
+            format!("--project-id={project_id}"),
+            "--title=视频超清源".to_string(),
+            format!("--resource-id={resource_id}"),
+            "--import-kind=local_upload".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        ensure_local_cli_not_canceled(cancel.flag())?;
+        let created = create_canvas_node_with_retry(&executable, &create_args, false, Some(cancel.flag()))?;
+        let created_data = parse_canvas_payload(&created)?;
+        let source_node_id = find_json_string_field(&created_data, "nodeId")
+            .ok_or_else(|| "即梦画布 CLI 建视频节点后未返回 nodeId".to_string())?;
+
+        // 4) `node upscale video` 提交超清。`--wait` 会等待终态；积分上限由前端按目录报价给出。
+        //    后编辑是「提交即执行」：这里没有 node run 那套 quote/confirm，ceiling 直接传给 CLI。
+        //    --yes 允许非交互批准（Skill：后编辑沿用积分批准流程，凭证隔离到具体操作）。
+        let ceiling = request.credit_ceiling.unwrap_or(5000);
+        let mut upscale_args = vec![
+            "node".to_string(),
+            "upscale".to_string(),
+            "video".to_string(),
+            format!("--node-id={source_node_id}"),
+            format!("--project-id={project_id}"),
+            format!("--resolution={resolution}"),
+            format!("--credit-ceiling={ceiling}"),
+            "--wait".to_string(),
+            "--non-interactive".to_string(),
+            "--yes".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        if let Some(model) = request.model.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+            upscale_args.push(format!("--model={model}"));
+        }
+        ensure_local_cli_not_canceled(cancel.flag())?;
+        let upscaled = run_canvas_cli_with_timeout(&executable, &upscale_args, CLI_TASK_TIMEOUT)?;
+        let upscaled_data = parse_canvas_payload(&upscaled)?;
+        // 产物节点 id 可能出现在多个键里，逐个尝试。
+        let output_node_id = ["nodeId", "outputNodeId", "resultNodeId", "targetNodeId"]
+            .iter()
+            .find_map(|key| find_json_string_field(&upscaled_data, key))
+            .unwrap_or_else(|| source_node_id.clone());
+
+        // 5) 读产物节点视图，取 resourceId 后下载。
+        let show_output = run_canvas_cli(
+            &executable,
+            &[
+                "node".to_string(),
+                "show".to_string(),
+                format!("--project-id={project_id}"),
+                format!("--node-id={output_node_id}"),
+                "--format".to_string(),
+                "json".to_string(),
+            ],
+        )?;
+        let show_data = parse_canvas_payload(&show_output)?;
+        let resource_id = find_json_string_field(&show_data, "resourceId").ok_or_else(|| {
+            format!(
+                "即梦视频超清节点 {output_node_id} 完成但没有产物资源，请到即梦画布网页端确认"
+            )
+        })?;
+
+        let download_dir = resolve_download_dir(app, &run_id)?;
+        let target = download_dir.join(format!("jimeng-upscale-{run_id}.mp4"));
+        download_canvas_resource(&executable, &project_id, &resource_id, &target)?;
+        if !target.is_file() {
+            return Err(format!(
+                "视频已超清但本地没有落盘文件（resourceId={resource_id}，期望 {}）",
+                target.display()
+            ));
+        }
+        Ok(target.to_string_lossy().to_string())
+    })();
+
+    let _ = fs::remove_dir_all(&input_dir);
+    result
 }
 
 /// LenTalk 侧的分辨率档位是大写(1K / 2K / 4K, 5.0Pro 还有 1.5K),
@@ -7448,7 +7479,7 @@ fn validate_image_request(
 ///
 /// 视频只接受 data URL, 但图片节点常直接持有本地文件(素材库导入、已落盘的结果),
 /// 因此图片链路额外接受本地路径。
-fn materialize_images(
+pub(crate) fn materialize_images(
     sources: &[String],
     directory: &Path,
     prefix: &str,
@@ -7940,6 +7971,19 @@ mod image_tests {
         assert!(message.contains("idempotent_reuse"), "未知原因也要带出来: {message}");
     }
 
+    #[test]
+    fn numeric_v2_diagnostics_reach_the_report_without_authorizing_retry() {
+        let value = serde_json::json!({"schemaVersion":"2", "ok":false,
+            "error":{"code":20001,"message":"The request parameters are invalid.",
+                "diagnostics":[{"detail":"Invalid duration_seconds: 0"}]},
+            "meta":{"requestId":"other-pc-123"}});
+        let message = describe_canvas_failure(&value);
+        assert!(message.contains("20001"));
+        assert!(message.contains("Invalid duration_seconds: 0"));
+        assert!(message.contains("other-pc-123"));
+        assert!(!canvas_failure_is_retryable(&message));
+    }
+
     /// 真机抓到的原始错误（即梦画布 CLI 1.1.1，`service.2`，用户实报）。
     const INVALID_REQUEST_ERROR: &str = r#"{"schemaVersion":"1","ok":false,"error":{"code":"service.2","serviceCode":2,"class":"invalid_request","message":"The service rejected the request as invalid. Check the command input and retry.","retryable":false,"requiredAction":"none"}}"#;
 
@@ -7967,20 +8011,21 @@ mod image_tests {
             "ok": false,
             "error": { "code": "service.2", "message": "rejected" }
         });
-        assert!(!describe_canvas_failure(&bare).contains("请求 ID"));
+        assert!(!describe_canvas_failure(&bare).lines().any(|line|
+            line.starts_with("请求 ID（向即梦核查时提供）：")));
     }
 
     #[test]
-    fn service_2_points_at_unready_references() {
+    fn service_2_preserves_code_without_inventing_a_cause() {
         let value: serde_json::Value =
             serde_json::from_str(INVALID_REQUEST_ERROR).expect("valid json");
         let message = describe_canvas_failure(&value);
         // 原始 code 保留，方便搜索。
         assert!(message.contains("service.2"), "{message}");
-        // 必须点名最常见的原因（素材没就绪），而不是只复述 "rejected as invalid"。
+        // Preserve the request context, but do not guess which reference caused the rejection.
         assert!(message.contains("参考素材"), "{message}");
-        // 必须给出下一步动作。
-        assert!(message.contains("重试"), "{message}");
+        assert!(message.contains("完整报告"), "{message}");
+        assert!(!message.contains("多半"), "{message}");
     }
 
     /// 只有「没给明细」的 service.2 才值得等一会儿重试；
@@ -8011,6 +8056,27 @@ mod image_tests {
         assert!(!canvas_failure_is_bare_service_2(
             "即梦画布 CLI 的登录态已失效（cli.credential_missing）"
         ));
+    }
+
+    /// Generic creation errors must not promise a free replay of node run.
+    #[test]
+    fn generic_request_failure_is_retryable_and_explained() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"schemaVersion":"2","ok":false,"error":{"code":"service.1","message":"The request could not be completed."}}"#,
+        )
+        .expect("valid json");
+        let message = describe_canvas_failure(&value);
+        assert!(canvas_failure_is_retryable(&message), "{message}");
+        assert!(message.contains("不会自动重发"), "{message}");
+        assert!(!message.contains("没有扣积分"), "{message}");
+        assert!(message.contains("The request could not be completed."), "{message}");
+
+        // 同样属于服务端瞬态的限流壳子
+        assert!(canvas_failure_is_retryable("The queue is full. Try again later."));
+
+        // 确定性业务失败不能靠等待解决
+        assert!(!canvas_failure_is_retryable("即梦积分不足"));
+        assert!(!canvas_failure_is_retryable("错误码 20110：内容审核未通过"));
     }
 
     /// 真机抓到的第二种 `service.2`：**提示词超长**（2026-10-31，`seedance_2.0_vip`，6604 字）。
@@ -8117,9 +8183,10 @@ mod image_tests {
         )
         .expect("valid json");
         let message = describe_canvas_failure(&value);
-        // 不能说「参数错」，要告诉用户「可能已经在生成，别急着重复提交」。
-        assert!(message.contains("已经在生成"), "{message}");
-        assert!(message.contains("扣积分"), "{message}");
+        assert!(message.contains("cli.invalid_service_response"), "{message}");
+        assert!(message.contains("不自动重新提交"), "{message}");
+        assert!(message.contains("节点为空也不能确认未受理"), "{message}");
+        assert!(message.contains("Contact support with traceId"), "{message}");
     }
 
     /// 真机：`studioReferenceAudio` 指向 `images/<md5>.png`，但里面装的是 mp3。

@@ -15,6 +15,11 @@ import {
 } from '@/features/settings/recommendedApis';
 // 同上: 纯数据 + 纯函数, 无 store 依赖。
 import { isLingkeBaseUrl, LINGKE_IMAGE_NAME_OVERRIDES } from '@/features/settings/lingkeModels';
+// 同上: 应用目录是纯数据 + 类型, 不依赖 store。
+import type { RunningHubApp } from '@/features/canvas/apps/runningHubApps';
+// 同上: 提示词模版的数据层是纯数据 + 纯函数（内置清单 + 合并/命名规则）。
+import type { PromptTemplate } from '@/features/canvas/apps/promptTemplates';
+import { mergePromptTemplates, resolvePromptTemplateName } from '@/features/canvas/apps/promptTemplates';
 import {
   DEFAULT_PAJUBEN_QUALITY_TIER,
   isPajubenQualityTier,
@@ -393,6 +398,27 @@ interface SettingsState {
   /** 用户保存的歌手音色库（Suno persona），随本机设置持久化。 */
   sunoPersonas: SavedSunoPersona[];
   /**
+   * 用户自己导入的 RunningHub「AI 应用」（在节点里粘一份 curl 生成）。
+   *
+   * 和内置目录分开存：内置目录随代码走、跟着版本更新；这一份是本机的，
+   * 换版本不会覆盖，也不会因为平台下架而消失。
+   */
+  customRhApps: RunningHubApp[];
+  /**
+   * 用户自定义的提示词模版（「提示词模版」按钮里除内置项之外的那部分）。
+   *
+   * 只存用户自己保存的条目；内置模版随代码走（见 `apps/promptTemplates.ts`），
+   * 两者在 UI 里由 `mergePromptTemplates` 合并。随本机设置持久化。
+   */
+  promptTemplates: PromptTemplate[];
+  /**
+   * 收藏（置顶）的 AI 应用 id。
+   *
+   * 只存 id：应用本身可能在 `customRhApps` 里被删掉、也可能随版本改标题，
+   * 存整份快照只会留下一条点不开的幽灵卡片。找不到 id 时就当没收藏。
+   */
+  favoriteRhAppIds: string[];
+  /**
    * 官方系统音色的本地试听缓存（voice_id → 音频路径）。
    *
    * 官方音色库里 44 条 legacy 音色没有官方试听 MP3 —— 但只要用它合成过一次，生成结果
@@ -502,6 +528,14 @@ interface SettingsState {
   /** 记住一个歌手音色（同一个 persona_id 覆盖更新，不重复入列）。 */
   saveSunoPersona: (persona: Omit<SavedSunoPersona, 'id' | 'createdAt'> & Partial<Pick<SavedSunoPersona, 'id' | 'createdAt'>>) => SavedSunoPersona;
   removeSunoPersona: (id: string) => void;
+  /** 保存/覆盖一个自定义 AI 应用（同一 webappId 覆盖更新）。 */
+  upsertCustomRhApp: (app: RunningHubApp) => void;
+  removeCustomRhApp: (appId: string) => void;
+  /** 把一段提示词存成用户模版，返回落地后的模版（名字为空时自动编号）。 */
+  savePromptTemplate: (name: string, content: string) => PromptTemplate | null;
+  deletePromptTemplate: (id: string) => void;
+  /** 点亮/取消收藏。收藏的应用在图库里置顶。 */
+  toggleFavoriteRhApp: (appId: string) => void;
   setCinematicAiSelection: (selection: CinematicAiSelection) => void;
   setTextNodeAiSelection: (selection: CinematicAiSelection) => void;
   setGrsaiNanoBananaProModel: (model: string) => void;
@@ -1013,6 +1047,9 @@ export const useSettingsStore = create<SettingsState>()(
       customApis: [],
       voiceProfiles: [],
       sunoPersonas: [],
+      customRhApps: [],
+      promptTemplates: [],
+      favoriteRhAppIds: [],
       systemVoicePreviews: {},
       lastVoiceByModel: {},
       cinematicAiSelection: { provider: '', model: '', reasoningEffort: '' },
@@ -1241,6 +1278,42 @@ export const useSettingsStore = create<SettingsState>()(
       removeSunoPersona: (id) => set((state) => ({
         sunoPersonas: state.sunoPersonas.filter((item) => item.id !== id),
       })),
+      upsertCustomRhApp: (app) => set((state) => ({
+        // 新的排前面：刚导入的那个应该一眼看到。上限 60 个，防止误粘把 storage 撑爆。
+        customRhApps: [app, ...state.customRhApps.filter((item) => item.id !== app.id)].slice(0, 60),
+      })),
+      removeCustomRhApp: (appId) => set((state) => ({
+        customRhApps: state.customRhApps.filter((item) => item.id !== appId),
+        // 应用都没了，收藏里的那条也跟着清 —— 否则重新导入同名应用会被「幽灵收藏」顶上来。
+        favoriteRhAppIds: state.favoriteRhAppIds.filter((item) => item !== appId),
+      })),
+      savePromptTemplate: (name, content) => {
+        const trimmed = content.trim();
+        if (!trimmed) return null;
+        const entry: PromptTemplate = {
+          id: `prompt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: resolvePromptTemplateName(name, mergePromptTemplates(get().promptTemplates)),
+          content: trimmed,
+          createdAt: Date.now(),
+        };
+        // 新的排前面：刚保存的那条应该一眼看到。上限 50 条，防止长提示词把 storage 撑爆。
+        set((state) => ({ promptTemplates: [entry, ...state.promptTemplates].slice(0, 50) }));
+        return entry;
+      },
+      deletePromptTemplate: (id) => set((state) => ({
+        promptTemplates: state.promptTemplates.filter((item) => item.id !== id),
+      })),
+      toggleFavoriteRhApp: (appId) => set((state) => {
+        const id = appId.trim();
+        if (!id) return state;
+        const exists = state.favoriteRhAppIds.includes(id);
+        return {
+          favoriteRhAppIds: exists
+            ? state.favoriteRhAppIds.filter((item) => item !== id)
+            : // 新的排前面：刚收藏的紧跟着置顶区顶部，符合「我就是在找它」的预期。
+              [id, ...state.favoriteRhAppIds],
+        };
+      }),
       saveSystemVoicePreview: (voiceId, audio) => {
         const key = voiceId.trim();
         const source = audio.trim();
@@ -1408,6 +1481,7 @@ export const useSettingsStore = create<SettingsState>()(
           voiceProfiles?: unknown;
           systemVoicePreviews?: unknown;
           lastVoiceByModel?: unknown;
+          favoriteRhAppIds?: unknown;
         };
 
         const migratedApiKeys = normalizeApiKeys(state.apiKeys);
@@ -1453,7 +1527,10 @@ export const useSettingsStore = create<SettingsState>()(
               state.priceDisplayCurrencyMode
             ),
             usdToCnyRate: normalizeUsdToCnyRate(state.usdToCnyRate),
-            preferDiscountedPrice: state.preferDiscountedPrice ?? false,
+            favoriteRhAppIds: Array.isArray(state.favoriteRhAppIds)
+            ? state.favoriteRhAppIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+            : [],
+          preferDiscountedPrice: state.preferDiscountedPrice ?? false,
             grsaiCreditTierId: normalizeGrsaiCreditTierId(state.grsaiCreditTierId),
           };
         }

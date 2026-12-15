@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::RwLock;
 use tracing::info;
 use uuid::Uuid;
@@ -22,6 +24,7 @@ use crate::ai::{
 };
 
 static REGISTRY: std::sync::OnceLock<ProviderRegistry> = std::sync::OnceLock::new();
+static ACTIVE_HYPIT_PROVIDER_JOBS: std::sync::OnceLock<Arc<RwLock<HashSet<String>>>> = std::sync::OnceLock::new();
 static ACTIVE_NON_RESUMABLE_JOB_IDS: std::sync::OnceLock<Arc<RwLock<HashSet<String>>>> =
     std::sync::OnceLock::new();
 
@@ -52,6 +55,26 @@ fn get_registry() -> &'static ProviderRegistry {
         }
         registry
     })
+}
+
+pub fn hypit_custom_api(app: &AppHandle, provider: &str, model: &str) -> Result<(String,String,String),String> {
+ let raw=crate::database::get_setting(&database::open(app)?,"settings-storage")?.ok_or("LenTalk settings unavailable")?;
+ let root:Value=serde_json::from_str(&raw).map_err(|_|"LenTalk settings invalid")?;let state=root.get("state").unwrap_or(&root);let id=provider.strip_prefix("custom:").unwrap_or(provider);
+ if id.is_empty()||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.')){return Err("Invalid API provider id".into());}
+ let api=state.get("customApis").and_then(Value::as_array).and_then(|xs|xs.iter().find(|x|x.get("id").and_then(Value::as_str)==Some(id))).ok_or("LenTalk API is not configured")?;
+ let base=api.get("baseUrl").and_then(Value::as_str).filter(|v|!v.trim().is_empty()).ok_or("API base URL is missing")?;
+ let model_name=model.strip_prefix(&format!("custom:{id}/")).or_else(||model.strip_prefix(&format!("{id}/"))).ok_or("The selected model does not belong to this API")?;
+ let models=api.get("videoModels").and_then(Value::as_array).or_else(||api.get("models").and_then(Value::as_array)).ok_or("API has no model list")?;
+ if !models.iter().filter_map(Value::as_str).any(|candidate| candidate == model_name) { return Err("The selected video model is no longer configured".into()); }
+ let key=state.get("apiKeys").and_then(|v|v.get(format!("custom:{id}"))).and_then(Value::as_str).filter(|v|!v.trim().is_empty()).ok_or("API key is not configured")?;
+ let capabilities=api.get("capabilities").unwrap_or(&Value::Null);
+ let transport=capabilities.get("videoTransports").and_then(|v|v.get(model_name)).and_then(Value::as_str)
+   .or_else(||capabilities.get("videoTransport").and_then(Value::as_str)).unwrap_or("openai-video");
+ Ok((base.to_owned(),key.to_owned(),transport.to_owned()))
+}
+
+fn hypit_job_id(operation: &str) -> String {
+    let mut hasher=DefaultHasher::new(); operation.hash(&mut hasher); format!("hypit-{:016x}",hasher.finish())
 }
 
 fn active_non_resumable_job_ids() -> &'static Arc<RwLock<HashSet<String>>> {
@@ -429,6 +452,15 @@ pub async fn set_api_key(provider: String, api_key: String) -> Result<(), String
         .set_api_key(api_key)
         .await
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn set_hypit_provider_api_key(provider_id: String, api_key: String) -> Result<(), String> {
+    let id=provider_id.strip_prefix("custom:").ok_or("Hypit API bridge requires a custom provider id")?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-'|b'.')) { return Err("Invalid API provider id".into()); }
+    let registry=get_registry();
+    let provider=registry.get_provider("openai-compatible").ok_or("OpenAI compatible provider unavailable")?;
+    provider.set_api_key_for(&format!("custom:{id}"),api_key).await.map_err(|e|e.to_string())
 }
 
 /// 仅验证自定义平台 Base URL 是否可达(不需要 API Key)
@@ -1028,9 +1060,12 @@ pub async fn submit_generate_image_job(
 /// 将通用 OpenAI 兼容视频请求交给 Tauri 后端执行。命令立即返回本地任务 ID，
 /// 结果由 get_generate_video_job 查询；这样画布切换、节点卸载不会取消平台任务。
 #[tauri::command]
-pub async fn submit_generate_video_job(
+async fn submit_generate_video_job_inner(
     app: AppHandle,
     request: GenerateVideoRequestDto,
+    build_job: bool,
+    allowed_video_transport: Option<String>,
+    stable_operation_id: Option<String>,
 ) -> Result<String, String> {
     if !request.model.starts_with("custom:") {
         return Err("视频生成仅支持自定义平台(custom:*)模型".to_string());
@@ -1039,7 +1074,17 @@ pub async fn submit_generate_video_job(
         .get_provider("openai-compatible")
         .cloned()
         .ok_or_else(|| "OpenAI compatible provider not found".to_string())?;
-    let job_id = Uuid::new_v4().to_string();
+    let job_id = stable_operation_id.as_deref().map(hypit_job_id).unwrap_or_else(||Uuid::new_v4().to_string());
+    if get_generation_job(&app,&job_id)?.is_some() {
+        if !build_job { return Err("Video generation request ID already exists".into()); }
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(60*60);
+        loop { let state=get_generation_job_status(app.clone(),job_id.clone(),true).await?; match state.status.as_str() {
+          "succeeded"=>return state.result.ok_or_else(||"Video task completed without an output URL".into()),
+          "failed"|"canceled"=>return Err(state.error.unwrap_or_else(||"Video generation failed".into())),
+          _ if tokio::time::Instant::now()>=deadline=>return Err("Hypit video request remains active; its original task can still be queried".into()),
+          _=>tokio::time::sleep(Duration::from_secs(2)).await,
+        }}
+    }
     insert_generation_job(&app, &job_id, VIDEO_JOB_PROVIDER_ID, "running", false, None, None, None, None)?;
     active_non_resumable_job_ids().write().await.insert(job_id.clone());
 
@@ -1052,7 +1097,12 @@ pub async fn submit_generate_video_job(
         image_mode: request.image_mode,
         reference_images: request.reference_images,
         reference_audio: request.reference_audio,
-        extra_params: request.extra_params,
+        extra_params: request.extra_params.map(|mut params| {
+            if let Some(transport) = allowed_video_transport {
+                params.insert("video_transport".into(), serde_json::json!(transport));
+            }
+            params
+        }),
     };
     let app_handle = app.clone();
     let spawned_job_id = job_id.clone();
@@ -1195,7 +1245,224 @@ pub async fn submit_generate_video_job(
         video_job_cancel_senders().write().await.remove(&spawned_job_id);
         active_non_resumable_job_ids().write().await.remove(&spawned_job_id);
     });
+    if build_job {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60 * 60);
+        loop {
+            let status = get_generation_job_status(app.clone(), job_id.clone(), true).await?;
+            match status.status.as_str() {
+                "succeeded" => return status.result.ok_or_else(|| "视频任务没有产物地址".into()),
+                "failed" | "canceled" => return Err(status.error.unwrap_or_else(|| "视频生成失败".into())),
+                _ if tokio::time::Instant::now() >= deadline => return Err("Hypit 视频任务等待超时，原任务仍可继续查询".into()),
+                _ => tokio::time::sleep(Duration::from_secs(2)).await,
+            }
+        }
+    }
     Ok(job_id)
+}
+
+#[tauri::command]
+pub async fn submit_generate_video_job(app: AppHandle, request: GenerateVideoRequestDto) -> Result<String, String> {
+    submit_generate_video_job_inner(app, request, false, None, None).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HypitVideoBuildRequest {
+    pub operation_id: String,
+    pub provider_id: String,
+    pub model: String,
+    pub transport: Option<String>,
+    pub executable: Option<String>,
+    pub project_id: Option<String>,
+    pub duration: u32,
+    pub aspect_ratio: String,
+    pub resolution: Option<String>,
+    pub prompt: String,
+    pub image_mode: Option<String>,
+    pub media: Vec<HypitVideoBuildMedia>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HypitVideoBuildMedia { pub role:String,pub media_type:String,pub file_name:Option<String>,pub base64:String,pub person_reference:Option<bool> }
+
+fn materialize_hypit_video_media(
+    app: &AppHandle,
+    operation_id: &str,
+    media: &[HypitVideoBuildMedia],
+) -> Result<(HashMap<String, Vec<String>>, std::path::PathBuf), String> {
+    let root = app.path().app_data_dir().map_err(|e| e.to_string())?
+        .join("hypit-provider-media").join(hypit_job_id(operation_id));
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut references = HashMap::<String, Vec<String>>::new();
+    for item in media {
+        if !matches!(item.role.as_str(), "video" | "image" | "audio") { return Err("Invalid Hypit media role".into()); }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&item.base64).map_err(|_| "Invalid media bytes from Hypit")?;
+        if bytes.is_empty() || bytes.len() > 512 * 1024 * 1024 { return Err("Hypit reference media exceeds the allowed size".into()); }
+        let supplied = item.file_name.as_deref().and_then(|name| std::path::Path::new(name).extension())
+            .and_then(|extension| extension.to_str()).filter(|extension| !extension.is_empty() && extension.len() <= 12 && extension.bytes().all(|b| b.is_ascii_alphanumeric()));
+        let fallback = match item.role.as_str() { "video" => "mp4", "audio" => "wav", _ => "jpg" };
+        let path = root.join(format!("{}.{}", Uuid::new_v4(), supplied.unwrap_or(fallback)));
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        references.entry(item.role.clone()).or_default().push(path.to_string_lossy().to_string());
+    }
+    Ok((references, root))
+}
+
+#[tauri::command]
+pub async fn hypit_build_generate_video(app: AppHandle, request: HypitVideoBuildRequest) -> Result<String, String> {
+    let custom = request.provider_id.strip_prefix("custom:").ok_or("Hypit video bridge accepts configured custom APIs only")?;
+    if custom.is_empty() || !custom.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'_'|b'-'|b'.')) {
+        return Err("Invalid configured video provider id".into());
+    }
+    if request.duration < 4 || request.duration > 45 { return Err("Video duration is outside supported bounds".into()); }
+    if request.prompt.trim().is_empty() || !request.media.iter().any(|m|m.role=="video") { return Err("Prompt and source video are required".into()); }
+    if request.operation_id.is_empty() || request.operation_id.len() > 180 || !request.operation_id.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-' || b==b'_') { return Err("Invalid Hypit Operation id".into()); }
+    let (base_url, api_key, saved_transport) = hypit_custom_api(&app, &request.provider_id, &request.model)?;
+    let transport=request.transport.as_deref().unwrap_or(&saved_transport);
+    if transport != saved_transport { return Err("The Hypit endpoint protocol differs from the saved LenTalk API settings".into()); }
+    if !crate::ai::providers::video_protocols::is_backend_transport(transport) && transport != "openai-video" {
+        return Err("This LenTalk API protocol is not available to the Hypit Runtime adapter".into());
+    }
+    let registry=get_registry();
+    let provider=registry.get_provider("openai-compatible").ok_or("OpenAI compatible provider unavailable")?;
+    provider.set_api_key_for(&request.provider_id,api_key).await.map_err(|e|e.to_string())?;
+    let (refs, _media_root) = materialize_hypit_video_media(&app, &request.operation_id, &request.media)?;
+    let mut extra_params = HashMap::new();
+    extra_params.insert("provider_base_url".into(), serde_json::json!(base_url));
+    extra_params.insert("request_mode".into(), serde_json::json!("async"));
+    extra_params.insert("reference_videos".into(),serde_json::json!(refs.get("video").cloned().unwrap_or_default()));
+    extra_params.insert("video_transport".into(),serde_json::json!(transport));
+    let _ = api_key;
+    let dto = GenerateVideoRequestDto {
+        prompt: request.prompt,
+        model: request.model.clone(),
+        duration: request.duration,
+        aspect_ratio: request.aspect_ratio,
+        video_resolution: request.resolution,
+        image_mode: Some("reference".into()),
+        reference_images: refs.get("image").cloned(),
+        reference_audio: refs.get("audio").cloned(),
+        extra_params: Some(extra_params),
+    };
+    submit_generate_video_job_inner(app,dto,false,Some(transport.to_owned()),Some(request.operation_id)).await
+}
+
+pub async fn hypit_provider_submit(app: AppHandle, request: HypitVideoBuildRequest) -> Result<Value, String> {
+    if request.provider_id.starts_with("custom:") {
+        let job_id=hypit_build_generate_video(app,request).await?;
+        return Ok(serde_json::json!({"jobId":job_id,"status":"running"}));
+    }
+    if !matches!(request.provider_id.as_str(), "jimeng-cli" | "jimeng-canvas") {
+        return Err("Unsupported LenTalk video model provider".into());
+    }
+    if request.duration < 4 || request.duration > 45 || request.prompt.trim().is_empty() {
+        return Err("Hypit video request has invalid prompt or duration".into());
+    }
+    if !request.media.iter().any(|media| media.role == "video") {
+        return Err("Hypit video request requires a source excerpt".into());
+    }
+    let job_id=hypit_job_id(&request.operation_id);
+    let app_data=app.path().app_data_dir().map_err(|e|e.to_string())?;
+    let task_dir=app_data.join("hypit-provider-jobs");
+    std::fs::create_dir_all(&task_dir).map_err(|e|e.to_string())?;
+    let task_path=task_dir.join(format!("{job_id}.json"));
+    if let Ok(raw)=std::fs::read(&task_path) {
+        let mut record:HypitLocalProviderTask=serde_json::from_slice(&raw).map_err(|_|"Existing Hypit provider task record is corrupt; do not resubmit".to_string())?;
+        if record.status=="running" && !active_hypit_provider_jobs().read().await.contains(&job_id) {
+            record.status="failed".into();
+            record.error=Some("The application restarted while this local provider request was active. Check the provider task before submitting a new Build.".into());
+            write_hypit_local_task(&task_path,&record)?;
+        }
+        return Ok(serde_json::json!({"jobId":job_id,"status":record.status,"resultPath":record.result_path,"error":record.error}));
+    }
+    let record=HypitLocalProviderTask{job_id:job_id.clone(),status:"running".into(),result_path:None,error:None};
+    write_hypit_local_task(&task_path,&record)?;
+    active_hypit_provider_jobs().write().await.insert(job_id.clone());
+    let app_for_job=app.clone();
+    let task_path_for_job=task_path.clone();
+    let id_for_job=job_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let result=generate_hypit_cli_video(app_for_job.clone(),request).await;
+        let mut record=HypitLocalProviderTask{job_id:id_for_job.clone(),status:String::new(),result_path:None,error:None};
+        match result {
+            Ok(path)=>{record.status="succeeded".into();record.result_path=Some(path);},
+            Err(error)=>{record.status="failed".into();record.error=Some(error);},
+        }
+        let _=write_hypit_local_task(&task_path_for_job,&record);
+        active_hypit_provider_jobs().write().await.remove(&id_for_job);
+    });
+    Ok(serde_json::json!({"jobId":job_id,"status":"running"}))
+}
+
+pub async fn hypit_provider_status(app: AppHandle, job_id: String) -> Result<Value, String> {
+    if job_id.is_empty() || job_id.len()>180 || !job_id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_') {
+        return Err("Invalid Hypit provider task identifier".into());
+    }
+    let local_path=app.path().app_data_dir().map_err(|e|e.to_string())?.join("hypit-provider-jobs").join(format!("{job_id}.json"));
+    if let Ok(raw)=std::fs::read(&local_path) {
+        let mut record:HypitLocalProviderTask=serde_json::from_slice(&raw).map_err(|_|"Hypit local provider task record is corrupt".to_string())?;
+        if record.status=="running" && !active_hypit_provider_jobs().read().await.contains(&job_id) {
+            record.status="failed".into();
+            record.error=Some("The application restarted before this local provider task returned. Check the provider task before creating another Build.".into());
+            write_hypit_local_task(&local_path,&record)?;
+        }
+        return Ok(serde_json::json!({"jobId":record.job_id,"status":record.status,"resultPath":record.result_path,"error":record.error}));
+    }
+    let status=get_generate_video_job(app.clone(),job_id.clone()).await?;
+    if matches!(status.status.as_str(),"succeeded"|"failed"|"canceled"|"cancelled") {
+        if let Ok(root)=app.path().app_data_dir() { let _=std::fs::remove_dir_all(root.join("hypit-provider-media").join(&job_id)); }
+    }
+    Ok(serde_json::json!({"jobId":status.job_id,"status":status.status,"result":status.result,"error":status.error}))
+}
+
+#[derive(Debug,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+struct HypitLocalProviderTask { job_id:String,status:String,result_path:Option<String>,error:Option<String> }
+
+fn active_hypit_provider_jobs()->&'static Arc<RwLock<HashSet<String>>>{
+    ACTIVE_HYPIT_PROVIDER_JOBS.get_or_init(||Arc::new(RwLock::new(HashSet::new())))
+}
+
+fn write_hypit_local_task(path:&std::path::Path,task:&HypitLocalProviderTask)->Result<(),String>{
+    use std::io::Write;
+    let temporary=path.with_extension(format!("{}.tmp",Uuid::new_v4()));
+    let mut file=std::fs::File::create(&temporary).map_err(|e|e.to_string())?;
+    file.write_all(&serde_json::to_vec(task).map_err(|e|e.to_string())?).and_then(|_|file.sync_all()).map_err(|e|e.to_string())?;
+    std::fs::rename(temporary,path).map_err(|e|e.to_string())
+}
+
+async fn generate_hypit_cli_video(app:AppHandle,request:HypitVideoBuildRequest)->Result<String,String>{
+    let (references,media_root)=materialize_hypit_video_media(&app,&request.operation_id,&request.media)?;
+    let source_videos=references.get("video").cloned();
+    let images=references.get("image").cloned();
+    let audio=references.get("audio").cloned();
+    let client_job_id=Some(hypit_job_id(&request.operation_id));
+    let result=match request.provider_id.as_str(){
+      "jimeng-cli"=>{
+        let raw=crate::database::get_setting(&database::open(&app)?,"settings-storage")?.ok_or("LenTalk settings unavailable")?;
+        let root:Value=serde_json::from_str(&raw).map_err(|_|"LenTalk settings invalid")?;
+        let state=root.get("state").unwrap_or(&root);
+        let executable=request.executable.clone().filter(|v|!v.trim().is_empty())
+          .or_else(||state.pointer("/jimengCli/executable").and_then(Value::as_str).map(str::to_owned)).ok_or("即梦 CLI 未配置")?;
+        let model=request.model.strip_prefix("jimeng-cli/").unwrap_or(&request.model).to_owned();
+        crate::commands::jimeng_cli::generate_jimeng_cli_video(app.clone(),crate::commands::jimeng_cli::GenerateJimengCliVideoRequest{
+          client_job_id,executable,prompt:request.prompt,model_version:model,duration:request.duration,aspect_ratio:request.aspect_ratio,
+          video_resolution:request.resolution,image_mode:Some("reference".into()),reference_images:images,reference_videos:source_videos,reference_audio:audio,
+        }).await
+      },
+      "jimeng-canvas"=>{
+        let executable=request.executable.clone().filter(|v|!v.trim().is_empty()).unwrap_or_else(||"dreamina-canvas".into());
+        let model=request.model.strip_prefix("jimeng-canvas/").unwrap_or(&request.model).to_owned();
+        crate::commands::jimeng_cli::generate_jimeng_canvas_video(app.clone(),crate::commands::jimeng_cli::GenerateJimengCanvasVideoRequest{
+          executable,prompt:request.prompt,model,mode:"m2v".into(),duration:request.duration,aspect_ratio:request.aspect_ratio,
+          resolution:request.resolution.unwrap_or_else(||"720p".into()),reference_images:images,reference_videos:source_videos,reference_audio:audio,
+          project_id:request.project_id,client_job_id,
+        }).await
+      },
+      _=>Err("Unsupported LenTalk video model provider".into()),
+    };
+    let _=std::fs::remove_dir_all(media_root);
+    result
 }
 
 #[tauri::command]

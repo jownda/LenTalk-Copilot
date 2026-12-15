@@ -108,10 +108,40 @@ file=@xxx.mp4
 | 完美视频去水印 | 2127231189953110017 | 71=video（视频）· 70=text（描述词） | video |
 | 声音克隆 indexTTS2.5 | 2126515216996458498 | 77=audio（参考音色）· 123=prompt（台词）· 111=language | audio |
 | 数字人口播演绎 | 2127265799999152130 | 171=audio · 137=image · 177=start_time/end_time · 115=aspect_ratio/megapixels · 138=value（提示词）· 124=steps | video |
+| Omnivoice-tts 声音克隆 | 2107042606944448513 | 13=audio（参考音频）· 36=text（台词） | audio |
+| 人声分离·去背景音 | 2129152893923192834 | 6=audio（上传音频）· 15=start_time/end_time（裁剪区间） | audio |
+| 视频动作迁移 | 2129878289505415170 | 200=image · 591=video · 386=value（时长）· 515=aspect_ratio/megapixels | video |
+| 视频超分放大（RelayVSR） | 2127326143073312769 | 148=file（上传视频）· 155=value（4 倍开关 "true"/"false"） | video |
+| 图片一键放大 4 倍 | 2126870372569149442 | 4=image（上传图片）；4× 写死在工作流里 | image |
+| Topaz Video AI 高清放大 | 2126174623397138433 | 2=file（源视频）· 4/5=value（宽/高）· 6=增强强度/模型/输入质量（同节点三字段） | video |
+| 图片一键放大 4 倍 | 2126870372569149442 | 4=image（上传图片）；4× 写死在工作流里 | image |
+| Topaz Video AI 高清放大 | 2126174623397138433 | 2=file（源视频）· 4/5=value（宽/高）· 6=增强强度/模型/输入质量（同节点三字段） | video |
+| 数字人唱歌说话 | 2126860198320103425 | 1=image（角色）· 2=audio（音频）· 3=aspect_ratio/megapixels · 9=value（提示词） | video |
+| 人像精修放大 | 2128670247568896002 | 642=image · 641=text · 755/748/737=value（三个不同节点的同名字段）· 745=string | image |
 
 > 2026-12-02：目录里原先还挂着「更换视频人物 / 高清视频放大 / 声音克隆·多音字版」，
 > 那三个的节点映射没有平台侧确认（用的是代码里的旧常量），已按要求移除 ——
 > **只保留详情页给过明确 `nodeId + fieldName` 的应用**，避免摆出点了必失败的卡。
+>
+> 素材字段名也不统一（超分应用的视频叫 `file`，不是 `video`；数字人的是 `image`/`video`），
+> 一律照抄 curl，别按 kind 推断。
+>
+> 长提示词（数字人口播 1400 字、数字人唱歌 2500 字）单独放在 `apps/appPrompts.ts`，
+> 不要塞回目录文件 —— 那会把真正要维护的节点映射淹没。
+>
+> 三个声音克隆应用的台词字段名各不相同（indexTTS `prompt` / Omnivoice `text`），
+> 表单字段名必须照抄 curl，不能按「另一个应用是这么写的」推断。
+>
+> 人声分离只收 **MP3 / WAV 且 ≤ 20MB**，超出就上传失败（报错发生在平台内部，
+> 对用户没有意义）—— 这条限制写在输入项的 `hint` 里挡住。
+>
+> 「Topaz Video AI 高清放大」是**视频节点功能条里「超分」的唯一入口**（原来的「知鸟视频超分」
+> 已按要求下线）。它的 6 号节点挂三个字段：增强强度 / 模型 / 输入质量 —— 组装 `nodeInfoList`
+> 时同样不能按 nodeId 去重。模型是枚举，只回传 `fieldValue`，`fieldData` 是给界面看的候选表。
+>
+> 「Topaz Video AI 高清放大」是**视频节点功能条里「超分」的唯一入口**（原来的「知鸟视频超分」
+> 已按要求下线）。它的 6 号节点挂三个字段：增强强度 / 模型 / 输入质量 —— 组装 `nodeInfoList`
+> 时同样不能按 nodeId 去重。模型是枚举，只回传 `fieldValue`，`fieldData` 是给界面看的候选表。
 >
 > 数字人口播的 curl 里有两处**同一节点挂两个字段**（177 的 `start_time`/`end_time`、
 > 115 的 `aspect_ratio`/`megapixels`）—— 组装 `nodeInfoList` 时不能按 nodeId 去重，
@@ -149,3 +179,33 @@ file=@xxx.mp4
   所以节点在提交前逐项检查必填。
 - **instanceType 固定 `default`**（24G 显存）：plus / ultra 需要额外计费口径，
   有具体需求再放出来。
+
+
+## 运行渠道与账户检查
+
+「立即运行」先校验渠道、API Key 与必填参数。账户是否具备本次调用的扣费资格，
+由平台的 AI 应用提交接口判断；不再用余额展示接口拦截运行。
+
+| 情况 | 判定方式 | 表现 |
+|---|---|---|
+| 没接入 / 没填 Key（等价于「未登录」） | 没有 RunningHub 渠道，或 `custom:<id>` 的 Key 为空 | 弹「先注册 / 登录 RunningHub」，给注册链接 + 「去填写 API Key」 |
+| 认证或积分不足 | AI 应用提交/查询接口返回的实际错误 | 展示平台错误及对应任务信息 |
+| 展示余额为 0 或查询失败 | `accountStatus` 只供设置页展示 | 不影响 AI 应用提交 |
+
+工程记录的渠道 ID 在本机仍存在时保留该选择；换电脑后原 ID 不存在时，优先使用
+本机已填写 API Key 的 RunningHub 渠道。应用详情显示渠道选择器，可核对国内/国际站
+并主动切换，避免依赖渠道列表顺序。
+
+图片产物使用 `exportImageNode`，写入 `imageUrl`、预览图与实际比例；音视频使用
+媒体节点的 `sourcePath`。读取旧工程时，把带 `mediaType: image` 的 AI 应用媒体结果
+迁移为图片结果，保持节点 ID、文件路径与连线。按期望媒体类型严格选择平台产物，
+不会再把未匹配的第一个音频文件返回给图片应用。
+
+链接带邀请码，两个站各一份（`src/features/settings/runningHubInviteLinks.ts`，
+设置页「推荐平台」卡片复用同一组常量）：
+
+- 国内 `https://www.runninghub.cn?inviteCode=0cthsuca`
+- 国际 `https://www.runninghub.ai?inviteCode=gg6f774v`
+
+> 余额展示不能代替调用资格检查：积分、钱包、Key 类型以及应用内部模型的计费条件
+> 可能不同；某个字段为 0 不足以证明这次调用会失败，最终以平台提交/查询结果为准。

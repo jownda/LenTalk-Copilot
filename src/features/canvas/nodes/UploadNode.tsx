@@ -442,7 +442,7 @@ export const UploadNode = memo(({ id, data, selected, width, height }: UploadNod
         type="source"
         id="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       {/* 上传节点（菜单里的「上传图片」）以前没有缩放把手，用户拖不动大小。
           边界与等比修正都走 store 的 `upload` 配置，拖边框只会等比缩放。 */}

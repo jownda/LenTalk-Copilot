@@ -58,6 +58,31 @@ function makeNode(
 describe('canvasStore.syncMediaNodeMediaSize: 边框跟着画面走', () => {
   beforeEach(resetStore);
 
+  it('载入旧 AI 应用图片结果时恢复图片节点及其连线，撤销重做仍保留结果', () => {
+    const nodes: CanvasNode[] = [
+      { id: 'app', type: CANVAS_NODE_TYPES.runningHubWorkflow, position: { x: 0, y: 0 }, data: {} },
+      {
+        id: 'result', type: CANVAS_NODE_TYPES.audio, position: { x: 400, y: 0 },
+        data: {
+          sourcePath: 'D:/assets/result.png', mediaType: 'image', aspectRatio: '1:1',
+          generationModel: 'custom:cn/runninghub-app', generationResultProtected: true,
+        },
+      },
+    ];
+    useCanvasStore.getState().setCanvasData(nodes, [
+      { id: 'app-result', source: 'app', target: 'result' },
+    ]);
+    expect(nodeOf('result').type).toBe(CANVAS_NODE_TYPES.exportImage);
+    expect(nodeOf('result').data.imageUrl).toBe('D:/assets/result.png');
+    expect(useCanvasStore.getState().edges).toHaveLength(1);
+    const textId = useCanvasStore.getState().addNode(CANVAS_NODE_TYPES.textAnnotation, { x: 0, y: 300 });
+    expect(useCanvasStore.getState().undo()).toBe(true);
+    expect(nodeOf('result').data.imageUrl).toBe('D:/assets/result.png');
+    expect(useCanvasStore.getState().redo()).toBe(true);
+    expect(nodeOf('result').type).toBe(CANVAS_NODE_TYPES.exportImage);
+    expect(nodeOf(textId)).toBeDefined();
+  });
+
   it('画面比例变了, 边框按面积重算成新比例并写回真实比例', () => {
     seedNode(makeNode('result', CANVAS_NODE_TYPES.exportImage, 171, 96, '16:9'));
 

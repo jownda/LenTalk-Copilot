@@ -251,17 +251,19 @@ describe("compileDirectorSequence final export audit", () => {
     expect(output).not.toContain("表演评分：");
     expect(output).toContain("说：“我听见了。”");
     expect(output).toContain("音频：");
-    expect(output).toContain("对白顺序：@林警官 [image1]说“我听见了。”");
-    expect(output).toContain("每句对白结束后保留约 0.5–1 秒环境声尾巴");
+    // 台词只在动作节奏里出现一次；音频段只声明归属，不再复述台词。
+    expect(output).not.toContain("对白顺序");
+    expect(output).toContain("台词归属：所有角色台词只写在动作节奏的对应时间块内");
+    expect(output).toContain("每句台词结束后保留约 0.5–1 秒环境声尾巴");
     expect(output).not.toContain("表演模板：重心压低，先用停顿判断对手，再用缓慢转头逼近。");
     expect(output).toContain("林警官声音：@林警官 [image1]；声音锁：低沉克制，压力下呼吸加重。；声音参考：@audio1。");
     expect(output).toContain("最后一句台词结束后保持沉默，不添加额外对白。");
     expect(output).not.toContain("声音锁（林警官）");
     expect(output).not.toContain("镜头结构化检查器");
     expect(output).not.toContain("AI timing reference.");
-    // 活动引用、动作基线、动作时间块、对白顺序和角色声音段都复用同一 @ 引用；
-    // 首帧段已按设计从最终导出移除，不再贡献引用；不得出现裸名。
-    expect((output.match(/@林警官/g) ?? [])).toHaveLength(5);
+    // 活动引用、动作时间块、表演和角色声音段复用同一 @ 引用；
+    // 首帧段已按设计从最终导出移除，对白顺序行已并入动作节奏，不再贡献引用。
+    expect((output.match(/@林警官/g) ?? [])).toHaveLength(4);
   });
 
   it("身份锚不会重复完整描述中已有的服装或发型", () => {
@@ -946,7 +948,7 @@ describe("compileDirectorSequence final export audit", () => {
     expect(execution).toContain("声音：鞋底摩擦地面");
   });
 
-  it("音频层从声音锁生成角色声音段，并支持非语言人声", () => {
+  it("音频层从声音锁生成角色声音段，非语言人声只写在动作节奏", () => {
     const actor: Asset = {
       id: "actor-voice", kind: "character", name: "阿俊", referenceTag: "char_voice_ajun_v1",
       description: "adult man", descriptionZh: "成年男性", referencePaths: [], lockLevel: "none", tags: [], voiceClip: "voice.mp3",
@@ -960,7 +962,9 @@ describe("compileDirectorSequence final export audit", () => {
     const output = compileDirectorSequence({ ...makeProject(scene), assets: [actor] }, scene, { locale: "zh" });
 
     expect(output).toContain("阿俊声音：@char_voice_ajun_v1；声音锁：低男中音，音色温厚偏暗。；声音参考：@audio1。");
-    expect(output).toContain("非语言人声：沉重疲惫的叹息");
+    expect(output).toContain("声音：沉重疲惫的叹息");
+    // 人声事件不再以「非语言人声」在音频段复述；音频段只保留声音身份。
+    expect(output).not.toContain("非语言人声");
     const references = output.split("活动引用：")[1]?.split("\n\n")[0] ?? "";
     expect(references).not.toContain("声音锁");
     expect(references).not.toContain("@audio1");
@@ -983,5 +987,24 @@ describe("compileDirectorSequence final export audit", () => {
     const output = compileDirectorSequence({ ...makeProject(scene), assets: [actor, voice] }, scene, { locale: "zh" });
 
     expect(output).toContain("声音参考：@藏医低沉男声 [audio1]。");
+  });
+
+  it("说话角色漏填参与者时，台词仍写进动作节奏且只出现一次", () => {
+    const lead: Asset = { id: "actor-lead", kind: "character", name: "林警官", description: "", descriptionZh: "", referencePaths: [], lockLevel: "none", tags: [] };
+    const offscreen: Asset = { id: "actor-off", kind: "character", name: "阿俊", description: "", descriptionZh: "", referencePaths: [], lockLevel: "none", tags: [] };
+    const scene = makeScene({ shots: [{
+      ...makeScene().shots[0],
+      participants: [{ characterId: lead.id, role: "primary" }],
+      beats: [
+        { id: "beat-1", order: 1, verb: "speak", actorId: lead.id, actionText: "抬眼" },
+        { id: "beat-2", order: 2, verb: "speak", actorId: offscreen.id, dialogue: "我听见了。" },
+      ],
+    }] });
+    const output = compileDirectorSequence({ ...makeProject(scene), assets: [lead, offscreen] }, scene, { locale: "zh" });
+
+    // 音频段不再承载台词，动作节奏必须兜住这句对白，否则它会彻底消失。
+    expect(output).toContain("说：“我听见了。”");
+    expect((output.match(/我听见了。/g) ?? [])).toHaveLength(1);
+    expect(output).not.toContain("对白顺序");
   });
 });

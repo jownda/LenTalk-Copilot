@@ -1,4 +1,5 @@
 import type { NodeTypes } from '@xyflow/react';
+import { HypitStudioNode } from './HypitStudioNode';
 
 import { AudioGenNode } from './AudioGenNode';
 import { AudioNode } from './AudioNode';
@@ -20,6 +21,7 @@ import { UploadNode } from './UploadNode';
 import { VideoGenNode } from './VideoGenNode';
 
 export const nodeTypes: NodeTypes = {
+  hypitStudioNode: HypitStudioNode,
   audioGenNode: AudioGenNode,
   audioNode: AudioNode,
   motionControlNode: MotionControlNode,

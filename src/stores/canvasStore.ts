@@ -37,6 +37,7 @@ import {
   nodeHasTargetHandle,
 } from '@/features/canvas/domain/nodeRegistry';
 import { EXPORT_RESULT_DISPLAY_NAME } from '@/features/canvas/domain/nodeDisplay';
+import { migrateRunningHubImageResult } from '@/features/canvas/domain/runningHubAppResult';
 import { nodeCatalog } from '@/features/canvas/application/nodeCatalog';
 import { canvasNodeFactory } from '@/features/canvas/application/canvasServices';
 import { findDownstreamPlacement } from '@/features/canvas/application/downstreamPlacement';
@@ -396,7 +397,8 @@ function migrateLegacyAudioGenNodeType(node: CanvasNode): CanvasNodeType {
 
 function normalizeNodes(rawNodes: CanvasNode[]): CanvasNode[] {
   return rawNodes
-    .map((node) => {
+    .map((rawNode) => {
+      const node = migrateRunningHubImageResult(rawNode);
       const resolvedType = migrateLegacyAudioGenNodeType(node);
       if (!Object.values(CANVAS_NODE_TYPES).includes(resolvedType)) {
         return null;

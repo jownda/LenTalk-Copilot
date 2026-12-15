@@ -56,6 +56,23 @@ export interface VideoAudioProbeResult {
   fps?: number | null;
 }
 
+/** 音画分离结果：纯画面视频 + 独立音轨。 */
+export interface AvSplitResult {
+  videoPath: string;
+  audioPath: string;
+  durationSec: number | null;
+  /** 源视频没有音轨时为 false，音轨文件是与画面等长的静音。 */
+  hasAudio: boolean;
+}
+
+/**
+ * 一键音画分离：一次 ffmpeg 同时产出无声音频画面与独立音轨文件。
+ * 源文件可以是本地路径，也可以是公网 URL（Rust 侧交给 ffmpeg 直接读取）。
+ */
+export async function splitAudioVideo(sourcePath: string): Promise<AvSplitResult> {
+  return invoke<AvSplitResult>("split_audio_video", { sourcePath });
+}
+
 /**
  * 探测视频有没有音频流。
  *

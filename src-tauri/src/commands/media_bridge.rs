@@ -17,6 +17,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -55,10 +56,26 @@ const HLS_BODY_LIMIT_BYTES: u64 = 64 * 1024;
 const HLS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 static ACTIVE_PORT: AtomicU16 = AtomicU16::new(0);
+static HYPIT_BUILD_TOKENS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
 
 /// 当前实际监听的端口；0 表示没起来。
 pub fn active_port() -> u16 {
     ACTIVE_PORT.load(Ordering::Relaxed)
+}
+
+pub fn register_hypit_token(token: &str) -> Result<(), String> {
+    if token.len() < 32 || token.len() > 128 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("Invalid local Hypit provider token".into());
+    }
+    let tokens = HYPIT_BUILD_TOKENS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    tokens.lock().map_err(|_| "Hypit provider token registry is unavailable")?.insert(token.to_string());
+    Ok(())
+}
+
+fn is_hypit_token_authorized(headers: &[String]) -> bool {
+    let Some(token) = header_value(headers, "x-lentalk-build-auth") else { return false; };
+    let Some(tokens) = HYPIT_BUILD_TOKENS.get() else { return false; };
+    tokens.lock().map(|tokens| tokens.contains(&token)).unwrap_or(false)
 }
 
 /// 在回环地址上起服务，返回实际选中的端口。失败不阻塞应用启动，由调用方决定是否记日志。
@@ -177,6 +194,18 @@ fn handle_connection(app: &AppHandle, stream: TcpStream) -> Result<(), String> {
     }
 
     let (path, query) = split_target(&target);
+    if path.starts_with("/hypit/status/") && method == "GET" {
+        if !is_hypit_token_authorized(&headers) {
+            return respond_json(&mut writer, 403, &error_body("Hypit provider authorization failed"), cors);
+        }
+        let id = percent_decode(path.trim_start_matches("/hypit/status/"));
+        let app_for_task = app.clone();
+        let result = bridge_json_task(async move {
+            crate::commands::ai::hypit_provider_status(app_for_task, id).await
+        });
+        if result.get("error").is_some() { return respond_json(&mut writer, 400, &result, cors); }
+        return respond_json(&mut writer, 200, &result, cors);
+    }
     match (method.as_str(), path.as_str()) {
         ("GET", "/ping") => respond_json(
             &mut writer,
@@ -262,10 +291,49 @@ fn handle_connection(app: &AppHandle, stream: TcpStream) -> Result<(), String> {
                 }
             }
         }
+        ("POST", "/hypit/submit") => {
+            if !is_hypit_token_authorized(&headers) {
+                return respond_json(&mut writer, 403, &error_body("Hypit provider authorization failed"), cors);
+            }
+            let length = header_value(&headers, "content-length")
+                .and_then(|value| value.trim().parse::<usize>().ok());
+            let Some(length) = length else {
+                return respond_json(&mut writer, 411, &error_body("Missing Content-Length"), cors);
+            };
+            const HYPIT_REQUEST_LIMIT: usize = 512 * 1024 * 1024;
+            if length == 0 || length > HYPIT_REQUEST_LIMIT {
+                return respond_json(&mut writer, 413, &error_body("Hypit request exceeds the allowed size"), cors);
+            }
+            let mut raw = vec![0u8; length];
+            if let Err(error) = reader.read_exact(&mut raw) {
+                return respond_json(&mut writer, 400, &error_body(&format!("Failed to read Hypit request: {error}")), cors);
+            }
+            let request = match serde_json::from_slice::<crate::commands::ai::HypitVideoBuildRequest>(&raw) {
+                Ok(request) => request,
+                Err(error) => return respond_json(&mut writer, 400, &error_body(&format!("Invalid Hypit request: {error}")), cors),
+            };
+            let app_for_task = app.clone();
+            let body = bridge_json_task(async move {
+                crate::commands::ai::hypit_provider_submit(app_for_task, request).await
+            });
+            let status = if body.get("error").is_some() { 400 } else { 200 };
+            respond_json(&mut writer, status, &body, cors)
+        }
         ("GET", _) | ("POST", _) => {
             respond_json(&mut writer, 404, &error_body("未知接口"), cors)
         }
         _ => respond_json(&mut writer, 405, &error_body("不支持的方法"), cors),
+    }
+}
+
+fn bridge_json_task(task: impl std::future::Future<Output = Result<Value, String>> + Send + 'static) -> Value {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    tauri::async_runtime::spawn(async move { let _ = sender.send(task.await); });
+    match receiver.recv_timeout(Duration::from_secs(60)) {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => json!({ "error": error }),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => json!({ "error": "LenTalk provider request timed out" }),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => json!({ "error": "LenTalk provider request was interrupted" }),
     }
 }
 

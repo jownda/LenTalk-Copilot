@@ -1,0 +1,28 @@
+<?svml using="@hypit/markup@1"?>
+<svml>
+  <import as="time" from="@hypit/timeline-author@1"/>
+  <import as="space" from="@hypit/spatial@1"/>
+  <import as="media" from="@hypit/media@1"/>
+  <import as="visual" from="@hypit/visual-track@1"/>
+  <import as="film" from="@hypit/film@1"/>
+  <import as="html" from="@hypit/html-video@1"/>
+  <import as="style" source="./style.svs"/>
+  <time:Clock id="clock" frame-rate="30"/>
+  <time:Timeline id="animation" clock={clock} end="3s"/>
+  <space:Canvas id="canvas" width="640" height="360"/>
+  <space:Extent id="logo-size" width="128" height="128"/>
+  <media:Image id="logo" src="./assets/logo.png"/>
+  <visual:Motion id="reveal">
+    <visual:Pose at="start" scale="0.6" opacity="0" easing="ease-out"/>
+    <visual:Pose at="40%" scale="0.85" opacity="1"/>
+    <visual:Pose at="end" scale="1" opacity="1"/>
+  </visual:Motion>
+  <visual:Track id="picture" timeline={animation.timeline}>
+    <visual:Clip id="logo-clip" image={logo} extent={logo-size} during={animation.window}
+      frame={canvas.bounds} z="10" fit="contain" motion={reveal}/>
+  </visual:Track>
+  <film:Film id="main" canvas={canvas.canvas} timeline={animation.timeline} appearance={style.film.main}>
+    <film:Track source={picture.visual}/>
+  </film:Film>
+  <html:Video id="final" composition={main.composition} timeline={animation.timeline}/>
+</svml>

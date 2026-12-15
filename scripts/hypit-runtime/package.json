@@ -1,0 +1,8 @@
+{
+  "dependencies": {
+    "@hypit/hypit": "^0.3.8",
+    "@hypit/generation": "^0.1.0",
+    "@hypit/seedance": "^0.2.0",
+    "@hypit/len-talk-provider": "file:../../src-tauri/resources/hypit-runtime/lentalk-provider"
+  }
+}

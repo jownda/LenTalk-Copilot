@@ -4,6 +4,7 @@ export interface GenerationDebugContext {
   requestModel?: string;
   requestSize?: string;
   requestAspectRatio?: string;
+  requestDurationSeconds?: number;
   prompt?: string;
   negativePrompt?: string;
   extraParams?: Record<string, unknown>;
@@ -154,6 +155,9 @@ export function buildGenerationErrorReport(
   }
   if (context.requestAspectRatio) {
     sections.push(`- Aspect Ratio: ${context.requestAspectRatio}`);
+  }
+  if (typeof context.requestDurationSeconds === 'number') {
+    sections.push(`- Duration: ${context.requestDurationSeconds} seconds`);
   }
   sections.push(`- Reference Images: ${context.referenceImageCount ?? 0}`);
   if (typeof context.referenceAudioCount === 'number') {

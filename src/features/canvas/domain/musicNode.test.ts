@@ -12,13 +12,16 @@ import { canvasNodeDefinitions, getConnectMenuNodeTypes, getMenuNodeDefinitions 
  * 所以两者都钉在这里。
  */
 describe('AI 音乐节点', () => {
-  it('菜单里紧接在「提示词工作室 → AI 音频」之后', () => {
+  it('菜单里是「提示词工作室 → AI 应用 → AI 音频 → AI 音乐」', () => {
     const order = getMenuNodeDefinitions().map((definition) => definition.type);
     const studioIndex = order.indexOf(CANVAS_NODE_TYPES.cinematicStudio);
 
     expect(studioIndex).toBeGreaterThanOrEqual(0);
-    expect(order[studioIndex + 1]).toBe(CANVAS_NODE_TYPES.audioGen);
-    expect(order[studioIndex + 2]).toBe(CANVAS_NODE_TYPES.musicGen);
+    // AI 应用排在提示词工作室正下方（2026-12 按要求从「动作控制」后面挪过来）。
+    expect(order[studioIndex + 1]).toBe(CANVAS_NODE_TYPES.runningHubWorkflow);
+    // 「AI 音频 → AI 音乐」仍保持相邻 —— 这一步是拆节点时就钉住的。
+    expect(order[studioIndex + 2]).toBe(CANVAS_NODE_TYPES.audioGen);
+    expect(order[studioIndex + 3]).toBe(CANVAS_NODE_TYPES.musicGen);
   });
 
   it('默认数据就是一个音乐节点, 而不是语音节点', () => {

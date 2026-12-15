@@ -863,13 +863,13 @@ export const SeamlessMosaicNode = memo(({ id, data, selected, width, height }: S
           type="target"
           id="target"
           position={Position.Left}
-          className="!h-2 !w-2 !border-surface-dark !bg-accent"
+          className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
         />
         <Handle
           type="source"
           id="source"
           position={Position.Right}
-          className="!h-2 !w-2 !border-surface-dark !bg-accent"
+          className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
         />
         <NodeResizeHandle
           minWidth={NODE_MIN_WIDTH}

@@ -1,6 +1,16 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Handle, Position, useUpdateNodeInternals } from "@xyflow/react";
-import { AudioLines, ChevronDown, LoaderCircle, Music2, Sparkles, Volume2 } from "lucide-react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
+import { Handle, Position, useStore, useUpdateNodeInternals } from "@xyflow/react";
+import { AudioLines, ChevronDown, LoaderCircle, Music2, Play, Sparkles, Volume2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { generateMmxVoiceId } from "@/commands/minimaxVoice";
@@ -33,23 +43,39 @@ import {
 import { recordGenerationOutcome } from "@/features/canvas/application/usageRecording";
 import { useDebouncedNodeTextCommit } from "@/features/canvas/application/useDebouncedNodeTextCommit";
 import {
+  findReferenceTokens,
+  insertReferenceToken,
+  remapAudioReferenceTokens,
+  removeTextRange,
+  resolveReferenceAwareDeleteRange,
+} from "@/features/canvas/application/referenceTokenEditing";
+import {
   AUDIO_FAMILY_LABEL_KEYS,
   AUDIO_FAMILY_ORDER,
   type AudioFamilyLayout,
   type AudioModelFamily,
   getAudioModel,
   getDefaultAudioModelId,
+  getPreferredAudioModelId,
   isMusicKindModel,
   listAudioModels,
   resolveAudioFamilyLayout,
 } from "@/features/canvas/models";
 import type { AudioModelDefinition } from "@/features/canvas/models";
-import { isApiKeylessProvider, RUNNINGHUB_CLI_PROVIDER_ID } from "@/features/canvas/models";
+import { isApiKeylessProvider, JIMENG_CANVAS_CLI_PROVIDER_ID, RUNNINGHUB_CLI_PROVIDER_ID } from "@/features/canvas/models";
 import { resolveModelPriceDisplay } from "@/features/canvas/pricing";
 import { NodeHeader, NODE_HEADER_FLOATING_POSITION_CLASS } from "@/features/canvas/ui/NodeHeader";
 import { NodePriceBadge } from "@/features/canvas/ui/NodePriceBadge";
+import { NodeReferencePicker } from "@/features/canvas/ui/NodeReferencePicker";
+import {
+  PICKER_FALLBACK_ANCHOR,
+  resolvePickerAnchor,
+  type PickerAnchor,
+} from "@/features/canvas/ui/nodeReferencePickerLayout";
 import { resolveRecommendedApiPriceBadge } from "./nodePriceBadge";
 import { AudioVoiceControls } from "./AudioVoiceControls";
+import { JimengAudioPanel } from "./audio/JimengAudioPanel";
+import { useJimengVoices } from "./audio/useJimengVoices";
 import { MmxVoiceStudio, type MmxActiveCard } from "./audio/MmxVoiceStudio";
 import { findMmxSystemVoice, shouldCaptureMmxVoicePreview } from "./audio/mmxVoiceLibrary";
 import { SunoMusicStudio, type SunoClipCandidate } from "./audio/SunoMusicStudio";
@@ -58,8 +84,9 @@ import { rememberVoice, resolveVoiceForModel } from "./audio/voiceMemory";
 import { NodeResizeHandle } from "@/features/canvas/ui/NodeResizeHandle";
 import { AudioViewerModal } from "@/features/canvas/ui/AudioViewerModal";
 import { graphImageResolver } from "@/features/canvas/application/canvasServices";
+import { readLiveInputText } from "@/features/canvas/application/liveInputText";
 import { useCanvasInputGraph } from "@/features/canvas/application/useCanvasInputGraph";
-import { buildUpstreamAudioTiles } from "@/features/canvas/application/upstreamAudioTiles";
+import { buildUpstreamAudioTiles, audioSourceLabel } from "@/features/canvas/application/upstreamAudioTiles";
 import { useCanvasStore } from "@/stores/canvasStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { registerNodeGenerationHandler } from "@/features/canvas/application/nodeGenerationRegistry";
@@ -89,25 +116,33 @@ type AudioGenNodeInternalProps = AudioGenNodeProps & {
 /**
  * 音频节点的画布尺寸 —— **所有音频页共用**。
  *
- * 统一到 MINIMAX 页原来的尺寸(520×620): 三卡片布局本来就需要这么大, 否则三块挤在一起读不了。
- * 连**最小尺寸**一起统一, 是因为顶部提示词框的宽度 = 节点宽度 − 内边距 —— 最小宽若还留 320,
- * 老节点或用户拖窄的节点又会跟 MINIMAX 页不一致。统一最小值才能让画布上**已有**的节点
- * 也立刻对齐, 而不只是新建的节点。
+ * 默认尺寸对齐「AI 图片」节点(520×320)：音频节点原先的 620 高是按海螺三卡片量出来的，
+ * 可那套卡片是**唯一**需要那么高的页面 —— 即梦 / Seed Audio 这类只有一排参数条的模型，
+ * 620 高的节点下半截就是一大片空白。统一到 520×320 后，画布上「图片节点 / 音频节点」
+ * 尺寸一致，扫一眼就知道它们处在同一层；三卡片页要更大时用户自己往下拖即可（内部本来就能滚）。
+ *
+ * 最小宽度仍钉在 520：提示词框的宽度 = 节点宽度 − 内边距，太窄会跟默认尺寸差得太多。
+ * 最小高度跟默认高度一起降到 320（原先是 620）—— `resolvedHeight = max(MIN, height ?? DEFAULT)`
+ * 会让最小值把默认值顶回去，两者必须一起改；已有节点保留自己的高度，不受影响。
  */
 const AUDIO_GEN_NODE_MIN_WIDTH = 520;
-const AUDIO_GEN_NODE_MIN_HEIGHT = 620;
+const AUDIO_GEN_NODE_MIN_HEIGHT = 320;
 const AUDIO_GEN_NODE_MAX_WIDTH = 900;
 const AUDIO_GEN_NODE_MAX_HEIGHT = 1000;
 const AUDIO_GEN_NODE_DEFAULT_WIDTH = 520;
-const AUDIO_GEN_NODE_DEFAULT_HEIGHT = 620;
+const AUDIO_GEN_NODE_DEFAULT_HEIGHT = 320;
 /**
- * 顶部提示词框的默认高度 —— **所有音频页共用**。
+ * 提示词框的高度。
  *
- * 取值来自 MINIMAX 页在默认尺寸(520×620)下的实测: 可用高 = 620 − 上下内边距 24 − 间隙 8 = 588,
- * 该框占三分之一 = 196。它原来是 `flex-1`, 高度完全被下面的面板挤 —— 标准 TTS 页只剩 ~100px,
- * 而 MINIMAX 页有 ~196px, 同一类节点大小不一。现在固定高度, 剩余空间全部留给下面的面板(面板自己滚)。
+ * 它现在是 `flex-1`：吃掉控制条之外的全部剩余高度 —— 与「AI 图片」节点同一套算法。
+ * 原先固定 196px 的那套(下面留一大块面板)只在 620 高的节点里成立；节点压到 320 后，
+ * 固定高度会把参数区挤成一条缝，反过来让提示词长高才是对的。
+ *
+ * 下限 64 是「三行字」的高度，节点被拉到最小尺寸时仍能看到自己写了什么；
+ * 上限 460 防止节点被拖得很高时提示词把参数区整块吞掉。
  */
-const AUDIO_PROMPT_DEFAULT_HEIGHT = 196;
+const AUDIO_PROMPT_MIN_HEIGHT = 64;
+const AUDIO_PROMPT_MAX_HEIGHT = 460;
 
 /** 音乐时长(文档 metadata.music_length_ms, 示例 30000)。 */
 const MUSIC_LENGTH_OPTIONS_MS = [15000, 30000, 60000, 120000] as const;
@@ -131,6 +166,76 @@ type FamilyGroup = { family: AudioModelFamily; models: AudioModelDefinition[] };
  */
 function resolveNodeAudioKind(layout: AudioFamilyLayout): "speech" | "sound-effects" | "music" {
   return layout === "music" ? "music" : "speech";
+}
+
+/**
+ * 提示词高亮层里的 `@音频N`。
+ *
+ * 与「AI 图片」的 `@图N` 是同一套读法：token 文字保持透明（占位与光标位置都和输入框
+ * 逐字对齐），上面盖一枚小胶囊显示素材名。胶囊**可点**——点开就是这条音频的试听弹窗，
+ * 因为音频没有缩略图，光写着「音频1」用户根本认不出是哪一条。
+ *
+ * 只解析音频引用：音频节点没有图片输入，`@图N` 在这里只是一段普通文字，
+ * 不该被画成一个指向不存在素材的胶囊。
+ */
+function renderPromptWithAudioChips(
+  prompt: string,
+  maxAudioCount: number,
+  audioSources: string[],
+  resolveAudioLabel: (source: string, index: number) => string,
+  onAudioChipClick: (source: string, label: string) => void,
+  audioChipHint: string,
+): ReactNode {
+  if (!prompt) {
+    return " ";
+  }
+
+  const segments: ReactNode[] = [];
+  let lastIndex = 0;
+  for (const token of findReferenceTokens(prompt, 0, maxAudioCount, 0)) {
+    const matchStart = token.start;
+    const matchText = token.token;
+    if (matchStart > lastIndex) {
+      segments.push(<span key={`plain-${lastIndex}`}>{prompt.slice(lastIndex, matchStart)}</span>);
+    }
+
+    const source = token.kind === "audio" ? audioSources[token.value - 1] : undefined;
+    if (source) {
+      const label = resolveAudioLabel(source, token.value - 1);
+      segments.push(
+        <span key={`ref-${matchStart}`} className="relative z-0 text-transparent">
+          {matchText}
+          <span
+            title={`${label} · ${audioChipHint}`}
+            className="pointer-events-auto absolute left-0 top-1/2 inline-flex h-[18px] max-w-full -translate-y-1/2 cursor-zoom-in items-center gap-0.5 overflow-hidden rounded-[5px] bg-accent px-1 text-[10px] font-medium leading-none text-white hover:opacity-85"
+            onClick={(event) => {
+              event.stopPropagation();
+              onAudioChipClick(source, label);
+            }}
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <AudioLines className="h-3 w-3 shrink-0" />
+            <span className="truncate">{label}</span>
+          </span>
+        </span>,
+      );
+    } else {
+      // 没有对应素材（标记越界）— 保持普通透明文字，退格会整段删掉它。
+      segments.push(
+        <span key={`ref-${matchStart}`} className="relative z-0 text-transparent">
+          {matchText}
+        </span>,
+      );
+    }
+
+    lastIndex = matchStart + matchText.length;
+  }
+
+  if (lastIndex < prompt.length) {
+    segments.push(<span key={`plain-${lastIndex}`}>{prompt.slice(lastIndex)}</span>);
+  }
+
+  return segments;
 }
 
 /**
@@ -280,15 +385,43 @@ export const AudioGenNode = memo(function AudioGenNode({
   /** Suno 音乐页正在跑哪个动作 —— 让「生成」和「AI 写词」各自只转自己的圈。 */
   const [sunoAction, setSunoAction] = useState<"generate" | "lyrics" | "persona" | null>(null);
   const [sunoMessage, setSunoMessage] = useState<{ tone: "error" | "success"; text: string } | undefined>();
+  /** 底部控制条当前展开的菜单（模型 / 场景 / 音色），同一时刻只开一个。 */
+  const [openControlMenu, setOpenControlMenu] = useState<null | "model" | "scenario" | "voice">(null);
+  const [voiceQuery, setVoiceQuery] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const promptHighlightRef = useRef<HTMLDivElement>(null);
+  /** 插入 / 删除 `@音频N` 后要在 layout 阶段复位的光标与滚动位置。 */
+  const pendingPromptCaretRef = useRef<{ cursor: number; scrollTop: number | null } | null>(null);
+  /** `@` 候选面板（上游音频）的锚点与光标位置。 */
+  const [showReferencePicker, setShowReferencePicker] = useState(false);
+  const [pickerCursor, setPickerCursor] = useState<number | null>(null);
+  const [pickerActiveIndex, setPickerActiveIndex] = useState(0);
+  const [pickerAnchor, setPickerAnchor] = useState<PickerAnchor>(PICKER_FALLBACK_ANCHOR);
+  /**
+   * 画布缩放 —— `@` 候选面板的锚点换算要按它折算（与图片/视频节点同一套）。
+   * 用 useStore 选择器而不是 useViewport：后者在平移画布时也会触发重渲染。
+   */
+  const zoom = useStore((state) => state.transform[2]);
   const [promptDraft, setPromptDraft] = useState(() => data.prompt ?? "");
   const promptDraftRef = useRef(promptDraft);
-  const { flushCommit, scheduleCommit } = useDebouncedNodeTextCommit({
+  const { cancelCommit, flushCommit, scheduleCommit } = useDebouncedNodeTextCommit({
     nodeId: id,
     field: "prompt",
     valueRef: promptDraftRef,
     updateNodeData,
   });
+
+  /** 点节点外面关掉控制条菜单（和画布上其他弹层同一套：捕获阶段监听，先于画布拖拽）。 */
+  useEffect(() => {
+    if (!openControlMenu) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (rootRef.current?.contains(event.target as Node)) return;
+      setOpenControlMenu(null);
+    };
+    document.addEventListener("mousedown", handlePointerDown, true);
+    return () => document.removeEventListener("mousedown", handlePointerDown, true);
+  }, [openControlMenu]);
 
   // 模型定义直接从平台配置生成。必须 memo: `listAudioModels()` 每次返回新数组,
   // 裸调用会让下游 useMemo 每次渲染都判定为「变了」。
@@ -339,7 +472,7 @@ export const AudioGenNode = memo(function AudioGenNode({
     [family, familyGroups],
   );
 
-  const selectedModelFromData = getAudioModel(data.model) ?? getAudioModel(getDefaultAudioModelId());
+  const selectedModelFromData = getAudioModel(data.model) ?? getAudioModel(getPreferredAudioModelId() || getDefaultAudioModelId());
   /** 家族内的当前模型: 数据里的那个若属于本家族就用它, 否则退回本家族第一个。 */
   const selectedModel = useMemo(() => {
     const inFamily = familyModels.find((model) => model.id === selectedModelFromData?.id);
@@ -351,7 +484,78 @@ export const AudioGenNode = memo(function AudioGenNode({
   const resolvedNodeType = nodeType ?? CANVAS_NODE_TYPES.audioGen;
   const title = useMemo(() => resolveNodeDisplayName(resolvedNodeType, data), [data, resolvedNodeType]);
 
+  /**
+   * 顶部模型下拉的分组。
+   *
+   * 按**平台**分组而不是按家族：家族是内部概念（`other` / `mmx` / `suno`），
+   * 用户认的是「即梦画布 CLI」「RunningHub」「我自己的中转站」。
+   */
+  const modelOptionGroups = useMemo(() => {
+    const buckets = new Map<string, { label: string; models: AudioModelDefinition[] }>();
+    for (const model of scopedModels) {
+      const label =
+        model.providerId === JIMENG_CANVAS_CLI_PROVIDER_ID
+          ? "即梦画布 CLI"
+          : model.providerId === RUNNINGHUB_CLI_PROVIDER_ID
+            ? "RunningHub"
+            : (customApis.find((api) => api.id === model.providerId.replace(/^custom:/, ""))?.name ?? "自定义平台");
+      const bucket = buckets.get(label);
+      if (bucket) bucket.models.push(model);
+      else buckets.set(label, { label, models: [model] });
+    }
+    return [...buckets.values()];
+  }, [customApis, scopedModels]);
+
   const isMmxStudio = layout === "mmx-studio";
+  /**
+   * 即梦模型档案 —— 有它就渲染 CLI 那套参数（场景 / 音色 / 时长），
+   * 不走 `AudioVoiceControls`（那套是 HTTP body 平台的形状）。
+   */
+  const jimengProfile = selectedModel?.jimengAudio;
+  /**
+   * 提示词框恒为 `flex-1`（见 AUDIO_PROMPT_MIN_HEIGHT 的说明）。
+   *
+   * 原先这里按 `jimengProfile.duration` 分两种高度：即梦语音页长高、其余页固定 196。
+   * 节点默认尺寸压到 320 之后这层分支失去意义 —— 两种页面的提示词都该吃掉剩余高度，
+   * 参数区留给自己的内部滚动。
+   */
+  const jimengScenarioValue =
+    typeof data.jimengScenario === "string" && data.jimengScenario
+      ? data.jimengScenario
+      : (jimengProfile?.scenarios?.[0]?.value ?? "");
+  /** 当前场景是否必须挑音色（Seed Audio 的「文本朗读」是，全能配音不是）。 */
+  const jimengNeedsVoice = Boolean(
+    jimengProfile?.scenarios?.find((item) => item.value === jimengScenarioValue)?.needsVoice,
+  );
+  /** 音色下拉是否出现：模型自带音色库，或当前场景要求音色。 */
+  const jimengVoiceEnabled = Boolean(jimengProfile && (jimengProfile.supportsVoice || jimengNeedsVoice));
+  const {
+    voices: jimengVoices,
+    loading: jimengVoicesLoading,
+    error: jimengVoiceError,
+  } = useJimengVoices(jimengProfile?.model ?? "", jimengVoiceEnabled);
+  /**
+   * 这个模型提交时**必须**带音色。
+   *
+   * 1.5.0 起纯 TTS 模型的 `--voice-id` 变成 required（`requiresVoice`），
+   * Seed Audio 只有「文本朗读」场景必填。不满足时不该让用户点得下去 ——
+   * 平台只会回一句泛化参数错误，而节点已经建好、日志里也看不出漏了什么。
+   */
+  const jimengRequiresVoice = Boolean(jimengProfile && (jimengProfile.requiresVoice || jimengNeedsVoice));
+
+  /**
+   * 名册到手后自动补一个默认音色。
+   *
+   * 必填字段却留空 = 用户必须先去翻 143 条音色才能生成，而绝大多数人第一句就是想先试一下。
+   * 只在**没有值**时补第一个，用户选过的绝不动。
+   */
+  useEffect(() => {
+    if (!jimengRequiresVoice) return;
+    if (typeof data.jimengVoiceId === "string" && data.jimengVoiceId) return;
+    const first = jimengVoices[0];
+    if (!first) return;
+    updateNodeData(id, { jimengVoiceId: first.voiceId, voice: first.voiceId });
+  }, [data.jimengVoiceId, id, jimengRequiresVoice, jimengVoices, updateNodeData]);
   /** 音乐家族里走 Suno 协议的模型(知鸟的 `music`)。协议标记与链路层同源。 */
   const isSunoMusic = selectedModel?.musicProtocol === "suno";
   /**
@@ -386,8 +590,227 @@ export const AudioGenNode = memo(function AudioGenNode({
     const sources = graphImageResolver.collectInputAudio(id, inputNodes, inputEdges);
     return buildUpstreamAudioTiles(sources, inputNodes);
   }, [id, inputEdges, inputNodes]);
+  /**
+   * 上游接入的文本 —— 与 AI 视频节点同一套行为：
+   * 提示词框底部以灰色只读行回显，生成时拼在提示词后面一起送出去。
+   *
+   * 以前音频节点只认音频输入，连一条文本过来既不显示也不参与生成，用户会以为
+   * 「连上了但没生效」。文本节点的编辑是防抖提交的，所以生成那一刻再用
+   * `readLiveInputText` 现取一次，不用这里的渲染期快照。
+   */
+  const inputText = useMemo(
+    () => graphImageResolver.collectInputText(id, inputNodes, inputEdges),
+    [id, inputEdges, inputNodes],
+  );
   /** 点开输入素材的试听弹窗（自带 portal，见 `AudioViewerModal`）。 */
   const [inputAudioPreview, setInputAudioPreview] = useState<{ url: string; title: string } | null>(null);
+
+  // ---------------------------------------------------------------------
+  // 提示词里的 @音频N 引用 —— 与「AI 图片」节点的 @图N 同一套交互
+  // ---------------------------------------------------------------------
+  /**
+   * 上游音频地址列表。
+   *
+   * 它是**引用序号的唯一依据**：`@音频1` 对应第 1 条连线进来的音频，与提交时的
+   * 参考顺序同源。所以候选面板、胶囊标签、断连后的重映射都必须读这一份。
+   */
+  const upstreamAudioSources = useMemo(
+    () => upstreamAudioTiles.map((tile) => tile.source),
+    [upstreamAudioTiles],
+  );
+  /** 胶囊上的素材名：优先上游节点的标题，其次文件名，最后才退回「音频N」。 */
+  const resolveAudioLabel = useCallback(
+    (source: string, index: number) => {
+      const match = upstreamAudioTiles.find((tile) => tile.source === source);
+      return match?.label || audioSourceLabel(source) || `音频${index + 1}`;
+    },
+    [upstreamAudioTiles],
+  );
+  /** `@` 候选：音频节点只有音频输入，所以列表里就只有音频。 */
+  const referencePickerItems = useMemo(
+    () =>
+      upstreamAudioTiles.map((tile, index) => ({
+        kind: "audio" as const,
+        index,
+        label: tile.label,
+        source: tile.source,
+      })),
+    [upstreamAudioTiles],
+  );
+
+  /**
+   * 插入 `@音频N`。
+   *
+   * 与图片节点同样的三件小事：优先用按 `@` 那一刻记下的光标（而不是「文末」）、
+   * 先吃掉光标前多余的 `@`（否则会插出 `@@音频1`）、插完把光标停在标记之后。
+   */
+  const insertAudioReference = useCallback(
+    (index: number) => {
+      const marker = `@音频${index + 1}`;
+      let basePrompt = promptDraftRef.current;
+      let baseCursor = pickerCursor ?? promptRef.current?.selectionStart ?? basePrompt.length;
+      const trimmedBefore = basePrompt.slice(0, baseCursor).replace(/\s+$/, "");
+      if (trimmedBefore.endsWith("@")) {
+        const atIndex = trimmedBefore.length - 1;
+        basePrompt = basePrompt.slice(0, atIndex) + basePrompt.slice(atIndex + 1);
+        baseCursor = atIndex;
+      }
+      const { nextText, nextCursor } = insertReferenceToken(basePrompt, baseCursor, marker);
+      pendingPromptCaretRef.current = { cursor: nextCursor, scrollTop: promptRef.current?.scrollTop ?? 0 };
+      promptDraftRef.current = nextText;
+      setPromptDraft(nextText);
+      cancelCommit();
+      updateNodeData(id, { prompt: nextText });
+      setShowReferencePicker(false);
+      setPickerCursor(null);
+      setPickerActiveIndex(0);
+    },
+    [cancelCommit, id, pickerCursor, updateNodeData],
+  );
+
+  /** 高亮层要跟着输入框一起滚 —— 两层差一个像素就会看出重影。 */
+  const syncPromptHighlightScroll = useCallback(() => {
+    if (!promptRef.current || !promptHighlightRef.current) return;
+    promptHighlightRef.current.scrollTop = promptRef.current.scrollTop;
+    promptHighlightRef.current.scrollLeft = promptRef.current.scrollLeft;
+  }, []);
+
+  /**
+   * 插入 / 删除引用 token 后，光标与视图必须停在原处。
+   *
+   * 受控 textarea 的 value 一变，浏览器会把选区丢到文末、把视图滚到最后一行；
+   * 这里记下操作前的光标与 scrollTop，在 layout 阶段（浏览器绘制前）写回。
+   */
+  useLayoutEffect(() => {
+    const pending = pendingPromptCaretRef.current;
+    const textarea = promptRef.current;
+    if (!pending || !textarea) return;
+    textarea.focus();
+    textarea.setSelectionRange(pending.cursor, pending.cursor);
+    if (pending.scrollTop !== null) {
+      textarea.scrollTop = pending.scrollTop;
+      syncPromptHighlightScroll();
+      pending.scrollTop = null;
+    }
+  });
+
+  /**
+   * 提示词键盘交互：`@` 开候选、候选里上下键 + 回车选中、`@音频N` 整段删除。
+   *
+   * 引用标记是**原子内容** —— 逐字退格会把它拆成「@音频」+「1」，既不再是引用、
+   * 也让用户以为删不掉。所以命中 token 时整段删。
+   */
+  const handlePromptKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+      // 只要用户开始敲键盘，就由浏览器接管光标，不再回钉插入位置。
+      pendingPromptCaretRef.current = null;
+      const currentPrompt = promptDraftRef.current;
+
+      if (event.key === "Backspace" || event.key === "Delete") {
+        const selectionStart = event.currentTarget.selectionStart ?? currentPrompt.length;
+        const selectionEnd = event.currentTarget.selectionEnd ?? selectionStart;
+        const deleteRange = resolveReferenceAwareDeleteRange(
+          currentPrompt,
+          selectionStart,
+          selectionEnd,
+          event.key === "Backspace" ? "backward" : "forward",
+          0,
+          upstreamAudioSources.length,
+          0,
+        );
+        if (deleteRange) {
+          event.preventDefault();
+          const { nextText, nextCursor } = removeTextRange(currentPrompt, deleteRange);
+          pendingPromptCaretRef.current = { cursor: nextCursor, scrollTop: promptRef.current?.scrollTop ?? 0 };
+          promptDraftRef.current = nextText;
+          setPromptDraft(nextText);
+          cancelCommit();
+          updateNodeData(id, { prompt: nextText });
+          return;
+        }
+      }
+
+      if (showReferencePicker && referencePickerItems.length > 0) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setPickerActiveIndex((current) => (current + 1) % referencePickerItems.length);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setPickerActiveIndex(
+            (current) => (current + referencePickerItems.length - 1) % referencePickerItems.length,
+          );
+          return;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          insertAudioReference(pickerActiveIndex);
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          setShowReferencePicker(false);
+          setPickerCursor(null);
+          return;
+        }
+      }
+
+      const isAtKey = event.key === "@" || (event.shiftKey && event.code === "Digit2");
+      if (isAtKey && !event.ctrlKey && !event.metaKey && !event.altKey && referencePickerItems.length > 0) {
+        event.preventDefault();
+        const cursor = event.currentTarget.selectionStart ?? promptDraftRef.current.length;
+        setPickerAnchor(resolvePickerAnchor(rootRef.current, event.currentTarget, cursor, zoom));
+        setPickerCursor(cursor);
+        setPickerActiveIndex(0);
+        setShowReferencePicker(true);
+      }
+    },
+    [
+      cancelCommit,
+      id,
+      insertAudioReference,
+      pickerActiveIndex,
+      referencePickerItems,
+      showReferencePicker,
+      upstreamAudioSources.length,
+      updateNodeData,
+      zoom,
+    ],
+  );
+
+  /** 点节点外部关闭 `@` 候选面板（与底部控制条菜单同一套捕获阶段监听）。 */
+  useEffect(() => {
+    if (!showReferencePicker) return;
+    const handleOutside = (event: MouseEvent) => {
+      if (rootRef.current?.contains(event.target as Node)) return;
+      setShowReferencePicker(false);
+      setPickerCursor(null);
+    };
+    document.addEventListener("mousedown", handleOutside, true);
+    return () => document.removeEventListener("mousedown", handleOutside, true);
+  }, [showReferencePicker]);
+
+  /**
+   * 上游音频断连 / 换序时，提示词里的 `@音频N` 要跟着改名或删掉。
+   *
+   * 判据与图片节点一致：**只处理「来源集合是上一次的子集」**。出现陌生来源说明
+   * 某条素材被原地改写成了另一个地址（资源落盘、资产库对齐），那是「同一段音频换了个
+   * 身份」，不是断连 —— 此时一个标记都不动，否则用户的提示词会被无声清空。
+   */
+  const previousAudioSourcesRef = useRef(upstreamAudioSources);
+  useEffect(() => {
+    const previous = previousAudioSourcesRef.current;
+    previousAudioSourcesRef.current = upstreamAudioSources;
+    if (previous === upstreamAudioSources || previous.length === 0) return;
+    if (!upstreamAudioSources.every((source) => previous.includes(source))) return;
+    const next = remapAudioReferenceTokens(promptDraftRef.current, previous, upstreamAudioSources);
+    if (next === promptDraftRef.current) return;
+    promptDraftRef.current = next;
+    setPromptDraft(next);
+    cancelCommit();
+    updateNodeData(id, { prompt: next });
+  }, [cancelCommit, id, upstreamAudioSources, updateNodeData]);
 
   /**
    * Suno 的「源 clip」候选 —— 只有带 clip id 的输入才能当续写/翻唱/分离/出片的源。
@@ -573,6 +996,43 @@ export const AudioGenNode = memo(function AudioGenNode({
     [data.voiceByModel, familyModels, id, selectedModel?.id, updateNodeData, voice],
   );
 
+  /**
+   * 跨家族选模型 —— 统一首页的模型下拉用它。
+   *
+   * 和 `selectModel` 的差别只有一处：**顺带把家族也写回节点**。下拉里能直接选到别家的
+   * 模型，如果不改 `audioFamily`，节点会按旧家族的布局渲染（海螺三卡 vs 通用表单），
+   * 出现「选了即梦、界面还是海螺」的错位。
+   */
+  const selectAnyModel = useCallback(
+    (modelId: string) => {
+      const next = scopedModels.find((model) => model.id === modelId);
+      if (!next) return;
+      const memory = rememberVoice(data.voiceByModel, selectedModel?.id, voice);
+      updateNodeData(id, {
+        model: next.id,
+        audioKind: next.audioKind,
+        audioFamily: next.family ?? "other",
+        voiceByModel: memory,
+        voice: resolveVoiceForModel(memory, next),
+        ...(next.defaultFormat ? { format: next.defaultFormat } : {}),
+        ...(next.defaultMusicLengthMs ? { musicLengthMs: next.defaultMusicLengthMs } : {}),
+        // Seed Audio 系必须带场景，选模型时就落到第一个场景上，别留空等提交时报错。
+        ...(next.jimengAudio?.scenarios?.length
+          ? { jimengScenario: next.jimengAudio.scenarios[0].value }
+          : { jimengScenario: undefined }),
+        jimengVoiceId: undefined,
+        // 音色与档案是绑在一起的, 换了模型这条链就断了。
+        voiceProfileId: undefined,
+        referenceAudio: undefined,
+        indexTtsSecondReferenceAudio: undefined,
+        indexTtsLanguage: undefined,
+        indexTtsMode: undefined,
+        indexTtsPronunciation: undefined,
+      });
+    },
+    [data.voiceByModel, id, scopedModels, selectedModel?.id, updateNodeData, voice],
+  );
+
   /** 解析某个模型所属的自定义平台根地址与密钥。 */
   const resolveProviderContext = useCallback(
     (model: AudioModelDefinition) => {
@@ -595,9 +1055,12 @@ export const AudioGenNode = memo(function AudioGenNode({
         return;
       }
       flushCommit();
+      // 上游文本节点的编辑也是防抖提交的：先补交欠账，再从 store 现取一次，
+      // 与 AI 视频节点一致（否则「上游文本刚改完就点生成」会用到上一版内容）。
+      const liveInputText = readLiveInputText(id);
       const prompt = isPreview
         ? t("node.audioGen.previewSentence", { voice: voice || "default" })
-        : promptDraftRef.current.trim();
+        : [promptDraftRef.current.trim(), ...liveInputText].filter(Boolean).join("\n\n").trim();
       /**
        * 提示词是否必填。
        *
@@ -743,7 +1206,12 @@ export const AudioGenNode = memo(function AudioGenNode({
           prompt,
           model: selectedModel.id,
           audioKind,
-          voice: audioKind === "speech" && !isIndexTts ? voice : undefined,
+          voice:
+            audioKind === "speech" && !isIndexTts
+              ? // 即梦的音色是 CLI 名册里的 ID，优先用它（`voice` 可能是旧值或音色名）。
+                ((jimengProfile ? (typeof data.jimengVoiceId === "string" ? data.jimengVoiceId : "") : "") ||
+                  voice)
+              : undefined,
           voiceId: isMmxStudio ? voice : undefined,
           referenceAudio: audioKind === "speech" && !isMmxStudio ? referenceAudio : undefined,
           emotion: audioKind === "speech" && !isIndexTts ? emotion : undefined,
@@ -802,7 +1270,13 @@ export const AudioGenNode = memo(function AudioGenNode({
                   ? { index_tts_pronunciation: indexTtsPronunciation.trim() }
                   : {}),
               }
-            : undefined,
+            : jimengProfile
+              ? {
+                  // 场景不进 GenerateAudioPayload 的类型：它是即梦独有的 CLI flag，
+                  // 塞进公共字段会让每个平台都被迫认识一个自己用不上的参数。
+                  ...(jimengProfile.scenarios?.length ? { jimeng_scenario: jimengScenarioValue } : {}),
+                }
+              : undefined,
         });
         recordGenerationOutcome({
           nodeId: outputId,
@@ -989,6 +1463,10 @@ export const AudioGenNode = memo(function AudioGenNode({
       indexTtsPronunciation,
       instructions,
       isIndexTts,
+      // 即梦链路读的是「当前模型档案 + 当前场景」，换模型/换场景必须让回调跟着重建，
+      // 否则会用上一次的档案拼参数。
+      jimengProfile,
+      jimengScenarioValue,
       isMmxStudio,
       isSunoMusic,
       layout,
@@ -1439,7 +1917,7 @@ export const AudioGenNode = memo(function AudioGenNode({
   return (
     <div
       ref={rootRef}
-      className={`relative flex h-full flex-col gap-2 overflow-visible rounded-[var(--node-radius)] border bg-surface-dark/90 p-3 ${selected ? "border-accent shadow-[0_0_0_1px_rgba(59,130,246,0.32)]" : "border-[rgba(255,255,255,0.18)]"}`}
+      className={`relative flex h-full flex-col gap-1.5 overflow-visible rounded-[var(--node-radius)] border bg-surface-dark/90 p-2.5 ${selected ? "border-accent shadow-[0_0_0_1px_rgba(59,130,246,0.32)]" : "border-[rgba(255,255,255,0.18)]"}`}
       style={{ width: `${resolvedWidth}px`, height: `${resolvedHeight}px` }}
     >
       <NodeHeader
@@ -1453,7 +1931,9 @@ export const AudioGenNode = memo(function AudioGenNode({
             {nodePrice ? <NodePriceBadge label={nodePrice.label} title={nodePrice.nativeLabel} /> : null}
             {/* 只有一个家族时不显示选择器 —— AI 音乐节点只有 Suno 一家, 摆一个只有
                 单一选项的下拉反而让人以为还有别的可切。 */}
-            {familyGroups.length > 1 && (
+            {/* 家族选择器只留给 AI 音乐节点：AI 音频节点顶部已经有跨平台模型下拉，
+                两个「换模型」的入口并排只会让人犹豫该点哪个。 */}
+            {familyScope === "music" && familyGroups.length > 1 && (
               <AudioFamilyPicker
                 groups={familyGroups}
                 value={family}
@@ -1465,28 +1945,100 @@ export const AudioGenNode = memo(function AudioGenNode({
         }
       />
 
-      {/* 顶部提示词框: 固定默认高度(所有音频页一致), 剩余空间给下面的面板。
+      {/* 顶部提示词框 —— 与「AI 图片」节点同一套：`flex-1` 吃掉控制条之外的剩余高度，
+          里面套一层高亮层，把 `@音频N` 画成可点的音频胶囊。
           AI 音乐节点不在这里放 —— 它的「风格描述」是音乐台内部的最后一块大输入区,
           放在节点顶部会把歌词与标题挤到看不见(见 SunoMusicStudio 的布局)。 */}
       {familyScope !== "music" && (
         <div
-          className="relative shrink-0 rounded-md border border-border-dark bg-bg-dark/60"
-          style={{ height: `${AUDIO_PROMPT_DEFAULT_HEIGHT}px` }}
+          className="relative min-h-0 flex-1 rounded-md border border-border-dark bg-bg-dark/60"
+          style={{
+            minHeight: `${AUDIO_PROMPT_MIN_HEIGHT}px`,
+            // 海螺三卡片页要留出大块面板，提示词最多占 45%；其它页面给一个绝对上限，
+            // 免得节点被拖得很高时整块变成输入框。
+            maxHeight: isMmxStudio ? "45%" : `${AUDIO_PROMPT_MAX_HEIGHT}px`,
+          }}
         >
-          <textarea
-            value={promptDraft}
-            onChange={(event) => {
-              const nextValue = event.target.value;
-              promptDraftRef.current = nextValue;
-              setPromptDraft(nextValue);
-              scheduleCommit();
-            }}
-            onBlur={flushCommit}
-            onMouseDown={(event) => event.stopPropagation()}
-            placeholder={promptPlaceholder}
-            title={isSunoMusic ? t("node.audioGen.suno.promptHint") : undefined}
-            className="ui-scrollbar nodrag nowheel h-full w-full resize-none overflow-y-auto border-none bg-transparent p-2 text-xs leading-5 text-text-dark outline-none placeholder:text-text-muted/80 [font-family:inherit]"
-          />
+          <div className="relative h-full min-h-0">
+            {/* 高亮层在输入框之上(z-20)：输入框自己的文字是透明的，用户看到的
+                普通文字与胶囊都来自这一层 —— 两层字体/行高/内边距必须逐字一致。 */}
+            <div
+              ref={promptHighlightRef}
+              aria-hidden="true"
+              className="ui-scrollbar pointer-events-none absolute inset-0 z-20 overflow-y-auto overflow-x-hidden text-xs leading-5 text-text-dark"
+              style={{ scrollbarGutter: "stable" }}
+            >
+              <div className="min-h-full whitespace-pre-wrap break-words p-2">
+                {renderPromptWithAudioChips(
+                  promptDraft,
+                  upstreamAudioSources.length,
+                  upstreamAudioSources,
+                  resolveAudioLabel,
+                  (source, label) => setInputAudioPreview({ url: source, title: label }),
+                  t("node.audioGen.previewAsset", "点击试听"),
+                )}
+              </div>
+            </div>
+            <textarea
+              ref={promptRef}
+              value={promptDraft}
+              onChange={(event) => {
+                const nextValue = event.target.value;
+                promptDraftRef.current = nextValue;
+                setPromptDraft(nextValue);
+                scheduleCommit();
+              }}
+              onBlur={flushCommit}
+              onKeyDown={handlePromptKeyDown}
+              onScroll={syncPromptHighlightScroll}
+              onMouseDown={(event) => event.stopPropagation()}
+              placeholder={promptPlaceholder}
+              title={isSunoMusic ? t("node.audioGen.suno.promptHint") : undefined}
+              className={`ui-scrollbar nodrag nowheel relative z-10 h-full w-full resize-none overflow-y-auto overflow-x-hidden border-none bg-transparent p-2 text-xs leading-5 text-transparent caret-text-dark outline-none placeholder:text-text-muted/80 [font-family:inherit] ${
+                inputText.length > 0 ? "pb-20" : ""
+              }`}
+              style={{ scrollbarGutter: "stable" }}
+            />
+            {showReferencePicker && referencePickerItems.length > 0 && (
+              <NodeReferencePicker
+                anchor={pickerAnchor}
+                containerRef={rootRef}
+                zoom={zoom}
+                entries={referencePickerItems.map((item, index) => ({
+                  key: `${item.kind}-${item.source}-${index}`,
+                  kind: item.kind,
+                  label: item.label,
+                  thumbUrl: null,
+                }))}
+                activeIndex={pickerActiveIndex}
+                onSelect={(index) => insertAudioReference(index)}
+                onHover={setPickerActiveIndex}
+                previewAudioTitle={t("node.audioGen.previewAsset", "点击试听")}
+                onPreviewAudio={(index) => {
+                  const item = referencePickerItems[index];
+                  if (item) setInputAudioPreview({ url: item.source, title: item.label });
+                }}
+              />
+            )}
+            {/* 上游接入的文本: 与 AI 视频节点同构 —— 灰色只读行贴在输入框底部,
+                一眼确认「连进来的文字确实会进提示词」。生成时会拼在提示词后面。 */}
+            {inputText.length > 0 && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute bottom-0 left-0 right-0 z-30 flex flex-col gap-0 bg-bg-dark/90 p-2 text-xs leading-5 text-text-muted"
+              >
+                {inputText.slice(0, 3).map((text, index) => (
+                  <div
+                    key={`input-text-${index}`}
+                    className="overflow-hidden text-ellipsis whitespace-nowrap"
+                    title={text}
+                  >
+                    {text}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1521,7 +2073,7 @@ export const AudioGenNode = memo(function AudioGenNode({
                 key={tile.source}
                 role="button"
                 tabIndex={0}
-                className={`nodrag group/ref relative h-9 w-9 shrink-0 cursor-pointer overflow-hidden rounded border ${
+                className={`nodrag group/ref relative h-9 w-9 shrink-0 cursor-pointer overflow-hidden rounded border transition-colors hover:border-accent ${
                   usableAsSource
                     ? sourceActive
                       ? "border-accent bg-black/40"
@@ -1548,6 +2100,11 @@ export const AudioGenNode = memo(function AudioGenNode({
               >
                 <span className="flex h-full w-full items-center justify-center text-accent">
                   <AudioLines className="h-4 w-4" aria-hidden="true" />
+                </span>
+                {/* hover 盖一枚播放键：36px 的格子里只有一条波形，看不出「点一下能听」。
+                    pointer-events-none —— 点击仍然落在格子本身，一处入口。 */}
+                <span className="pointer-events-none absolute inset-0 hidden items-center justify-center bg-black/45 group-hover/ref:flex">
+                  <Play className="h-3.5 w-3.5 fill-white text-white" aria-hidden="true" />
                 </span>
                 <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/65 px-0.5 text-center text-[9px] leading-[11px] text-white">
                   {tile.label}
@@ -1621,36 +2178,50 @@ export const AudioGenNode = memo(function AudioGenNode({
         />
       ) : (
         <>
-          {/* 面板区自己滚动: 顶部提示词框已固定高度, 剩余空间有限 ——
-              面板内容(尤其 indexTTS 的一堆参数)超出时在内部滚, 不撑破节点。
-              `pr-1.5` 给滚动条让位, 免得面板里靠右的控件(音色行的试听键等)被压在滚动条下面。 */}
-          <div className="ui-scrollbar nodrag nowheel flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1.5">
-            <AudioVoiceControls
-              panel={layout === "music" ? "music" : "speech"}
-              model={selectedModel}
-              models={familyModels}
-              onSelectModel={selectModel}
-              voice={voice}
-              voiceProfileId={voiceProfileId}
-              referenceAudio={referenceAudio}
-              indexTtsSecondReferenceAudio={indexTtsSecondReferenceAudio}
-              indexTtsLanguage={indexTtsLanguage}
-              indexTtsMode={indexTtsMode}
-              indexTtsPronunciation={indexTtsPronunciation}
-              instructions={instructions}
-              speed={speed}
-              emotion={emotion}
-              emotionIntensity={emotionIntensity}
-              format={format}
-              isIndexTts={isIndexTts}
-              onChange={(patch) => updateNodeData(id, patch)}
-              preview={audioPreview}
-              onRequestVoicePreview={requestBuiltinVoicePreview}
-            />
+          {/* 参数区：高度按内容走，但**不超过节点的 46%** —— 内容多(尤其 indexTTS 的一堆
+              参数)就在内部滚，不把提示词挤没；内容少(即梦只有一排工具条)时它只占自己那点高度，
+              剩下的全归提示词，节点里不会出现一大片空白。
+              `pr-1.5` 给滚动条让位，免得面板里靠右的控件(音色行的试听键等)被压在滚动条下面。 */}
+          <div
+            className="ui-scrollbar nodrag nowheel flex min-h-0 max-h-[46%] flex-none flex-col gap-2 overflow-y-auto pr-1.5"
+          >
+            {jimengProfile ? (
+              /* 即梦画布 CLI：参数是 CLI flag，不是 HTTP body —— 场景 / 音色 / 时长各按模型档案来。 */
+              <JimengAudioPanel
+                profile={jimengProfile}
+                musicLengthMs={musicLengthMs}
+                disabled={isGenerating}
+                onChange={(patch) => updateNodeData(id, patch)}
+              />
+            ) : (
+              <AudioVoiceControls
+                panel={layout === "music" ? "music" : "speech"}
+                model={selectedModel}
+                models={familyModels}
+                onSelectModel={selectModel}
+                voice={voice}
+                voiceProfileId={voiceProfileId}
+                referenceAudio={referenceAudio}
+                indexTtsSecondReferenceAudio={indexTtsSecondReferenceAudio}
+                indexTtsLanguage={indexTtsLanguage}
+                indexTtsMode={indexTtsMode}
+                indexTtsPronunciation={indexTtsPronunciation}
+                instructions={instructions}
+                speed={speed}
+                emotion={emotion}
+                emotionIntensity={emotionIntensity}
+                format={format}
+                isIndexTts={isIndexTts}
+                onChange={(patch) => updateNodeData(id, patch)}
+                preview={audioPreview}
+                onRequestVoicePreview={requestBuiltinVoicePreview}
+              />
+            )}
             {/* 通用音乐面板(字子动画 `music-2.6` 等): 只有歌词 + 时长, 同步返回音频。
                 走 Suno 协议的模型已在上面被 SunoMusicStudio 接管 —— 那边的字段表
-                (8 种 operation / version / mode / vocal_gender)对它们不成立。 */}
-            {layout === "music" && (
+                (8 种 operation / version / mode / vocal_gender)对它们不成立。
+                即梦音乐模型自带时长滑杆(30~360 秒)，这块就不重复摆了。 */}
+            {layout === "music" && !jimengProfile && (
               <>
                 <div className="flex items-center gap-2">
                   <span className="shrink-0 text-[11px] text-text-muted">{t("node.audioGen.musicLength")}</span>
@@ -1677,11 +2248,220 @@ export const AudioGenNode = memo(function AudioGenNode({
               </>
             )}
           </div>
+          {/* 控制条 —— 与 AI 视频节点同一套：底部一行 h-8 圆角控件，模型在左、其他在右，
+              菜单往上弹。提示词在上、参数在下，是这个画布所有生成节点的统一读法。 */}
+          {familyScope !== "music" && modelOptionGroups.length > 0 ? (
+            <div
+              className={`relative grid shrink-0 gap-1.5 ${
+                jimengProfile?.scenarios?.length
+                  ? jimengVoiceEnabled
+                    ? "grid-cols-[minmax(0,1fr)_86px_104px]"
+                    : "grid-cols-[minmax(0,1fr)_86px]"
+                  : jimengVoiceEnabled
+                    ? "grid-cols-[minmax(0,1fr)_104px]"
+                    : "grid-cols-1"
+              }`}
+            >
+              <button
+                type="button"
+                className="nodrag flex h-8 w-full min-w-0 items-center justify-between gap-1 rounded border border-border-dark bg-bg-dark px-2 text-left text-xs text-text-dark"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setOpenControlMenu((current) => (current === "model" ? null : "model"));
+                }}
+                onMouseDown={(event) => event.stopPropagation()}
+                aria-expanded={openControlMenu === "model"}
+                aria-label={t("node.audioGen.model")}
+              >
+                <span className="min-w-0 truncate">
+                  {selectedModel
+                    ? selectedModel.displayName.replace(/^即梦画布 CLI · /, "")
+                    : "请先配置音频模型"}
+                </span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 transition-transform ${openControlMenu === "model" ? "rotate-180" : ""}`}
+                />
+              </button>
+              {jimengProfile?.scenarios?.length ? (
+                <button
+                  type="button"
+                  className="nodrag flex h-8 items-center justify-between gap-1 rounded border border-border-dark bg-bg-dark px-2 text-[11px] text-text-dark"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setOpenControlMenu((current) => (current === "scenario" ? null : "scenario"));
+                  }}
+                  onMouseDown={(event) => event.stopPropagation()}
+                  aria-label="场景"
+                >
+                  <span className="min-w-0 truncate">
+                    {jimengProfile.scenarios.find((item) => item.value === jimengScenarioValue)?.label ?? "场景"}
+                  </span>
+                  <ChevronDown className="h-3 w-3 shrink-0" />
+                </button>
+              ) : null}
+              {jimengVoiceEnabled ? (
+                <button
+                  type="button"
+                  className="nodrag flex h-8 items-center justify-between gap-1 rounded border border-border-dark bg-bg-dark px-2 text-[11px] text-text-dark disabled:opacity-60"
+                  disabled={isGenerating}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setOpenControlMenu((current) => (current === "voice" ? null : "voice"));
+                  }}
+                  onMouseDown={(event) => event.stopPropagation()}
+                  aria-label="音色"
+                >
+                  <span className="min-w-0 truncate">
+                    {jimengVoices.find((voice) => voice.voiceId === data.jimengVoiceId)?.voiceName ??
+                      (jimengVoicesLoading ? "读取中…" : "音色库")}
+                  </span>
+                  <ChevronDown className="h-3 w-3 shrink-0" />
+                </button>
+              ) : null}
+
+              {/* 菜单统一从控制条上方弹出：节点底部就是画布边缘，往下弹会被裁掉。 */}
+              {openControlMenu ? (
+                <div
+                  className="nodrag nowheel absolute bottom-full left-0 right-0 z-30 mb-1 rounded-lg border border-[rgba(255,255,255,0.16)] bg-surface-dark p-2 shadow-xl"
+                  onMouseDown={(event) => event.stopPropagation()}
+                  onWheelCapture={(event) => event.stopPropagation()}
+                >
+                  {openControlMenu === "model" ? (
+                    <div className="ui-scrollbar max-h-[240px] space-y-2 overflow-y-auto">
+                      {modelOptionGroups.map((group) => (
+                        <section key={group.label}>
+                          <div className="mb-1 px-1 text-[10px] text-text-muted">{group.label}</div>
+                          <div className="flex flex-wrap gap-1">
+                            {group.models.map((model) => {
+                              const active = model.id === selectedModel?.id;
+                              return (
+                                <button
+                                  key={model.id}
+                                  type="button"
+                                  className={`flex min-h-7 max-w-full items-center gap-1 rounded-md border px-2 py-1 text-[11px] leading-4 transition-colors ${
+                                    active
+                                      ? "border-accent/50 bg-accent/15 text-text-dark"
+                                      : "border-[rgba(255,255,255,0.12)] bg-bg-dark/65 text-text-muted hover:border-[rgba(255,255,255,0.2)] hover:text-text-dark"
+                                  }`}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    selectAnyModel(model.id);
+                                    setOpenControlMenu(null);
+                                  }}
+                                >
+                                  <span className="break-words">
+                                    {model.displayName.replace(/^即梦画布 CLI · /, "")}
+                                  </span>
+                                  {model.isNew ? (
+                                    <span className="shrink-0 rounded bg-accent/20 px-1 text-[9px] text-accent">
+                                      New
+                                    </span>
+                                  ) : null}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </section>
+                      ))}
+                    </div>
+                  ) : null}
+                  {openControlMenu === "scenario" && jimengProfile?.scenarios ? (
+                    <div className="flex flex-col gap-1">
+                      {jimengProfile.scenarios.map((item) => (
+                        <button
+                          key={item.value}
+                          type="button"
+                          className={`flex h-7 items-center justify-between rounded px-2 text-[11px] ${
+                            item.value === jimengScenarioValue
+                              ? "bg-accent/15 text-text-dark"
+                              : "text-text-muted hover:bg-white/5 hover:text-text-dark"
+                          }`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            updateNodeData(id, { jimengScenario: item.value });
+                            setOpenControlMenu(null);
+                          }}
+                        >
+                          {item.label}
+                          {item.value === jimengScenarioValue ? <span className="text-accent">✓</span> : null}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  {openControlMenu === "voice" ? (
+                    <div className="flex flex-col gap-1">
+                      <input
+                        className="nodrag h-7 w-full rounded border border-border-dark bg-bg-dark px-2 text-[11px] text-text-dark outline-none placeholder:text-text-muted/70"
+                        placeholder="搜索音色"
+                        value={voiceQuery}
+                        onChange={(event) => setVoiceQuery(event.target.value)}
+                        onMouseDown={(event) => event.stopPropagation()}
+                      />
+                      {jimengVoiceError ? (
+                        <span className="px-1 text-[9px] leading-3.5 text-red-400">{jimengVoiceError}</span>
+                      ) : null}
+                      <div className="ui-scrollbar max-h-[200px] overflow-y-auto">
+                        <button
+                          type="button"
+                          className={`flex h-7 w-full items-center justify-between rounded px-2 text-[11px] ${
+                            !data.jimengVoiceId ? "bg-accent/15 text-text-dark" : "text-text-muted hover:bg-white/5"
+                          }`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            updateNodeData(id, { jimengVoiceId: "", voice: "" });
+                            setOpenControlMenu(null);
+                          }}
+                        >
+                          默认音色
+                          {!data.jimengVoiceId ? <span className="text-accent">✓</span> : null}
+                        </button>
+                        {jimengVoices
+                          .filter((voice) =>
+                            voiceQuery.trim() ? voice.voiceName.includes(voiceQuery.trim()) : true,
+                          )
+                          .map((voice) => (
+                            <button
+                              key={voice.voiceId}
+                              type="button"
+                              className={`flex h-7 w-full items-center justify-between rounded px-2 text-[11px] ${
+                                voice.voiceId === data.jimengVoiceId
+                                  ? "bg-accent/15 text-text-dark"
+                                  : "text-text-muted hover:bg-white/5 hover:text-text-dark"
+                              }`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                // `voice` 是通用字段（下游/历史数据都读它），
+                                // `jimengVoiceId` 才是提交用的稳定 ID —— 两个一起写。
+                                updateNodeData(id, { jimengVoiceId: voice.voiceId, voice: voice.voiceId });
+                                setOpenControlMenu(null);
+                              }}
+                            >
+                              <span className="truncate">{voice.voiceName}</span>
+                              {voice.voiceId === data.jimengVoiceId ? (
+                                <span className="text-accent">✓</span>
+                              ) : null}
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           {error && <span className="line-clamp-2 text-[11px] text-red-400">{error}</span>}
           <button
             type="button"
             disabled={
-              isGenerating || !selectedModel || !promptDraft.trim() || (!isMmxStudio && !voice && layout !== "music")
+              isGenerating ||
+              !selectedModel ||
+              // 与 AI 视频节点一致：上游接入了文本时，空提示词也能生成（生成时会把上游文本拼进来）。
+              (!promptDraft.trim() && inputText.length === 0) ||
+              // 海螺必须选音色；其余家族沿用旧规则（语音要音色，音乐不用）。
+              (isMmxStudio && !voice) ||
+              (!isMmxStudio && !jimengProfile && layout !== "music" && !voice) ||
+              // 即梦：「文本朗读」场景 / 纯 TTS 模型的音色是必填的。
+              (jimengRequiresVoice && !data.jimengVoiceId)
             }
             onClick={() => void handleGenerate()}
             className="nodrag mt-auto flex h-8 items-center justify-center gap-1.5 rounded-md bg-accent text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-45"
@@ -1704,13 +2484,13 @@ export const AudioGenNode = memo(function AudioGenNode({
         id="target"
         type="target"
         position={Position.Left}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <Handle
         id="source"
         type="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <NodeResizeHandle
         minWidth={AUDIO_GEN_NODE_MIN_WIDTH}

@@ -246,6 +246,102 @@ html[data-platform='macos'] #root {
 
 .react-flow .react-flow__handle {
   z-index: 3;
+  /* 连接点不要描边、不要深色底：各节点类名里的 `!border-[8px] !border-surface-dark`
+     会画出一个黑圈，这里统一压掉，只留一个强调色小圆点(见下面的 ::before)。
+     `!important` 用来盖过 Tailwind 的 `!` 工具类。 */
+  border: 0 !important;
+  background: transparent !important;
+  /* 热区盒子现在整体落在节点内侧（见下面的锚点说明），24px 会压住节点边缘
+     24px 的内容、也会挡住边框上的缩放热区，所以统一收敛到 16px；
+     圆的视觉大小由 ::before 的 8px 决定，和热区无关。 */
+  width: 16px !important;
+  height: 16px !important;
+}
+
+/* ── 端口锚点与热区盒子必须对齐 ───────────────────────────────────────────
+ *
+ * React Flow 算连线端点用的是 `getHandlePosition()`：Left 取盒子左边缘(x)、
+ * Right 取右边缘(x+width)、Top 取上边缘(y)、Bottom 取下边缘(y+height) ——
+ * 也就是「盒子外缘」，不是盒子中心。
+ *
+ * 而它自己的样式又用 `translate(-50%, -50%)` 把盒子骑在节点边框上，
+ * 于是锚点比边框再往外偏半个盒子。默认 6px 盒子时只偏 3px，看着是连上的；
+ * 我们把点击热区放大到 24px 之后，这半个盒子变成 12px —— 连线就停在离圆点
+ * 一段距离的地方（用户截图里的断口）。
+ *
+ * 修法：取消沿轴向的位移，把盒子整体推进节点内侧，让「外缘」正好落在
+ * 节点边框上；圆点也画在同一外缘。这样锚点 = 圆点中心 = 节点边框，三者重合。
+ */
+.react-flow .react-flow__handle-left {
+  left: 0;
+  transform: translateY(-50%);
+}
+
+.react-flow .react-flow__handle-right {
+  right: 0;
+  transform: translateY(-50%);
+}
+
+.react-flow .react-flow__handle-top {
+  top: 0;
+  transform: translateX(-50%);
+}
+
+.react-flow .react-flow__handle-bottom {
+  bottom: 0;
+  transform: translateX(-50%);
+}
+
+/* 连接点的视觉本体：8px 强调色圆点，画在盒子的「锚点边」上 ——
+   与连线端点、节点边框三线合一。24px / 28px 的点击热区仍由各节点的
+   `!h-6 !w-6` / `!h-7 !w-7` 决定。 */
+.react-flow .react-flow__handle::before {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  content: "";
+  transform: translate(-50%, -50%);
+  border-radius: 9999px;
+  background: rgb(var(--accent-rgb));
+  pointer-events: none;
+}
+
+.react-flow .react-flow__handle-right::before {
+  left: 100%;
+}
+
+.react-flow .react-flow__handle-top::before {
+  left: 50%;
+  top: 0;
+}
+
+.react-flow .react-flow__handle-bottom::before {
+  left: 50%;
+  top: 100%;
+}
+
+/* 悬停时的「+」气泡同样贴到锚点上，否则它会飘在圆点内侧 12px 处。 */
+.react-flow .react-flow__handle::after {
+  left: 0;
+}
+
+.react-flow .react-flow__handle-right::after {
+  left: 100%;
+}
+
+.react-flow .react-flow__handle-top::after,
+.react-flow .react-flow__handle-bottom::after {
+  left: 50%;
+}
+
+.react-flow .react-flow__handle-top::after {
+  top: 0;
+}
+
+.react-flow .react-flow__handle-bottom::after {
+  top: 100%;
 }
 
 /* 所有类型节点使用同一套选中描边，不改变节点自身亮度。 */

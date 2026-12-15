@@ -5,6 +5,8 @@
 // base_url 通过 GenerateRequest.extra_params["provider_base_url"] 传入,
 // API Key 通过 set_api_key("custom:<id>", key) 按平台存储。
 // ---------------------------------------------------------------------------
+mod chat;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1038,67 +1040,7 @@ transfer-encoding={}；request_id={}。本次请求平台已受理，这类断�
         model: &str,
         messages: &[(String, serde_json::Value)],
     ) -> Result<String, AIError> {
-        let client = Self::build_client();
-        let normalized_base = base_url
-            .trim_end_matches('/')
-            .trim_end_matches("/v1")
-            .trim_end_matches('/');
-        let endpoint = format!("{}/v1/chat/completions", normalized_base);
-        let message_payload: Vec<Value> = messages
-            .iter()
-            .map(|(role, content)| json!({ "role": role, "content": content }))
-            .collect();
-        let body = json!({
-            "model": model,
-            "messages": message_payload,
-            "temperature": 0.4,
-        });
-
-        // media 信封的请求体含全部参考图, 同样是 MB 级上传: 抖动就重投
-        let response = Self::send_image_request("media 提交", &endpoint, || {
-            client
-                .post(&endpoint)
-                .bearer_auth(api_key)
-                .header("Accept-Encoding", "identity")
-                .json(&body)
-        })
-        .await?;
-        let (status, body_text) =
-            Self::read_response_text(response, "/v1/chat/completions").await?;
-        let payload: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
-
-        if !status.is_success() {
-            let message = payload
-                .get("error")
-                .and_then(|value| value.get("message"))
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if body_text.trim().is_empty() {
-                        format!("HTTP {} 空响应体", status)
-                    } else {
-                        body_text.chars().take(400).collect()
-                    }
-                });
-            return Err(AIError::TaskFailed(format!(
-                "HTTP {}: {}{}",
-                status,
-                message,
-                prompt_policy_hint(&body_text)
-            )));
-        }
-
-        payload
-            .get("choices")
-            .and_then(|value| value.as_array())
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("message"))
-            .and_then(|message| message.get("content"))
-            .and_then(|content| content.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| {
-                AIError::TaskFailed("chat completion 响应缺少 choices[0].message.content".into())
-            })
+        chat::complete(base_url, api_key, model, messages).await
     }
 
     /// 仅检查 Base URL 是否可达(不依赖 API Key,供「验证链接」使用)

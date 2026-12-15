@@ -30,6 +30,7 @@ import { applyLocalReferenceSection, type LocalReferenceAsset } from "@/features
 import { getDefaultVideoModelId, getVideoModel } from "@/features/canvas/models";
 import { graphImageResolver } from "@/features/canvas/application/canvasServices";
 import { readLiveInputText } from "@/features/canvas/application/liveInputText";
+import { deliverAudioPrompt } from "@/features/canvas/application/deliverAudioPrompt";
 import { CURRENT_RUNTIME_SESSION_ID } from "@/features/canvas/application/generationErrorReport";
 import { isQuickGenerationRunActive } from "@/features/canvas/application/quickGenerationRunState";
 import { useThumbnailFallback } from "@/features/canvas/ui/useCanvasImageSource";
@@ -102,6 +103,9 @@ const QUICK_INPUT_HANDLES = {
   characterAssets: "quick-character-assets-input",
   propAssets: "quick-prop-assets-input",
 } as const;
+
+// 圆点、热区和连线锚点统一由 index.css 的 Handle 样式绘制。
+const QUICK_INPUT_HANDLE_CLASS = "!top-1/2";
 
 /** 节点上三个平行的资产候选框：场景站位 / 场景角色候选 / 道具。 */
 type QuickAssetPickerKind = "scene" | "character" | "prop";
@@ -183,7 +187,7 @@ const CinematicMediaThumb = memo(({ source, alt }: { source: string | null | und
 CinematicMediaThumb.displayName = "CinematicMediaThumb";
 
 export const CinematicStudioNode = memo(({ id, data, selected, width, height }: CinematicStudioNodeProps) => {
-  const { i18n } = useTranslation();
+  const { i18n, t } = useTranslation();
   const updateNodeInternals = useUpdateNodeInternals();
   const setSelectedNode = useCanvasStore((state) => state.setSelectedNode);
   const { nodes, edges } = useCanvasInputGraph();
@@ -628,6 +632,11 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
     [data.quickPromptFormat],
   );
   const quickPromptFormatId = quickPromptFormat.id;
+  const isAudioPromptFormat = quickPromptFormat.outputKind === "audio";
+  /** 音频格式的「按总时长排时间轴」开关（默认关：只给总时长不授权切分）。 */
+  const audioTimelineAuthorized = data.quickAudioTimeline === true;
+  const formatDescription = (format: typeof quickPromptFormat) =>
+    format.descriptionKey ? t(format.descriptionKey) : format.description;
   const handleQuickPromptLangChange = useCallback(
     (lang: Locale) => {
       updateNodeData(id, { quickPromptLang: lang });
@@ -975,8 +984,8 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
       // 先取一份「当前」的风格 / 梗概：补交防抖中的文本节点编辑，再从 store 现算。
       // 必须在取锁之前完成 —— 下面这条分支会直接 return，以前会把互斥锁永久留在手上。
       const quickInputs = resolveQuickInputs();
-      if (!quickInputs.style || !quickInputs.synopsis) {
-        setQuickError("请先填写风格/质量和故事梗概。");
+      if (!quickInputs.synopsis || (!isAudioPromptFormat && !quickInputs.style)) {
+        setQuickError(t(isAudioPromptFormat ? "promptStudio.audioBriefRequired" : "promptStudio.videoBriefRequired"));
         return;
       }
       quickGenerationLockRef.current = true;
@@ -1049,6 +1058,8 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
             ...(quickPromptAssets.propAssets.length || stagingContext.props.length
               ? { props: [...withProjectMetadata(quickPromptAssets.propAssets), ...stagingContext.props] }
               : {}),
+            // 音频格式专用授权：只有用户勾了「按总时长排时间轴」才切分。
+            ...(isAudioPromptFormat && audioTimelineAuthorized ? { audioTimelineAuthorized: true } : {}),
           },
           quickPromptLang,
           selectedSettings,
@@ -1058,6 +1069,27 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
         // 取消发生在上游返回之前（或等待资产库读盘期间）：直接丢弃这次结果，
         // 既不写 quickPrompt，也不建下游视频节点。
         if (!isCurrentRun()) return;
+        if (isAudioPromptFormat) {
+          deliverAudioPrompt(rawPrompt, {
+            savePrompt: (prompt) => updateNodeData(id, {
+              quickPrompt: prompt,
+              lastPromptPreview: prompt,
+              quickReferenceImages: [...quickPromptAssets.referenceImages, ...stagingContext.referenceImages],
+              studioReferenceImages: [...quickPromptAssets.referenceImages, ...stagingContext.referenceImages],
+              studioReferenceAudio: quickPromptAssets.referenceAudio,
+            }),
+            // 直接建 AI 音频节点并填好提示词：音频格式的产出就是要拿去出声音的，
+            // 以前落到只读文本节点上，用户还得自己再复制一遍。
+            createAudioNode: (content) => addNode(
+              CANVAS_NODE_TYPES.audioGen,
+              findNodePosition(id, 420, 360),
+              { prompt: content },
+            ),
+            connectResult: (resultId) => { addEdge(id, resultId); },
+            selectResult: setSelectedNode,
+          });
+          return;
+        }
         // 人物音频引用统一成人可读的规范句：`使用 @音频N 作为 @角色 的唯一人声参考。`
         // @音频N 同时是画布的规范标记（视频节点「引用」按钮插入的就是它），
         // AI 输出里可能写成 [audioN] / @audioN 或旧式「声音参考：」，在落节点前一次收敛。
@@ -1145,11 +1177,16 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
       }
     },
     [
+      addEdge,
+      addNode,
+      audioTimelineAuthorized,
       cinematicMirrorNames,
       defaultChatSettings,
+      findNodePosition,
       handleSendToVideo,
       hasQuickStagingData,
       id,
+      isAudioPromptFormat,
       propImageSources,
       quickChatModel,
       quickChatProvider,
@@ -1159,7 +1196,9 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
       quickPromptLang,
       quickStaging,
       resolveQuickInputs,
+      setSelectedNode,
       studioProjectId,
+      t,
       updateNodeData,
     ],
   );
@@ -1236,7 +1275,7 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
             id={QUICK_INPUT_HANDLES.style}
             position={Position.Left}
             title="接入上游文本：风格 / 质量"
-            className="!left-[-13px] !top-1/2 !h-2.5 !w-2.5 !-translate-y-1/2 !border-surface-dark !bg-accent"
+            className={QUICK_INPUT_HANDLE_CLASS}
           />
           <span className="flex shrink-0 items-center justify-between gap-2">
             风格 / 质量
@@ -1279,7 +1318,7 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
             id={QUICK_INPUT_HANDLES.synopsis}
             position={Position.Left}
             title="接入上游文本：故事梗概"
-            className="!left-[-13px] !top-1/2 !h-2.5 !w-2.5 !-translate-y-1/2 !border-surface-dark !bg-accent"
+            className={QUICK_INPUT_HANDLE_CLASS}
           />
           <span className="flex shrink-0 items-center justify-between gap-2">
             故事梗概
@@ -1361,7 +1400,7 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
                 id={inputHandleId}
                 position={Position.Left}
                 title={`接入上游${label}：图片、音频或视频`}
-                className="!left-[-13px] !top-1/2 !h-2.5 !w-2.5 !-translate-y-1/2 !border-surface-dark !bg-accent"
+                className={QUICK_INPUT_HANDLE_CLASS}
               />
               <p className="mb-1 flex items-center justify-between gap-2 text-[10px] text-text-muted">
                 <span className="flex min-w-0 items-center gap-1">
@@ -1600,7 +1639,8 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
               className="nodrag flex h-8 w-full min-w-0 items-center gap-1.5 rounded border border-[rgba(255,255,255,0.16)] bg-black/25 px-2 text-left transition-colors hover:border-[rgba(255,255,255,0.32)] focus:border-accent"
               aria-label="提示词格式"
               aria-expanded={isPromptFormatPickerOpen}
-              title={quickPromptFormat.description}
+              title={formatDescription(quickPromptFormat)}
+              disabled={quickGenerating}
               onClick={() => setIsPromptFormatPickerOpen((current) => !current)}
             >
               <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-text">
@@ -1647,7 +1687,7 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
                         </div>
                         {format.description ? (
                           <p className="mt-0.5 line-clamp-2 text-[10px] leading-snug text-text-muted">
-                            {format.description}
+                            {formatDescription(format)}
                           </p>
                         ) : null}
                       </button>
@@ -1658,13 +1698,34 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
             ) : null}
           </div>
         </div>
+        {isAudioPromptFormat ? (
+          <>
+            <p className="text-[10px] leading-snug text-text-muted">{t("promptStudio.audioFormatHelp")}</p>
+            {/* 默认不勾：SeedAudio 手册认为「只给总时长」不构成分段授权。
+                勾上才在请求里写入时间轴授权，成品才会出现 [0.0-1.6s] 这类标签。 */}
+            <label className="nodrag flex items-start gap-1.5 text-[10px] text-text-muted">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-3 w-3 shrink-0 accent-accent"
+                checked={audioTimelineAuthorized}
+                onChange={(event) => updateNodeData(id, { quickAudioTimeline: event.target.checked })}
+                onClick={(event) => event.stopPropagation()}
+                onMouseDown={(event) => event.stopPropagation()}
+              />
+              <span className="flex-1 leading-snug">
+                {t("promptStudio.audioTimelineLabel")}
+                <span className="mt-0.5 block text-text-muted/70">{t("promptStudio.audioTimelineHint")}</span>
+              </span>
+            </label>
+          </>
+        ) : null}
       </section>
 
       <Handle
         type="source"
         id="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <NodeResizeHandle
         minWidth={CINEMATIC_STUDIO_NODE_MIN_WIDTH}

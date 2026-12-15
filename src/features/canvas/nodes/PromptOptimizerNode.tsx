@@ -838,8 +838,8 @@ export const PromptOptimizerNode = memo(({
         onTitleChange={(nextTitle) => updateNodeData(id, { displayName: nextTitle })}
       />
 
-      <Handle id="target" type="target" position={Position.Left} className="!h-2 !w-2 !border-surface-dark !bg-accent" />
-      <Handle id="source" type="source" position={Position.Right} className="!h-2 !w-2 !border-surface-dark !bg-accent" />
+      <Handle id="target" type="target" position={Position.Left} className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent" />
+      <Handle id="source" type="source" position={Position.Right} className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent" />
 
       <NodeResizeHandle
         minWidth={MIN_WIDTH}

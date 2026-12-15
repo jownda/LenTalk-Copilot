@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { ChevronRight, LayoutGrid } from "lucide-react";
 import { UiButton, UiInput, UiModal } from "@/components/ui";
 import {
-  checkJimengCanvasCliLogin,
   listJimengCanvasProjects,
   logoutJimengCanvasCli,
   queryJimengCanvasCliStatus,
-  startJimengCanvasCliLogin,
+  type JimengCanvasUpdateStatus,
   type JimengCanvasCliStatus,
   type JimengCanvasProject,
 } from "@/commands/jimengCanvasCli";
 import { jimengCliCloseLoginWindow, jimengCliOpenLoginWindow } from "@/commands/ai";
+import { runJimengCanvasLogin } from "@/features/settings/jimengCanvasLogin";
+import { runJimengCanvasAutoUpdate } from "@/features/settings/jimengCanvasAutoUpdate";
 import { useJimengCanvasCliStore } from "@/stores/jimengCanvasCliStore";
 import { useProjectStore } from "@/stores/projectStore";
 import { ensureJimengCanvasProject } from "@/features/canvas/application/jimengCanvasProject";
@@ -23,16 +25,19 @@ import {
 /** 即梦画布 CLI 的安装脚本（与 `dreamina` 的 /cli 同构，程序名是 dreamina-canvas）。 */
 const CANVAS_CLI_INSTALL = "curl -fsSL https://jimeng.jianying.com/canvas-cli | bash";
 const CANVAS_CLI_DOC = "https://bytedance.larkoffice.com/wiki/QO66wGahSiakEHkJbxIcNBtDnAc";
-const POLL_INTERVAL_MS = 500;
-/** 单次 `auth wait` 会阻塞约 4 秒, 5 分钟足够走完扫码/登录。 */
-const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 
 export function JimengCanvasCliSettings() {
+  const { t } = useTranslation();
   const executable = useJimengCanvasCliStore((state) => state.executable);
   const setExecutable = useJimengCanvasCliStore((state) => state.setExecutable);
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(executable);
   const [busy, setBusy] = useState(false);
+  const autoUpdate = useJimengCanvasCliStore((state) => state.autoUpdate);
+  const setAutoUpdate = useJimengCanvasCliStore((state) => state.setAutoUpdate);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateMessage, setUpdateMessage] = useState("");
+  const [updateStatus, setUpdateStatus] = useState<JimengCanvasUpdateStatus | null>(null);
   const [message, setMessage] = useState("");
   const [failed, setFailed] = useState(false);
   const [status, setStatus] = useState<JimengCanvasCliStatus | null>(null);
@@ -42,10 +47,9 @@ export function JimengCanvasCliSettings() {
     userCode: string;
     deviceCode: string;
   } | null>(null);
-  const timerRef = useRef<number | null>(null);
-  const pollingRef = useRef(false);
+  const loginLockRef = useRef(false);
+  const loginProgressTimerRef = useRef<number | null>(null);
   const statusRequestRef = useRef<Promise<JimengCanvasCliStatus | null> | null>(null);
-  const forceRef = useRef(false);
   /**
    * 每次发起授权自增，用来作废上一轮的轮询回调。
    *
@@ -145,21 +149,10 @@ export function JimengCanvasCliSettings() {
     [currentProjectId]
   );
 
-  const stopPolling = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-    pollingRef.current = false;
+  useEffect(() => () => {
+    loginSeqRef.current += 1;
+    if (loginProgressTimerRef.current !== null) window.clearInterval(loginProgressTimerRef.current);
   }, []);
-
-  useEffect(
-    () => () => {
-      loginSeqRef.current += 1;
-      stopPolling();
-    },
-    [stopPolling],
-  );
 
   const refreshStatus = useCallback(async () => {
     // 卡片挂载、打开面板、每次 executable 变化都会触发一次。复用同一个在途请求 ——
@@ -189,126 +182,105 @@ export function JimengCanvasCliSettings() {
 
   // 打开密钥页时探测一次，卡片上能直接看到版本/登录态。
   useEffect(() => {
-    void refreshStatus();
+    if (!loginLockRef.current) void refreshStatus();
   }, [refreshStatus]);
 
-  /** 打开授权页：优先应用内内置窗口（与即梦 CLI 的登录窗口共用一份会话），失败退回系统浏览器。 */
+  /** 默认使用系统浏览器，避免嵌入式 WebView 的扫码跳转和第三方会话兼容问题。 */
   const openAuthPage = useCallback(async (uri: string, force: boolean) => {
-    try {
-      const result = await jimengCliOpenLoginWindow(uri, {
-        resetSession: force,
-        title: "即梦画布授权",
-      });
-      if (result.opened) {
-        return;
-      }
-    } catch {
-      // 内置窗口不可用时继续往下兜底。
-    }
     try {
       const { openUrl } = await import("@tauri-apps/plugin-opener");
       await openUrl(uri);
+      return;
     } catch {
-      setMessage(`请在浏览器手动打开: ${uri}`);
+      const result = await jimengCliOpenLoginWindow(uri, {
+        resetSession: force,
+        title: t("jimengCanvasLogin.authTitle"),
+      }).catch(() => null);
+      if (!result?.opened) setMessage(t("jimengCanvasLogin.openManually", { uri }));
+    }
+  }, [t]);
+
+  const startLogin = useCallback(async (force: boolean) => {
+    // React 状态提交前也拦住双击，避免发第二份 challenge 作废前一份。
+    if (loginLockRef.current) return;
+    loginLockRef.current = true;
+    setLoginState("opening");
+    setFailed(false);
+    setChallenge(null);
+    setMessage(t("jimengCanvasLogin.preparing"));
+    const seq = ++loginSeqRef.current;
+    let waitingStartedAt: number | undefined;
+    try {
+      const next = await runJimengCanvasLogin(draft.trim() || executable, force, {
+        isCurrent: () => loginSeqRef.current === seq,
+        onPrepared: (command) => {
+          setExecutable(command);
+          setDraft(command);
+          setMessage(t("jimengCanvasLogin.requesting"));
+        },
+        onChallenge: (auth) => {
+          setChallenge({ uri: auth.verificationUri!, userCode: auth.userCode ?? "", deviceCode: auth.deviceCode! });
+        },
+        openPage: (uri) => openAuthPage(uri, force),
+        onWaiting: () => {
+          setLoginState("polling");
+          waitingStartedAt ??= Date.now();
+          if (loginProgressTimerRef.current !== null) return;
+          setMessage(t("jimengCanvasLogin.waiting", { seconds: 0 }));
+          loginProgressTimerRef.current = window.setInterval(() => {
+            if (seq === loginSeqRef.current) {
+              setMessage(t("jimengCanvasLogin.waiting", { seconds: Math.floor((Date.now() - waitingStartedAt!) / 1000) }));
+            }
+          }, 1000);
+        },
+      });
+      if (seq !== loginSeqRef.current || !next) return;
+      setStatus(next);
+      setChallenge(null);
+      void jimengCliCloseLoginWindow().catch(() => {});
+      setMessage(next.account ? t("jimengCanvasLogin.loggedInAs", { account: next.account }) : t("jimengCanvasLogin.success"));
+    } catch (error) {
+      if (seq !== loginSeqRef.current) return;
+      setFailed(true);
+      const reason = error instanceof Error ? error.message : String(error);
+      setMessage(reason.startsWith("jimengCanvasLogin.") ? t(reason) : reason);
+    } finally {
+      if (loginProgressTimerRef.current !== null) {
+        window.clearInterval(loginProgressTimerRef.current);
+        loginProgressTimerRef.current = null;
+      }
+      if (seq === loginSeqRef.current) {
+        loginLockRef.current = false;
+        setLoginState("idle");
+      }
+    }
+  }, [draft, executable, openAuthPage, setExecutable, t]);
+
+  /**
+   * 手动「检查更新」。
+   *
+   * 和启动时那次走同一套命令（`manual=true` 会跳过 6 小时节流），区别只是结果要显示出来：
+   * 启动那次失败是静默的，这里失败必须能看见原因。
+   */
+  const handleCheckUpdate = useCallback(async () => {
+    setUpdateBusy(true);
+    setUpdateMessage("");
+    try {
+      const status = await runJimengCanvasAutoUpdate({ manual: true });
+      if (!status) {
+        setUpdateMessage("检查失败（详见日志）");
+        return;
+      }
+      setUpdateStatus(status);
+      setUpdateMessage(status.message);
+      if (status.message.startsWith("已更新到")) {
+        // 命令名/模型清单可能跟着变了，顺手把目录也刷新一遍。
+        void refreshJimengCatalog();
+      }
+    } finally {
+      setUpdateBusy(false);
     }
   }, []);
-
-  const startLogin = useCallback(
-    async (force: boolean) => {
-      forceRef.current = force;
-      setLoginState("opening");
-      setFailed(false);
-      setMessage(force ? "正在为「切换账号」重新申请授权…" : "正在申请授权链接…");
-      stopPolling();
-      // 作废上一轮：它可能正带着已被新码废掉的 device_code 在飞行中。
-      const seq = (loginSeqRef.current += 1);
-      /** 只允许本轮结束自己的计时器，避免旧回调把新一轮的轮询停掉。 */
-      const stopThisPolling = () => {
-        if (seq !== loginSeqRef.current) return;
-        stopPolling();
-      };
-      try {
-        const result = await startJimengCanvasCliLogin(executable, { force });
-        if (seq !== loginSeqRef.current) return;
-        if (!result.needAuth) {
-          setLoginState("idle");
-          setMessage(result.message || "当前已登录");
-          await refreshStatus();
-          return;
-        }
-        if (!result.verificationUri) {
-          throw new Error(result.message || "未拿到授权链接");
-        }
-        setChallenge({
-          uri: result.verificationUri,
-          userCode: result.userCode ?? "",
-          deviceCode: result.deviceCode ?? "",
-        });
-        await openAuthPage(result.verificationUri, force);
-        if (seq !== loginSeqRef.current) return;
-        setLoginState("polling");
-        setMessage("等待在窗口中完成授权…");
-        const deviceCode = result.deviceCode ?? "";
-        const startedAt = Date.now();
-        timerRef.current = window.setInterval(async () => {
-          // 队列里可能还压着上一轮的定时器，带着旧码的错误结果不许影响本轮。
-          if (seq !== loginSeqRef.current) return;
-          // 上一轮 `auth wait` 还没返回就别叠进程。
-          if (pollingRef.current) return;
-          pollingRef.current = true;
-          try {
-            const check = await checkJimengCanvasCliLogin(executable, deviceCode);
-            if (seq !== loginSeqRef.current) return;
-            if (check.success) {
-              stopThisPolling();
-              setLoginState("idle");
-              setChallenge(null);
-              void jimengCliCloseLoginWindow().catch(() => {});
-              const next = await refreshStatus();
-              setMessage(
-                next?.account ? `已登录：${next.account}` : check.message || "登录成功"
-              );
-              return;
-            }
-            if (Date.now() - startedAt >= LOGIN_TIMEOUT_MS) {
-              stopThisPolling();
-              setLoginState("idle");
-              setFailed(true);
-              setMessage("等待授权超时，请重新点登录。");
-              return;
-            }
-            setMessage(
-              `等待授权完成…（已等待 ${Math.round((Date.now() - startedAt) / 1000)} 秒）`
-            );
-          } catch (error) {
-            if (seq !== loginSeqRef.current) return;
-            // 授权码过期 / profile 冲突这类错误要立刻报出来, 别干等到 5 分钟。
-            stopThisPolling();
-            setLoginState("idle");
-            setFailed(true);
-            const message = error instanceof Error ? error.message : String(error);
-            setMessage(
-              /过期|expired/i.test(message)
-                ? "这次授权码已失效：每点一次授权都会发放新码并作废上一个。请重新点一次，并在窗口里一次完成授权，中间不要再点。"
-                : message
-            );
-          } finally {
-            // 只有本轮才能释放防重入闸门，否则会和下一轮的请求叠在一起。
-            if (seq === loginSeqRef.current) {
-              pollingRef.current = false;
-            }
-          }
-        }, POLL_INTERVAL_MS);
-      } catch (error) {
-        if (seq !== loginSeqRef.current) return;
-        stopPolling();
-        setLoginState("idle");
-        setFailed(true);
-        setMessage(error instanceof Error ? error.message : String(error));
-      }
-    },
-    [executable, openAuthPage, refreshStatus, stopPolling]
-  );
 
   const saveAndCheck = useCallback(async () => {
     setBusy(true);
@@ -451,7 +423,7 @@ export function JimengCanvasCliSettings() {
           </p>
 
           <div className="space-y-1">
-            <p className="text-xs text-text-muted">安装（Windows 可在 Git Bash 里执行）：</p>
+            <p className="text-xs text-text-muted">{t("jimengCanvasLogin.installHelp")}</p>
             <code className="block select-all overflow-x-auto rounded bg-bg-dark px-2 py-1.5 text-[11px]">
               {CANVAS_CLI_INSTALL}
             </code>
@@ -461,7 +433,7 @@ export function JimengCanvasCliSettings() {
             <span className="text-xs">可执行命令</span>
             <UiInput
               value={draft}
-              disabled={busy}
+              disabled={busy || busyLogin}
               onChange={(event) => setDraft(event.target.value)}
               placeholder="dreamina-canvas"
             />
@@ -473,6 +445,36 @@ export function JimengCanvasCliSettings() {
           <UiButton size="sm" disabled={busy || busyLogin} onClick={() => void saveAndCheck()}>
             {busy ? "检测中…" : "保存并检测"}
           </UiButton>
+
+          {/* 自动更新：这个 CLI 升级会改命令名（1.5.0 起 model list → model ls）和必填参数，
+              不跟版的表现是「模型列表空了、音色选不了」，所以默认开着。 */}
+          <div className="space-y-2 rounded border border-border-dark bg-bg-dark/40 p-2">
+            <label className="flex items-start justify-between gap-3">
+              <span>
+                <span className="block text-xs text-text-dark">自动更新</span>
+                <span className="mt-0.5 block text-[11px] leading-4 text-text-muted">
+                  每次打开 LenTalk 检查一次，有新版就静默装好；升级会修命令改名一类的兼容问题。
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                checked={autoUpdate}
+                onChange={(event) => setAutoUpdate(event.target.checked)}
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <UiButton size="sm" disabled={updateBusy || busyLogin} onClick={() => void handleCheckUpdate()}>
+                {updateBusy ? "检查中…" : "检查更新"}
+              </UiButton>
+              <span className="text-[11px] text-text-muted">
+                {updateMessage ||
+                  (updateStatus?.currentVersion
+                    ? `当前 v${updateStatus.currentVersion}`
+                    : "还没检查过")}
+              </span>
+            </div>
+          </div>
 
           {/* 状态 / 登录 */}
           <div className="space-y-2 border-t border-border-dark pt-4">
@@ -499,7 +501,7 @@ export function JimengCanvasCliSettings() {
                 </UiButton>
               ) : status?.loggedIn ? (
                 <>
-                  <UiButton size="sm" variant="primary" onClick={() => void startLogin(true)}>
+                  <UiButton size="sm" disabled={busy || updateBusy} variant="primary" onClick={() => void startLogin(true)}>
                     切换账号
                   </UiButton>
                   <UiButton size="sm" onClick={() => void handleLogout()}>
@@ -507,13 +509,14 @@ export function JimengCanvasCliSettings() {
                   </UiButton>
                 </>
               ) : (
-                <UiButton size="sm" variant="primary" onClick={() => void startLogin(false)}>
+                <UiButton size="sm" disabled={busy || updateBusy} variant="primary" onClick={() => void startLogin(false)}>
                   一键登录
                 </UiButton>
               )}
               <button
                 type="button"
                 className="text-xs text-accent hover:underline"
+                disabled={busyLogin}
                 onClick={() => void refreshStatus()}
               >
                 重新检测
@@ -529,7 +532,7 @@ export function JimengCanvasCliSettings() {
                 <button
                   type="button"
                   className="ml-auto shrink-0 text-[11px] font-medium text-accent hover:underline"
-                  onClick={() => void openAuthPage(challenge.uri, forceRef.current)}
+                  onClick={() => void openAuthPage(challenge.uri, false)}
                 >
                   重新打开授权页
                 </button>

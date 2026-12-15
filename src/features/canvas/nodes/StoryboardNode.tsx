@@ -1377,13 +1377,13 @@ export const StoryboardNode = memo(({ id, data, selected, width, height }: Story
         type="target"
         id="target"
         position={Position.Left}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <Handle
         type="source"
         id="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <NodeResizeHandle
         minWidth={STORYBOARD_NODE_WIDTH_PX}

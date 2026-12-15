@@ -12,6 +12,7 @@
  * 有字符串包含式断言，改了要同步改断言。
  */
 import type { Locale } from "../i18n";
+import { seedAudio15Format } from "./seedAudioPromptFormat";
 // SKILL.md 全文 + 全部 references / templates / examples 附录，由
 // `node scripts/import-agent-skill.mjs docs/skills/realistic-close-combat --extra templates,examples`
 // 编译进源码。改 skill 就重跑脚本，不要在这里手写摘要 —— 摘要等于替用户删规则。
@@ -27,14 +28,22 @@ export interface QuickPromptFormatContext {
   /** 给模型看的输出语言描述，如 "clear, cinematic Chinese" */
   outputLanguage: string;
   locale: Locale;
+  /**
+   * 音频格式专用：用户是否显式授权按总时长编排时间轴（节点上的开关）。
+   * 其余格式忽略此字段。
+   */
+  audioTimelineAuthorized?: boolean;
 }
 
 export interface QuickPromptFormat {
   id: string;
+  /** 缺省沿用视频链路；音频格式输出纯文本，不套视频引用和段落。 */
+  outputKind?: "video" | "audio";
   /** UI 上显示的名字 */
   name: string;
   /** 一句话说明，用于 hover 提示 */
   description: string;
+  descriptionKey?: string;
   /** user 消息的首行：一句话点明「要产出什么」 */
   userLead: string;
   /**
@@ -49,6 +58,9 @@ export interface QuickPromptFormat {
    * 判为未完成并追一次，不会当成提示词落到节点上。
    */
   requiredHeadings?: string[];
+  /** 支持短自然语言成品的格式可自行判断完成度。 */
+  isResultComplete?: (text: string) => boolean;
+  retryInstruction?: string;
   /** system 规则正文 */
   buildSystem: (context: QuickPromptFormatContext) => string;
 }
@@ -70,6 +82,7 @@ const seedance25: QuickPromptFormat = {
       "Put spatial facts before aesthetic prose. State first-frame occupancy, screen-left/right placement, body orientation, gaze direction, landmark proximity, distance and required hand/prop states whenever the brief makes them relevant. Required subjects must be visible in the first frame; use a short positive lock and a local no-failure lock only when it prevents a specific risk.",
       "Select optics and camera only from story needs. State the camera side, framing, lens outcome, movement, trigger, stop point and response to action when relevant. Keep multi-shot continuity stable and include a cut only when the story supplies a reason. Preserve physical cause and effect, contact, weight, momentum, materials, weather and light direction; never allow floaty motion, arbitrary coverage or flat front light.",
       "Build ACTION TIMING as physically achievable chronological time blocks when a duration or sequence is supplied. Each block describes one visible event with subject position, action, camera response, critical prop state, physics and audio where relevant. Dialogue contains only supplied quoted lines: no ad-libs, narration, subtitles, captions or unrequested offscreen voices.",
+      "Every character line belongs only to its ACTION TIMING time block, copied verbatim and attributed to its speaker. AUDIO carries ambience, SFX, score, subtitles and per-character voice identity only, and must never repeat a line; FORMAT MODE must never restate line text either.",
       // FORMAT MODE 只承载「怎么组织这次生成」。画幅比例 / 时长（秒数）/ 帧率是生成时在
       // 视频节点上选的平台参数，写进提示词正文只会与节点设置打架，因此整段禁止出现。
       "Keep FORMAT MODE to generation organization only: whether this is a single generation or a multi-segment generation, how many segments there are, and the order and physical character of the connections between them. FORMAT MODE must never state an aspect ratio (for example 16:9, 9:16 or 1:1), a resolution, a duration, a second count or a timecode, or a frame rate (for example 24fps): those are platform parameters chosen when the video is generated, not prompt content. Never restate action, performance, dialogue, sound, lighting, optics or camera execution there either.",
@@ -386,6 +399,7 @@ const wuxiaCombat: QuickPromptFormat = {
 
 export const QUICK_PROMPT_FORMATS: QuickPromptFormat[] = [
   seedance25,
+  seedAudio15Format,
   minimaxH3,
   realisticCloseCombat,
   superpowerEnergyCombat,

@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "windows": { "nsis": { "compression": "zlib" } },
+    "resources": {
+      "resources/hypit-runtime/": "hypit-runtime/",
+      "resources/jimeng-canvas/": "jimeng-canvas/",
+      "resources/pajuben/": "pajuben/",
+      "resources/novel-downloader/": "novel-downloader/"
+    }
+  }
+}

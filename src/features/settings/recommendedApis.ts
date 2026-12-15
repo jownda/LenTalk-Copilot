@@ -3,6 +3,8 @@
 // 点「添加」→ 预填名称 / Base URL / 模型,保存后即可使用
 // ---------------------------------------------------------------------------
 
+import { RUNNINGHUB_INVITE_CN, RUNNINGHUB_INVITE_GLOBAL } from "./runningHubInviteLinks";
+
 export interface RecommendedApi {
   id: string;
   name: string;
@@ -956,7 +958,7 @@ export const recommendedApis: RecommendedApi[] = [
     id: 'runninghub',
     name: 'RunningHub 国际版',
     baseUrl: 'https://www.runninghub.ai',
-    registerUrl: 'https://www.runninghub.ai?inviteCode=gg6f774v',
+    registerUrl: RUNNINGHUB_INVITE_GLOBAL,
     summary: 'RunningHub 国际站(runninghub.ai): 每个模型即一个 OpenAPI 端点, 覆盖可灵 / Seedance / Vidu / 万相 / 海螺',
     // RH 币余额走 /uc/openapi/accountStatus(.ai 与 .cn 接口一致)。
     balanceKind: 'runninghub',
@@ -987,7 +989,7 @@ export const recommendedApis: RecommendedApi[] = [
     id: 'runninghub-cn',
     name: 'RunningHub 国内版',
     baseUrl: 'https://www.runninghub.cn',
-    registerUrl: 'https://www.runninghub.cn?inviteCode=0cthsuca',
+    registerUrl: RUNNINGHUB_INVITE_CN,
     summary: 'RunningHub 国内站(runninghub.cn): 每个模型即一个 OpenAPI 端点, 覆盖可灵 / Seedance / Vidu / 万相 / 海螺',
     // RH 币余额走 /uc/openapi/accountStatus(.ai 与 .cn 接口一致)。
     balanceKind: 'runninghub',

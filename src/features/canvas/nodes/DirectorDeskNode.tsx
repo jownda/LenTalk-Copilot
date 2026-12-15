@@ -337,13 +337,13 @@ export const DirectorDeskNode = memo(({ id, data, selected, width, height }: Dir
         type="target"
         id="target"
         position={Position.Left}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <Handle
         type="source"
         id="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <NodeResizeHandle minWidth={DIRECTOR_DESK_NODE_MIN_WIDTH} minHeight={DIRECTOR_DESK_NODE_MIN_HEIGHT} />
 

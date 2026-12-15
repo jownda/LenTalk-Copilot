@@ -4,6 +4,7 @@ import { assetToken } from "@/features/cinematicStudio/engine/asset-naming";
 import { cinematicAssetIdFromMirrorId } from "@/features/library/cinematicMirror";
 
 import { findQuickPromptFormat } from "./quickPromptFormats";
+import { buildSeedAudioPromptRequest } from "./seedAudioPromptRequest";
 
 /** 轻量模式中被明确选中的素材；图片序号与最终提示词的 [imageN] 一一对应。 */
 export interface QuickPromptAsset {
@@ -74,6 +75,13 @@ export interface QuickPromptInput {
   characterProfiles?: QuickPromptCharacterProfile[];
   /** 道具资产（含角色随身道具），已经带好 [imageN]。 */
   props?: QuickPromptAsset[];
+  /**
+   * 音频格式专用：用户是否显式授权「按总时长编排时间轴」。
+   *
+   * SeedAudio 手册把「只给总时长」视为**未**授权（不得自造分段），只有用户在节点上
+   * 勾了这个开关，请求里才带授权说明，成品才会出现时间标签。
+   */
+  audioTimelineAuthorized?: boolean;
 }
 
 type AssetBlockKind = "scene" | "character" | "prop";
@@ -262,6 +270,7 @@ export function buildQuickPromptRequest(
   // 格式决定 system 规则与 user 首行。查不到就回落默认（Seedance）——
   // 老节点没有该字段、或某个格式以后被删掉，都不该让生成中断。
   const format = findQuickPromptFormat(formatId);
+  if (format.outputKind === "audio") return buildSeedAudioPromptRequest(input, locale, format);
   const outputLanguage = locale === "zh" ? "clear, cinematic Chinese" : "clear cinematic English";
   const props = input.props ?? [];
   const allReferenceAssets = [

@@ -70,6 +70,23 @@ describe("本地 CLI 视频的提交前取消", () => {
     expect(await tauriAiGateway.cancelGenerateVideoJob(submitted.jobId)).toBe("canceled");
   });
 
+  it("同一次画布请求的生成和取消使用同一标识，缺省时也会补齐", async () => {
+    const generate = vi.spyOn(tauriAiGateway, "generateVideo").mockResolvedValue("C:/out/canvas.mp4");
+    try {
+      for (const clientJobId of ["canvas-request-1", undefined]) {
+        const payload = { ...basePayload("jimeng-canvas/seedance_2.5"), clientJobId };
+        const submitted = await tauriAiGateway.submitGenerateVideoJob(payload);
+        const sent = generate.mock.calls[generate.mock.calls.length - 1]?.[0];
+        expect(sent?.clientJobId).toBe(clientJobId ?? submitted.jobId);
+        await tauriAiGateway.cancelGenerateVideoJob(submitted.jobId);
+        expect(cancelLocalCliVideo).toHaveBeenLastCalledWith(sent?.clientJobId);
+      }
+      expect(generate).toHaveBeenCalledTimes(2);
+    } finally {
+      generate.mockRestore();
+    }
+  });
+
   it("后端回 false(已经交到平台) 时如实报 too_late, 不能谎报取消成功", async () => {
     cancelLocalCliVideo.mockResolvedValueOnce(false);
     const submitted = await tauriAiGateway.submitGenerateVideoJob(basePayload("jimeng-cli/seedance2.0"));

@@ -382,7 +382,10 @@ describe("collectSceneAssetIds", () => {
     expect(source).toContain("@char_demo_hero_base_v1 [image2]: 林警官 — hero");
     expect(source).not.toContain("Acting template: 肩膀始终绷紧，先屏住呼吸再看向对手。");
     expect(source).toContain("林警官 VOICE: @char_demo_hero_base_v1 [image2]; voice lock: 低沉、短句、尾音收紧。; voice reference: @audio1.");
-    expect(source).toContain("SHOT 1 (镜头 1): line: \"我听见了。\"");
+    // 台词只在动作节奏的时间块里出现一次；音频段只声明归属，不复述台词。
+    expect(source).toContain('says, "我听见了。"');
+    expect(source).not.toContain('line: "我听见了。"');
+    expect(source).toContain("Dialogue ownership: every character line lives only in its ACTION TIMING time block");
     expect(source).toContain("After the final line, remain silent with no extra dialogue.");
     expect(source).toContain("@prop_demo_bag_base_v1 [image3]: 红色托特包 — red tote bag");
     expect(source).toContain("@char_demo_support_base_v1 [image4]: 阿俊 — support");
@@ -390,11 +393,11 @@ describe("collectSceneAssetIds", () => {
     expect(source).not.toContain("未出场角色");
     // The prop declaration names its holder with the same @ handle, as required
     // by Seedance. The character's image, appearance, and acting profile are
-    // declared once; holder, execution, dialogue order, and voice blocks reuse
-    // the same @ tag (always with [imageN], never a bare name). The first-frame
-    // block was intentionally removed from the final export and no longer
-    // contributes a reference.
-    expect((source.match(/@char_demo_hero_base_v1/g) ?? [])).toHaveLength(7);
+    // declared once; holder, execution, and voice blocks reuse the same @ tag
+    // (always with [imageN], never a bare name). The first-frame block was
+    // intentionally removed from the final export and the dialogue-order line
+    // no longer exists, so neither contributes a reference.
+    expect((source.match(/@char_demo_hero_base_v1/g) ?? [])).toHaveLength(6);
     expect((source.match(/@prop_demo_bag_base_v1/g) ?? [])).toHaveLength(1);
   });
 

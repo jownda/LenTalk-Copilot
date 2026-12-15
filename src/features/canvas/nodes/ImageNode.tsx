@@ -45,6 +45,7 @@ function resolveNodeDimension(value: number | undefined, fallback: number): numb
 
 export const ImageNode = memo(({ id, data, selected, type, width, height }: ImageNodeProps) => {
   const { t } = useTranslation();
+  const postEditStage = (data.jimengPostEdit as { stage?: string } | undefined)?.stage;
   const updateNodeInternals = useUpdateNodeInternals();
   const setSelectedNode = useCanvasStore((state) => state.setSelectedNode);
   const updateNodeData = useCanvasStore((state) => state.updateNodeData);
@@ -205,7 +206,7 @@ export const ImageNode = memo(({ id, data, selected, type, width, height }: Imag
           <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-red-300">
             <AlertTriangle className="h-7 w-7 opacity-90" />
             <span className="text-center text-[12px] font-medium leading-5 text-red-200">
-              {t('node.imageNode.generationFailed')}
+              {t(postEditStage === 'paused' ? 'jimengPostEdit.waitPaused' : postEditStage === 'approval' ? 'jimengPostEdit.creditTitle' : 'node.imageNode.generationFailed')}
             </span>
             <span className="max-h-[88px] overflow-y-auto break-words text-center text-[11px] leading-5 text-red-200/90">
               {generationError}
@@ -244,13 +245,13 @@ export const ImageNode = memo(({ id, data, selected, type, width, height }: Imag
         type="target"
         id="target"
         position={Position.Left}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <Handle
         type="source"
         id="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       {/*
         结果图片节点以前没有缩放把手（盒子尺寸只由画面反推），用户拖不了大小。

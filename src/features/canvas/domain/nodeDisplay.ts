@@ -6,6 +6,7 @@ import {
 } from './canvasNodes';
 
 export const DEFAULT_NODE_DISPLAY_NAME: Record<CanvasNodeType, string> = {
+  [CANVAS_NODE_TYPES.hypitStudio]: 'Hypit 视频工作室',
   [CANVAS_NODE_TYPES.upload]: '本地上传',
   [CANVAS_NODE_TYPES.imageEdit]: 'AI 图片',
   [CANVAS_NODE_TYPES.videoGen]: 'AI 视频',

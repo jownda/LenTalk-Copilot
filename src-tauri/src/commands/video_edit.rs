@@ -741,6 +741,168 @@ pub async fn probe_video_audio(
     .map_err(|error| format!("探测音轨失败: {error}"))?
 }
 
+/// 音画分离结果：画面文件（无音轨）与音轨文件。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvSplitResult {
+    pub video_path: String,
+    pub audio_path: String,
+    pub duration_sec: Option<f64>,
+    /// 源视频是否真的带音轨；false 时 `audio_path` 是与画面等长的静音轨。
+    pub has_audio: bool,
+}
+
+/// 把一段视频拆成「纯画面」和「独立音轨」两个文件。
+///
+/// 一次 ffmpeg 调用同时写两个输出：画面用 libx264 重编码保证 WebView 能播，
+/// 音轨用 AAC 装进 m4a。源没有音轨时，用 lavfi 造一条等长静音，仍然交付两个文件——
+/// 用户点一次按钮就该拿到两个下游节点，而不是先报一个「没有音轨」再让人猜。
+#[tauri::command]
+pub async fn split_audio_video(app: AppHandle, source_path: String) -> Result<AvSplitResult, String> {
+    tauri::async_runtime::spawn_blocking(move || split_audio_video_blocking(app, source_path))
+        .await
+        .map_err(|error| format!("音画分离失败: {error}"))?
+}
+
+/// 纯函数，便于单测：拼出一次 ffmpeg 双输出的参数。
+fn build_av_split_args(
+    input: &str,
+    video_output: &str,
+    audio_output: &str,
+    has_audio: bool,
+    duration_sec: Option<f64>,
+) -> Result<Vec<String>, String> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-i".to_string(),
+        input.to_string(),
+    ];
+
+    // 没有音轨时先声明一条有限长度的 lavfi 静音输入，再在第二个输出里 map 它。
+    // 两个输入必须在任何输出文件之前声明，否则 ffmpeg 会把后面的 -i 当成输出选项。
+    let audio_input_index = if has_audio { 0 } else { 1 };
+    if !has_audio {
+        let duration = duration_sec
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| "无法探测源视频时长，不能生成音轨".to_string())?;
+        args.extend([
+            "-f".to_string(),
+            "lavfi".to_string(),
+            "-t".to_string(),
+            format!("{duration:.3}"),
+            "-i".to_string(),
+            "anullsrc=r=44100:cl=stereo".to_string(),
+        ]);
+    }
+
+    args.extend([
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-an".to_string(),
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-preset".to_string(),
+        VIDEO_PRESET.to_string(),
+        "-crf".to_string(),
+        VIDEO_CRF.to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+        "-vf".to_string(),
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        video_output.to_string(),
+    ]);
+    args.extend([
+        "-map".to_string(),
+        format!("{audio_input_index}:a:0"),
+        "-vn".to_string(),
+        "-c:a".to_string(),
+        "aac".to_string(),
+        "-b:a".to_string(),
+        AUDIO_BITRATE.to_string(),
+        audio_output.to_string(),
+    ]);
+    Ok(args)
+}
+
+fn split_audio_video_blocking(app: AppHandle, source_path: String) -> Result<AvSplitResult, String> {
+    let input = local_or_remote_video_source(&source_path)
+        .ok_or_else(|| "不支持的视频来源，无法分离音画".to_string())?;
+    let is_remote = input.starts_with("http://") || input.starts_with("https://");
+    if !is_remote && !Path::new(&input).is_file() {
+        return Err(format!("视频文件不存在: {input}"));
+    }
+
+    let mut ffmpeg = resolve_ffmpeg_path(&app);
+    if ffmpeg.is_none() {
+        super::pajuben::ensure_ffmpeg(&app)
+            .map_err(|error| format!("未找到 ffmpeg，无法分离音画：{error}"))?;
+        ffmpeg = resolve_ffmpeg_path(&app);
+    }
+    let ffmpeg = ffmpeg.ok_or_else(|| "未找到 ffmpeg，无法分离音画".to_string())?;
+    let probe = probe_media(&ffmpeg, &input);
+
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("无法定位应用数据目录: {error}"))?
+        .join("library-assets");
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("无法创建素材目录: {error}"))?;
+    let id = Uuid::new_v4();
+    let video_output = directory.join(format!("{id}-video.mp4"));
+    let audio_output = directory.join(format!("{id}-audio.m4a"));
+    let video_output_str = video_output.to_string_lossy().to_string();
+    let audio_output_str = audio_output.to_string_lossy().to_string();
+
+    let args = build_av_split_args(
+        &input,
+        &video_output_str,
+        &audio_output_str,
+        probe.has_audio,
+        probe.duration_sec,
+    )?;
+    let mut command = Command::new(&ffmpeg);
+    hide_child_console(&mut command);
+    let result = command
+        .args(&args)
+        .output()
+        .map_err(|error| format!("无法启动 ffmpeg: {error}"))?;
+    if !result.status.success() {
+        let _ = std::fs::remove_file(&video_output);
+        let _ = std::fs::remove_file(&audio_output);
+        let detail = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!("音画分离失败 (exit: {:?})", result.status)
+        } else {
+            format!("音画分离失败: {detail}")
+        });
+    }
+
+    for (path, label) in [(&video_output, "画面"), (&audio_output, "音轨")] {
+        let empty_or_missing = path
+            .metadata()
+            .map(|metadata| metadata.len() == 0)
+            .unwrap_or(true);
+        if empty_or_missing {
+            let _ = std::fs::remove_file(&video_output);
+            let _ = std::fs::remove_file(&audio_output);
+            return Err(format!("ffmpeg 未生成有效的{label}文件"));
+        }
+    }
+
+    Ok(AvSplitResult {
+        video_path: video_output_str,
+        audio_path: audio_output_str,
+        duration_sec: probe.duration_sec,
+        has_audio: probe.has_audio,
+    })
+}
+
 fn render_video_edit_blocking(
     app: AppHandle,
     request: VideoEditRequest,
@@ -1214,5 +1376,41 @@ At least one output file must be specified\n";
         );
         assert!(args.contains(&"+faststart".to_string()));
         assert_eq!(arg_value(&args, "-c:v"), Some("libx264".to_string()));
+    }
+
+    #[test]
+    fn av_split_maps_video_and_audio_to_two_outputs() {
+        let args = build_av_split_args("in.mp4", "video.mp4", "audio.m4a", true, Some(9.0))
+            .expect("builds");
+        assert_eq!(args[0], "-y");
+        assert_eq!(arg_value(&args, "-i"), Some("in.mp4".to_string()));
+        assert_eq!(arg_count(&args, "-i"), 1);
+        assert!(args.windows(2).any(|w| w == ["-map", "0:v:0"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a:0"]));
+        assert!(args.contains(&"-an".to_string()));
+        assert!(args.contains(&"-vn".to_string()));
+        assert!(args.contains(&"video.mp4".to_string()));
+        assert!(args.contains(&"audio.m4a".to_string()));
+    }
+
+    #[test]
+    fn av_split_without_audio_uses_lavfi_silence_of_same_duration() {
+        let args = build_av_split_args("in.mp4", "video.mp4", "audio.m4a", false, Some(12.5))
+            .expect("builds");
+        assert_eq!(arg_count(&args, "-i"), 2);
+        assert_eq!(arg_value(&args, "-t"), Some("12.500".to_string()));
+        assert!(args.contains(&"anullsrc=r=44100:cl=stereo".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-map", "1:a:0"]));
+        assert!(!args.windows(2).any(|w| w == ["-map", "0:a:0"]));
+    }
+
+    #[test]
+    fn av_split_without_duration_is_rejected() {
+        assert!(build_av_split_args("in.mp4", "v.mp4", "a.m4a", false, None).is_err());
+        assert!(build_av_split_args("in.mp4", "v.mp4", "a.m4a", true, None).is_ok());
+    }
+
+    fn arg_count(args: &[String], flag: &str) -> usize {
+        args.iter().filter(|value| value.as_str() == flag).count()
     }
 }

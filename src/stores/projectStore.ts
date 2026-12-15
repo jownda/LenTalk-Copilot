@@ -652,6 +652,29 @@ interface FlushProjectUpsertOptions {
   bypassIdle?: boolean;
 }
 
+/** Durable checkpoint before a paid operation. Preserve ordering with queued project writes. */
+export async function checkpointCurrentProject(projectId: string): Promise<void> {
+  if (useProjectStore.getState().currentProjectId !== projectId) throw new Error('Project changed before checkpoint');
+  const canvas = useCanvasStore.getState();
+  useProjectStore.getState().saveCurrentProject(canvas.nodes, canvas.edges);
+  while (projectUpsertsInFlight.has(projectId)) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  }
+  const project = useProjectStore.getState().currentProject;
+  if (!project || project.id !== projectId || deletingProjectIds.has(projectId)) throw new Error('Project changed before checkpoint');
+  const timer = projectUpsertTimers.get(projectId);
+  if (timer) clearTimeout(timer);
+  projectUpsertTimers.delete(projectId);
+  queuedProjectUpserts.delete(projectId);
+  projectUpsertsInFlight.add(projectId);
+  try {
+    await upsertProjectRecord(toProjectRecord(project));
+  } finally {
+    projectUpsertsInFlight.delete(projectId);
+    if (queuedProjectUpserts.has(projectId)) flushProjectUpsert(projectId);
+  }
+}
+
 function flushProjectUpsert(projectId: string, options?: FlushProjectUpsertOptions): void {
   if (deletingProjectIds.has(projectId) || projectUpsertsInFlight.has(projectId)) {
     return;

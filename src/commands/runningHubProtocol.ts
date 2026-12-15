@@ -1474,21 +1474,25 @@ export function explainRunningHubFailure(payload: unknown): string | null {
 
   // 605 = 官方「余额不足 / balance is insufficient」（2026-12-02 用户实报，AI 应用接口）。
   //
-  // 注意：2026-11-08 平台改版后 RH 币已并入「积分」，账户只剩积分一本账，
-  // `accountStatus` 里的 `remainCoins` 只是遗留字段（实测恒为 0）。所以 605 现在
-  // 的含义就是「积分不够这次调用」—— 要么消耗超过余额，要么那些是赠送/活动积分。
-  // 别再说「去充 RH 币」，那本账已经不存在了（用户当场指出过）。
+  // 🔴 2026-12-09 用户实测（Topaz 视频高清放大，AI 应用接口）：605 扣哪本账
+  // **取决于 API Key 类型** ——
+  // - 企业级-共享 Key（apiType=SHARED）：AI 应用按「钱包余额」（remainMoney）结算，
+  //   钱包为 0 就报 605，积分再多也没用（这次报错就是因为用了企业级 Key、钱包没充）；
+  // - 消费级 Key（apiType=NORMAL）：按「付费积分」（remainPoint）结算，积分够就能正常跑
+  //   （用户已实测可用）。
+  // 所以文案必须让用户先看 Key 类型，再决定充哪本账，不能笼统说「充积分」或「充 RH 币」。
+  // 2026-11-08 改版后 RH 币已并入积分、remainCoins 恒为 0，别再让用户去充 RH 币。
   if (code === '605' || /balance is insufficient|余额不足|账户余额/i.test(message)) {
     return (
       'RunningHub 返回「余额不足」（605）。这条**不在官方错误码表**里（官方对应的是 416 钱包余额不足 / 812 企业版余额不足），' +
-      '通常是 AI 应用内部或上游模型侧的计费拒绝。\n' +
-      '2026-11-08 改版后 RH 币已并入「积分」，要核对的是两处：\n' +
-      '① 积分（remainPoint）：AI 应用 / 工作流按算力结算，余额要够本次任务的预计消耗（重模型、长时长可能上万）；\n' +
-      '② 钱包余额（remainMoney）：应用内部再调第三方模型时另收单次费用。\n' +
-      '请到 runninghub.cn 看「积分」和「钱包」两个数字，哪个是 0 就补哪个。\n' +
-      '还要看 Key 类型：apiType=NORMAL（消费级-会员）除了积分，还要有基础版及以上会员，' +
-      '且只能用「付费积分」——赠送/活动积分不参与 API 扣费；企业级-共享（SHARED）不受会员限制。\n' +
-      '两边都明显够却仍报 605，请把应用 ID、预计消耗与 apiType 一并发给平台客服核对（这个码需要他们查）。'
+      '实测是 AI 应用内部或上游模型侧的计费拒绝。\n' +
+      '关键是扣哪本账取决于 API Key 类型（2026-12-09 实测）：\n' +
+      '① 企业级-共享 Key（apiType=SHARED）：按「钱包余额」（remainMoney）结算，钱包为 0 就报 605，' +
+      '积分再多也没用 —— 请到 runninghub.cn 给「钱包」充值；\n' +
+      '② 消费级 Key（apiType=NORMAL）：按「付费积分」（remainPoint）结算，积分够就能正常跑；' +
+      '赠送/活动积分不参与 API 扣费，还要基础版及以上会员。\n' +
+      '这次报错就是用了企业级 Key 而钱包没充；换回消费级 Key（积分充足）通常可直接跑。\n' +
+      '若对应账本已充足仍报 605，请把应用 ID、Key 类型与预计消耗发给平台客服核对（这个码需要他们查）。'
     );
   }
 
@@ -1545,7 +1549,7 @@ export function isRunningHubSuccessStatus(status: string): boolean {
   );
 }
 
-/** 按期望类型挑产物；挑不到就取第一个（工作流可能同时吐预览图和成片）。 */
+/** 按期望类型挑产物，不能把其他类型的文件当成期望结果交给播放器或图片节点。 */
 export function pickRunningHubOutputFile(
   files: Array<{ url: string; fileType: string }>,
   kind?: "image" | "video" | "audio",
@@ -1553,7 +1557,13 @@ export function pickRunningHubOutputFile(
   if (!files.length) return null;
   if (!kind) return files[0]!.url;
   const pattern = RUNNINGHUB_OUTPUT_EXTENSIONS[kind];
-  const matches = (file: { url: string; fileType: string }) =>
-    pattern.test(file.url) || (file.fileType ? pattern.test(`.${file.fileType}`) : false);
-  return (files.find(matches) ?? files[0]!).url;
+  const matches = (file: { url: string; fileType: string }) => {
+    const pathname = new URL(file.url).pathname;
+    const fileType = file.fileType.trim().toLowerCase();
+    return pattern.test(pathname)
+      || pattern.test(`.${fileType.replace(/^\./, "")}`)
+      || fileType === kind
+      || fileType.startsWith(`${kind}/`);
+  };
+  return files.find(matches)?.url ?? null;
 }

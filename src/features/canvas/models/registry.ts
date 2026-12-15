@@ -5,6 +5,7 @@ import type {
   AudioModelOperation,
   ImageModelDefinition,
   ImageModelRuntimeContext,
+  JimengAudioProfile,
   ModelProviderDefinition,
   ResolutionOption,
   VideoModelDefinition,
@@ -50,6 +51,7 @@ import {
 import { isRjmVideoApiBaseUrl } from "@/commands/videoApi";
 import { resolveMmxVoiceOperation } from "@/commands/minimaxVoice";
 import { isSunoMusicModel } from "@/commands/sunoMusic";
+import { isMusicKindModel } from "./audioFamilies";
 import { resolveAudioModelFamily } from "./audioFamilies";
 import { resolveAudioVoiceCatalog } from "./audioVoices";
 import {
@@ -509,6 +511,9 @@ export function listVideoModels(): VideoModelDefinition[] {
               binghuoOptions?.aspectRatios ??
               CUSTOM_ASPECT_RATIOS);
       const durationOptions =
+        ["happywan", "happywan-prime", "alibaba/happywan", "alibaba/happywan-prime"].includes(normalizedModel)
+          ? Array.from({ length: 44 }, (_, index) => index + 2)
+          :
         kuaiziOptions?.durationOptions.length
           ? kuaiziOptions.durationOptions
           : likeaiOptions?.durationOptions.length
@@ -746,25 +751,168 @@ function buildCustomAudioModels(): AudioModelDefinition[] {
 
 /**
  * 即梦画布 CLI 的音频模型(`model list --type=audio`)。
- * 只有两个: `legacy_tts`(配音) 与 `seed_music_1.0`(音乐, 30~360 秒)。
+ *
+ * 这份表按 CLI 的 1.2.1 实测清单抄下来（2026-12-08 核对），和即梦网页端「音频生成」
+ * 的模型选择器一一对应：
+ *
+ * | 平台显示名 | model | 说明 |
+ * |---|---|---|
+ * | Seed TTS | `legacy_tts` | 上百个预置音色，`--prompt` ≤ 300 字 |
+ * | Seed TTS 3.0 | `seedtts3` | 音色更全（实测 143 个），提示词 ≤ 10000 字 |
+ * | Seed Audio 1.0 | `seed_audio_v1` | **必须带 `--scenario`**：全能配音 / 文本朗读 |
+ * | SeedMusic 1.0 Preview | `seed_music_1.0` | 音乐，`--duration` 30~360 秒 |
+ * | MiniMax Speech 2.6/2.8 HD/Turbo | `minimax_speech_*` | 纯文本转语音 |
+ *
+ * `Seed Audio 1.5` 是平台 2026-11-30 发布的下一代（全模态参考 + 分轨），
+ * 当前 CLI 的 `model list` **还没下发**（`model find "Seed Audio 1.5"` 返回空）。
+ * 所以它走下面 `collectJimengAudioExtraModels()` 的运行时补录：一旦 CLI 列出来，
+ * 就按 Seed Audio 1.0 的档案自动接上（同族同参数），不需要再改代码。
  */
-function buildJimengCanvasCliAudioModels(): AudioModelDefinition[] {
-  const models = [
-    { model: "legacy_tts", label: "旧版配音", kind: "speech" as const },
-    { model: "seed_music_1.0", label: "Seed Audio 1.0", kind: "music" as const },
-  ];
-  return models.map(({ model, label, kind }) => ({
-    id: `${JIMENG_CANVAS_CLI_PROVIDER_ID}/${model}`,
-    mediaType: "audio" as const,
-    displayName: `即梦画布 CLI · ${label}`,
-    providerId: JIMENG_CANVAS_CLI_PROVIDER_ID,
-    description: `即梦画布 CLI · ${label}`,
-    audioKind: kind,
-    family: "other" as const,
-    formatOptions: kind === "speech" ? ["mp3", "wav"] : undefined,
-    defaultFormat: kind === "speech" ? "mp3" : undefined,
-  }));
+interface JimengAudioSeed {
+  model: string;
+  /** 平台上的显示名（去掉「即梦画布 CLI ·」前缀后的部分） */
+  label: string;
+  /** 一句话说明，取自平台模型选择器的副标题 */
+  blurb: string;
+  profile: Omit<JimengAudioProfile, "model">;
+  isNew?: boolean;
+  kind: "speech" | "music";
 }
+
+const JIMENG_AUDIO_SEEDS: JimengAudioSeed[] = [
+  {
+    model: "legacy_tts",
+    label: "Seed TTS",
+    blurb: "上百个预置音色，玩转人声配音",
+    kind: "speech",
+    // 1.5.0 起纯 TTS 模型的 `--voice-id` 是 required —— 不选音色平台直接拒。
+    profile: { mode: "tts", supportsVoice: true, requiresVoice: true, maxPromptLength: 300 },
+  },
+  {
+    model: "seedtts3",
+    label: "Seed TTS 3.0",
+    blurb: "选择音色，输入台词生成语音",
+    kind: "speech",
+    isNew: true,
+    profile: { mode: "tts", supportsVoice: true, requiresVoice: true, maxPromptLength: 10000 },
+  },
+  {
+    /*
+     * Seed Audio 1.5 —— 1.5.2 的 CLI 里 model id 是 `seed_audio_v1_5`（不是 1.0 的
+     * `seed_audio_v1`）。比 1.0 强的地方：全能配音能挂 6 段参考音频 + 1 段参考视频，
+     * 提示词上限 10000 字（1.0 只有 3000），且**不再要求会员**。
+     */
+    model: "seed_audio_v1_5",
+    label: "Seed Audio 1.5",
+    blurb: "全模态参考（文本 / 音频 / 视频）、音频分轨、最长 6 分钟",
+    kind: "speech",
+    isNew: true,
+    profile: {
+      mode: "tts",
+      maxPromptLength: 10000,
+      supportsVoice: true,
+      scenarios: [
+        {
+          value: "omni-dubbing",
+          label: "全能配音",
+          needsVoice: false,
+          maxReferenceAudio: 6,
+          maxReferenceImages: 1,
+          maxReferenceVideo: 1,
+          maxPromptLength: 10000,
+        },
+        { value: "text-reading", label: "文本朗读", needsVoice: true, maxPromptLength: 300 },
+      ],
+    },
+  },
+  {
+    model: "seed_audio_v1",
+    label: "Seed Audio 1.0",
+    blurb: "通过文字描述或参考音频，创作人声、音效与配乐",
+    kind: "speech",
+    profile: {
+      mode: "tts",
+      maxPromptLength: 3000,
+      vipRequired: true,
+      // 音色库对这个模型同样有货（142~143 条）：全能配音里选一个音色当“声音参考”，
+      // 朗读场景则是必填。
+      supportsVoice: true,
+      // 两个场景的 flag 表不一样：全能配音收参考素材（图 1 / 音 3），
+      // 朗读则是「选音色 + 念文本」，没有参考素材这一说。
+      scenarios: [
+        { value: "omni-dubbing", label: "全能配音", needsVoice: false, maxReferenceAudio: 3, maxReferenceImages: 1 },
+        { value: "text-reading", label: "文本朗读", needsVoice: true, maxReferenceAudio: 1 },
+      ],
+    },
+  },
+  {
+    model: "seed_music_1.0",
+    label: "SeedMusic 1.0 Preview",
+    blurb: "描述想要的音乐，30 秒到 6 分钟",
+    kind: "music",
+    profile: { mode: "music", duration: { min: 30, max: 360, step: 1, default: 30 }, maxPromptLength: 4000 },
+  },
+  {
+    model: "minimax_speech_2.6_hd",
+    label: "MiniMax Speech 2.6 HD",
+    blurb: "高质量文本朗读",
+    kind: "speech",
+    profile: { mode: "tts", supportsVoice: true, requiresVoice: true, maxPromptLength: 10000 },
+  },
+  {
+    model: "minimax_speech_2.6_turbo",
+    label: "MiniMax Speech 2.6 Turbo",
+    blurb: "快速配音，高性价比",
+    kind: "speech",
+    profile: { mode: "tts", supportsVoice: true, requiresVoice: true, maxPromptLength: 10000 },
+  },
+  {
+    model: "minimax_speech_2.8_hd",
+    label: "MiniMax Speech 2.8 HD",
+    blurb: "高质量文本朗读，人声音色更清晰自然",
+    kind: "speech",
+    isNew: true,
+    profile: { mode: "tts", supportsVoice: true, requiresVoice: true, maxPromptLength: 10000 },
+  },
+  {
+    model: "minimax_speech_2.8_turbo",
+    label: "MiniMax Speech 2.8 Turbo",
+    blurb: "快速配音，高性价比",
+    kind: "speech",
+    isNew: true,
+    profile: { mode: "tts", supportsVoice: true, requiresVoice: true, maxPromptLength: 10000 },
+  },
+];
+
+function buildJimengAudioDefinition(seed: JimengAudioSeed, model?: string): AudioModelDefinition {
+  return {
+    id: `${JIMENG_CANVAS_CLI_PROVIDER_ID}/${model ?? seed.model}`,
+    mediaType: "audio",
+    displayName: `即梦画布 CLI · ${seed.label}`,
+    providerId: JIMENG_CANVAS_CLI_PROVIDER_ID,
+    description: seed.blurb,
+    audioKind: seed.kind,
+    family: "other",
+    isNew: seed.isNew,
+    // 即梦的音频链路不走 HTTP body，参数全是 CLI flag —— 档案在这里。
+    jimengAudio: { ...seed.profile, model: model ?? seed.model },
+    formatOptions: seed.kind === "speech" ? ["mp3", "wav"] : undefined,
+    defaultFormat: seed.kind === "speech" ? "mp3" : undefined,
+    ...(seed.kind === "music"
+      ? {
+          // 通用音乐面板：歌词由提示词顶替（即梦只认一段描述），时长按档案给。
+          musicProtocol: "generic" as const,
+          musicLengthOptionsMs: [30000, 60000, 120000, 180000, 360000],
+          defaultMusicLengthMs: (seed.profile.duration?.default ?? 30) * 1000,
+        }
+      : {}),
+  };
+}
+
+function buildJimengCanvasCliAudioModels(): AudioModelDefinition[] {
+  return JIMENG_AUDIO_SEEDS.map((seed) => buildJimengAudioDefinition(seed));
+}
+
 
 export function listAudioModels(): AudioModelDefinition[] {
   return [
@@ -780,6 +928,24 @@ export function getAudioModel(modelId: string): AudioModelDefinition | undefined
 
 export function getDefaultAudioModelId(): string {
   return listAudioModels()[0]?.id ?? "";
+}
+
+/**
+ * 新建「AI 音频」节点时默认选哪个模型。
+ *
+ * 选即梦的 Seed Audio 系（1.5 优先，没有就 1.0）—— 1.5 是目前唯一
+ * 「文本 + 参考音频/视频 + 分轨」都在一条链路里的模型，且不再要求会员，
+ * 作为首页默认最不容易空转。
+ * 没有即梦（未配置 CLI）时退回第一个非音乐模型，语义与旧行为一致。
+ */
+export function getPreferredAudioModelId(): string {
+  const models = listAudioModels();
+  const seedAudio15 = models.find((model) => model.jimengAudio?.model === "seed_audio_v1_5");
+  if (seedAudio15) return seedAudio15.id;
+  const seedAudio10 = models.find((model) => model.jimengAudio?.model === "seed_audio_v1");
+  if (seedAudio10) return seedAudio10.id;
+  const speech = models.find((model) => !isMusicKindModel(model));
+  return speech?.id ?? models[0]?.id ?? "";
 }
 
 /**

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use commands::ai as ai_commands;
+use commands::{hypit, hypit_project_files, hypit_studio};
 use commands::asset_library;
 use commands::balance;
 use commands::cinematic_studio;
@@ -13,7 +14,10 @@ use commands::clipboard;
 use commands::cloud_drive;
 use commands::image;
 use commands::jimeng_catalog;
+use commands::jimeng_update as jimeng_update;
 use commands::jimeng_cli;
+use commands::{jimeng_canvas_auth, jimeng_canvas_install};
+use commands::jimeng_post_edit;
 use commands::media_file;
 use commands::media_output;
 use commands::text_file;
@@ -321,6 +325,11 @@ pub fn run() {
             image::prepare_node_image_binary,
             image::crop_image_source,
             image::merge_storyboard_images,
+            hypit::hypit_execute,
+            hypit::hypit_project,
+            hypit_project_files::hypit_save,
+            hypit_project_files::hypit_import_asset,
+            hypit_studio::hypit_studio,
             image::read_storyboard_image_metadata,
             image::embed_storyboard_image_metadata,
             image::load_image,
@@ -335,6 +344,7 @@ pub fn run() {
             video_edit::render_video_edit,
             video_edit_advanced::render_video_edit_advanced,
             video_edit::probe_video_audio,
+            video_edit::split_audio_video,
             pajuben::pajuben_probe,
             pajuben::pajuben_run,
             pajuben::pajuben_cancel,
@@ -403,6 +413,7 @@ pub fn run() {
             ai_commands::submit_generate_image_job,
             ai_commands::get_generate_image_job,
             ai_commands::submit_generate_video_job,
+            ai_commands::set_hypit_provider_api_key,
             ai_commands::get_generate_video_job,
             ai_commands::cancel_generate_video_job,
             ai_commands::generate_image,
@@ -418,15 +429,20 @@ pub fn run() {
             jimeng_cli::jimeng_cli_open_login_url,
             jimeng_cli::jimeng_cli_open_login_window,
             jimeng_cli::jimeng_cli_close_login_window,
-            jimeng_cli::jimeng_canvas_cli_status,
+            jimeng_canvas_auth::jimeng_canvas_cli_status,
+            jimeng_canvas_install::jimeng_canvas_cli_ensure,
             jimeng_cli::jimeng_canvas_project_list,
             jimeng_cli::jimeng_canvas_project_create,
-            jimeng_cli::jimeng_canvas_cli_login_start,
-            jimeng_cli::jimeng_canvas_cli_login_check,
-            jimeng_cli::jimeng_canvas_cli_logout,
+            jimeng_canvas_auth::jimeng_canvas_cli_login_start,
+            jimeng_canvas_auth::jimeng_canvas_cli_login_check,
+            jimeng_canvas_auth::jimeng_canvas_cli_logout,
             jimeng_cli::generate_jimeng_canvas_video,
             jimeng_cli::generate_jimeng_canvas_image,
             jimeng_cli::generate_jimeng_canvas_audio,
+            jimeng_cli::upscale_jimeng_canvas_video,
+            jimeng_post_edit::jimeng_post_edit_prepare,
+            jimeng_post_edit::jimeng_post_edit_execute,
+            jimeng_post_edit::jimeng_post_edit_status,
             jimeng_cli::jimeng_cli_login_check,
             jimeng_cli::jimeng_cli_logout,
             jimeng_cli::jimeng_cli_credit,
@@ -435,6 +451,9 @@ pub fn run() {
             jimeng_cli::jimeng_cli_upgrade_check,
             jimeng_cli::jimeng_cli_upgrade,
             jimeng_catalog::jimeng_canvas_model_catalog,
+            jimeng_catalog::jimeng_canvas_voice_list,
+            jimeng_update::jimeng_canvas_update_check,
+            jimeng_update::jimeng_canvas_update_apply,
             jimeng_catalog::jimeng_canvas_probe_model_prices,
             jimeng_catalog::jimeng_canvas_cached_model_prices,
             jimeng_catalog::jimeng_cli_model_catalog,
@@ -494,6 +513,7 @@ pub fn run() {
 
         // 退出前回收下载器 sidecar，避免留下孤儿进程。
         if let tauri::RunEvent::Exit = event {
+            hypit_studio::shutdown();
             if let Some(state) = app_handle.try_state::<commands::novel::NovelState>() {
                 commands::novel::shutdown(&state);
             }

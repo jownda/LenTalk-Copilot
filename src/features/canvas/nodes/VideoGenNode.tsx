@@ -1520,6 +1520,7 @@ export const VideoGenNode = memo(({ id, data, selected, width, height }: VideoGe
       providerId: selectedModel.providerId,
       requestModel: selectedModel.id,
       requestAspectRatio: data.aspectRatio,
+      requestDurationSeconds: selectedDuration,
       prompt,
       extraParams: {
         ...(baseUrl ? { provider_base_url: baseUrl } : {}),
@@ -1537,7 +1538,7 @@ export const VideoGenNode = memo(({ id, data, selected, width, height }: VideoGe
     // 与 AI 图片节点一致: 点击生成即出现结果节点 + 连线, 报错信息显示在节点上。
     // 尺寸采用与图片结果节点相同的紧凑算法, 避免下游节点过大。
     const generationStartedAt = Date.now();
-    const clientJobId = isWanCli ? crypto.randomUUID() : id;
+    const clientJobId = isWanCli || isJimengCanvasCli ? crypto.randomUUID() : id;
     const compactSize = resolveMinEdgeFittedSize(data.aspectRatio, {
       minWidth: EXPORT_RESULT_NODE_MIN_WIDTH,
       minHeight: EXPORT_RESULT_NODE_MIN_HEIGHT,
@@ -2496,13 +2497,13 @@ export const VideoGenNode = memo(({ id, data, selected, width, height }: VideoGe
         id="target"
         type="target"
         position={Position.Left}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <Handle
         id="source"
         type="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-surface-dark !bg-accent"
+        className="!h-6 !w-6 !border-[8px] !border-surface-dark !bg-accent"
       />
       <NodeResizeHandle
         minWidth={VIDEO_GEN_NODE_MIN_WIDTH}
