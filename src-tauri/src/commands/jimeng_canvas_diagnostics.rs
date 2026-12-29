@@ -58,6 +58,14 @@ pub(super) fn describe_v2_failure(value: &Value) -> Option<String> {
     {
         lines.push(format!("请求 ID（向即梦核查时提供）：{}", safe_text(id)));
     }
+    // 1.6.0 起每条命令（成功或失败）都带排查编号 `meta.invocationId`，
+    // 反馈问题时它和版本号、脱敏命令、报错信息并列必填，比 requestId 更通用。
+    if let Some(id) = ["/meta/invocationId", "/error/invocationId"]
+        .iter().find_map(|path| value.pointer(path).and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty()))
+    {
+        lines.push(format!("排查编号（向即梦反馈时提供）：{}", safe_text(id)));
+    }
     Some(lines.join("\n"))
 }
 
@@ -88,11 +96,21 @@ mod tests {
                 "diagnostics":[{"detail":"Image width is below 300 pixels.",
                     "fieldPath":"materials[0].width","suggestion":"Use a larger image."},
                     {"detail":"Second diagnostic without suggestion."}]},
-            "meta":{"requestId":"remote-pc-request-123"}});
+            "meta":{"requestId":"remote-pc-request-123","invocationId":"b3001140-06d1-45da-b616-399753caee00"}});
         let text = describe_v2_failure(&value).unwrap();
         for expected in ["20001", "below 300", "materials[0].width", "Use a larger", "Second diagnostic", "remote-pc-request-123"] {
             assert!(text.contains(expected), "{text}");
         }
+        assert!(text.contains("排查编号（向即梦反馈时提供）：b3001140-06d1-45da-b616-399753caee00"), "{text}");
+    }
+
+    #[test]
+    fn v2_failure_without_invocation_id_does_not_add_empty_line() {
+        let value = json!({"schemaVersion":"2","ok":false,
+            "error":{"code":2,"message":"The request parameters are invalid."},
+            "meta":{}});
+        let text = describe_v2_failure(&value).unwrap();
+        assert!(!text.contains("排查编号"), "{text}");
     }
 
     #[test]

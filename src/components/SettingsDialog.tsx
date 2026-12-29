@@ -46,9 +46,13 @@ import {
 } from '@/components/ui/motion';
 import { useDialogTransition } from '@/components/ui/useDialogTransition';
 import { listModelProviders } from '@/features/canvas/models';
+import { refreshLegacyJimengCatalog } from '@/features/canvas/models/jimengCatalog';
 import type { SettingsCategory } from '@/features/settings/settingsEvents';
 import { WanCliSettings } from '@/features/settings/WanCliSettings';
 import { JimengCanvasCliSettings } from '@/features/settings/JimengCanvasCliSettings';
+import { JimengNovelCliSettings } from '@/features/settings/JimengNovelCliSettings';
+import { CodexCliSettings } from '@/features/settings/CodexCliSettings';
+import { McpServerSettings } from '@/features/settings/McpServerSettings';
 import { RhtvCanvasSettings } from '@/features/settings/RhtvCanvasSettings';
 import { RunningHubCliSettings } from '@/features/settings/RunningHubCliSettings';
 import { isZhenjianProvider } from '@/commands/zhenjianApi';
@@ -1020,9 +1024,11 @@ export function SettingsDialog({
       if (result.resolvedPath) {
         setLocalJimengCliExecutable(result.resolvedPath);
       }
-      // 换过二进制, 登录态要重新确认。
+      // 换过二进制, 登录态要重新确认；同时强制重拉旧 CLI 的型号清单
+      // （CLI 升级后 `-h` 与型号集合可能都变了，不刷新的话下拉里还是旧清单）。
       if (result.updated) {
         void probeJimengLoginStatus(result.resolvedPath ?? localJimengCliExecutable);
+        void refreshLegacyJimengCatalog();
       }
     } catch (error) {
       setJimengUpgradeStatus({
@@ -2339,12 +2345,17 @@ export function SettingsDialog({
 
                   {/* 即梦 CLI 与即梦画布 CLI 是两个独立工具, 并排放在同一行。 */}
                   <JimengCanvasCliSettings />
+                  <JimengNovelCliSettings />
                   <WanCliSettings />
                   <RunningHubCliSettings />
                   <RhtvCanvasSettings />
                     </div>
                     )}
                   </div>
+
+                  {/* MCP：让 Codex / 豆包等外部 Agent 直接控制当前画布。 */}
+                  <McpServerSettings />
+                  <CodexCliSettings />
 
                   {/* 自定义平台(OpenAI 兼容) */}
                   <div ref={customApiSectionRef} className="rounded-lg border border-border-dark bg-bg-dark/60 p-4">

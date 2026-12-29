@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod codex_cli;
 pub mod hypit;
 pub mod hypit_project_files;
 pub mod hypit_studio;
@@ -16,9 +17,11 @@ mod jimeng_canvas_video_validation;
 mod jimeng_canvas_submission;
 pub mod jimeng_canvas_auth;
 pub mod jimeng_canvas_install;
+pub mod jimeng_novel;
 pub mod jimeng_post_edit;
 pub mod jimeng_update;
 pub mod media_bridge;
+pub mod mcp_bridge;
 pub mod media_file;
 pub mod media_output;
 pub mod novel;

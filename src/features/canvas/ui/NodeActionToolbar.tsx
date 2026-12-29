@@ -81,6 +81,7 @@ import {
 import { UiInput, UiTextArea } from "@/components/ui/primitives";
 import { PajubenQuickExtractDialog } from "@/features/pajuben/PajubenQuickExtractDialog";
 import { hasPajubenScript, usePajubenQuickRuns } from "@/features/pajuben/pajubenQuickRuns";
+import { isJimengNovelQuickRunActive, useJimengNovelQuickRuns } from "@/features/pajuben/jimengNovelQuickRuns";
 import { VideoEditDialog } from "./VideoEditDialog";
 import { JimengPostEditActions } from "./JimengPostEditActions";
 import { startJimengPostEdit } from "../application/jimengPostEdit";
@@ -317,7 +318,14 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
   // 否则用户关了窗口就以为任务没了。只订阅百分比与状态，避免被日志行刷屏。
   const quickRunStatus = usePajubenQuickRuns((state) => state.runs[node.id]?.status ?? null);
   const quickRunPercent = usePajubenQuickRuns((state) => state.runs[node.id]?.percent ?? 0);
-  const quickRunActive = quickRunStatus === "preparing" || quickRunStatus === "running";
+  const jimengQuickRun = useJimengNovelQuickRuns((state) => state.runs[node.id]);
+  const quickRunActive =
+    quickRunStatus === "preparing" ||
+    quickRunStatus === "running" ||
+    isJimengNovelQuickRunActive(jimengQuickRun);
+  const activeQuickPercent = isJimengNovelQuickRunActive(jimengQuickRun)
+    ? (jimengQuickRun?.percent ?? 0)
+    : quickRunPercent;
   // 已经扒过 → 按钮换成「重新生成」：同一个视频再点「扒视频」会命中引擎的
   // 断点续跑中间文件，看起来像「跑了一遍还是上次的稿子」，所以状态必须显式区分。
   const scriptExtracted = hasPajubenScript(node.data);
@@ -1251,7 +1259,7 @@ export const NodeActionToolbar = memo(({ node }: NodeActionToolbarProps) => {
                   <FileText className="h-3.5 w-3.5" />
                 )}
                 {quickRunActive
-                  ? t("pajuben.quickRunningShort", "扒取中 {{percent}}%", { percent: quickRunPercent })
+                  ? t("pajuben.quickRunningShort", "扒取中 {{percent}}%", { percent: activeQuickPercent })
                   : scriptExtracted
                     ? t("pajuben.quickRegenerate", "重新生成")
                     : t("pajuben.quickTitle", "扒视频")}

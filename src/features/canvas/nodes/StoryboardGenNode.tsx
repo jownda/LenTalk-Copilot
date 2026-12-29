@@ -58,6 +58,7 @@ import {
 import {
   DEFAULT_IMAGE_MODEL_ID,
   getImageModel,
+  isApiKeylessProvider,
   listImageModels,
   resolveImageModelResolution,
   resolveImageModelResolutions,
@@ -78,6 +79,7 @@ import { NodeHeader, NODE_HEADER_FLOATING_POSITION_CLASS } from '@/features/canv
 import { NodePriceBadge } from '@/features/canvas/ui/NodePriceBadge';
 import { resolveRecommendedApiPriceBadge } from './nodePriceBadge';
 import { NodeResizeHandle } from '@/features/canvas/ui/NodeResizeHandle';
+import { useCodexModels } from '@/stores/codexCliStore';
 import { useJimengCatalogRevision } from '@/features/canvas/models/jimengCatalog';
 import { useRhtvModelSpec } from '@/features/canvas/models/useRhtvModelSpec';
 import {
@@ -540,6 +542,7 @@ export const StoryboardGenNode = memo(({ id, data, selected, width, height }: St
 
   // 目录同步后重渲染，新模型才会出现。
   useJimengCatalogRevision();
+  useCodexModels();
   const imageModels = listImageModels();
   const selectedModel = getImageModel(nodeData.model ?? DEFAULT_IMAGE_MODEL_ID);
   // 画布模型：选中后异步拉参数清单，拉到即重渲染（档位换成该模型真实支持的）。
@@ -1008,7 +1011,7 @@ export const StoryboardGenNode = memo(({ id, data, selected, width, height }: St
       return;
     }
 
-    if (!providerApiKey) {
+    if (!providerApiKey && !isApiKeylessProvider(selectedModel.providerId)) {
       const errorMessage = '请在设置中填写 API Key';
       setError(errorMessage);
       void showErrorDialog(errorMessage, '错误');

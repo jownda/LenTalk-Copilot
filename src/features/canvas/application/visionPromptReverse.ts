@@ -1,5 +1,5 @@
 import { chatCompletion, type ChatCompletionContentPart } from '@/commands/ai';
-import { useSettingsStore, type CustomApiProvider } from '@/stores/settingsStore';
+import { getChatProviders, hasChatAccess, type ChatProvider } from './chatProviders';
 import {
   reversePromptSystemPrompt,
   reversePromptUserMessage,
@@ -98,7 +98,7 @@ const VISION_MODEL_HINTS = [
 ];
 
 export interface VisionChatModel {
-  provider: CustomApiProvider;
+  provider: ChatProvider;
   model: string;
 }
 
@@ -112,11 +112,11 @@ function looksLikeVisionModel(model: string): boolean {
  * 没有可用配置时返回 null，由调用方给出可读提示（去设置里配平台）。
  */
 export function resolveVisionChatModel(
-  customApis: CustomApiProvider[],
+  customApis: ChatProvider[],
 ): VisionChatModel | null {
   const candidates: VisionChatModel[] = [];
   for (const provider of customApis) {
-    if (!provider.apiKey?.trim()) {
+    if (!hasChatAccess(provider)) {
       continue;
     }
     for (const model of provider.chatModels ?? []) {
@@ -166,7 +166,7 @@ export async function reversePromptFromImages({
   chatModel,
 }: ReversePromptFromImagesOptions): Promise<{ prompt: string; model: string }> {
   const resolvedChatModel =
-    chatModel ?? resolveVisionChatModel(useSettingsStore.getState().customApis);
+    chatModel ?? resolveVisionChatModel(getChatProviders());
   if (!resolvedChatModel) {
     throw new VisionModelMissingError();
   }

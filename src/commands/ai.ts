@@ -1,9 +1,14 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { CODEX_CHAT, CODEX_IMAGE } from "@/features/canvas/models/codex";
+import { codexChat, codexImage } from "./codexCli";
 import { browserTextChat } from "@/commands/browserTextChat";
 import { remove } from "@tauri-apps/plugin-fs";
 import { CUSTOM_API_PROVIDER_PREFIX, useSettingsStore } from "@/stores/settingsStore";
 import { useJimengCanvasCliStore } from "@/stores/jimengCanvasCliStore";
-import { generateJimengCanvasImage } from "@/commands/jimengCanvasCli";
+import { useJimengNovelCliStore } from "@/stores/jimengNovelCliStore";
+import { generateJimengCanvasImage, parseJimengCanvasImageResult } from "@/commands/jimengCanvasCli";
+import { generateJimengNovelImage } from "@/commands/jimengNovelCli";
+import { getJimengNovelCatalog } from "@/features/canvas/models/jimengNovelCatalog";
 import { ensureJimengCanvasProject } from "@/features/canvas/application/jimengCanvasProject";
 import type { CustomApiCapabilities } from "@/stores/settingsStore";
 import { isWindowsDesktopRuntime } from "@/platform/runtime";
@@ -227,6 +232,8 @@ const JIMENG_CLI_IMAGE_MODEL_PREFIX = "jimeng-cli/image-";
 
 /** 即梦画布 CLI 的图片模型前缀(`jimeng-canvas/seedream_4.5` 这种)。 */
 const JIMENG_CANVAS_CLI_MODEL_PREFIX = "jimeng-canvas/";
+/** 即梦短剧 CLI 的图片模型前缀(`jimeng-novel/gpt_image_2_5_sunburst` 这种)。 */
+const JIMENG_NOVEL_CLI_MODEL_PREFIX = "jimeng-novel/";
 
 /**
  * 即梦 CLI 图片超清(image_upscale)的内部模型 id —— 注意它**不以**上面的
@@ -4691,13 +4698,85 @@ async function submitJimengCanvasImageJob(request: GenerateRequest): Promise<str
       // 画布 CLI 把图下到 `%APPDATA%\...\jimeng-cli\videos\<run_id>\`（它只有这一个
       // 下载目录），要搬进「默认落盘位置」才算真落盘。搬失败就用原路径 ——
       // 图已经生成好了，不能因为搬家失败把结果丢掉。
-      let result = generated;
-      try {
-        result = (await persistImageSource(generated)).trim() || generated;
-      } catch (error) {
-        console.warn("[jimeng-canvas] 图片落盘失败，保留 CLI 下载路径", { generated, error });
+      // 后端统一返回 JSON 路径数组（单图也是数组）；多图模型（MJ 8.2 一档 4 张）
+      // 每张都要落盘并把数组传给 Canvas，才会拆成 4 个下游结果节点。
+      const sources = parseJimengCanvasImageResult(generated);
+      if (sources.length === 0) sources.push(generated);
+      const persisted: string[] = [];
+      for (const source of sources) {
+        try {
+          persisted.push((await persistImageSource(source)).trim() || source);
+        } catch (error) {
+          console.warn("[jimeng-canvas] 图片落盘失败，保留 CLI 下载路径", { source, error });
+          persisted.push(source);
+        }
       }
+      const result = persisted.length > 1 ? JSON.stringify(persisted) : persisted[0];
       browserGenerationJobs.set(jobId, { job_id: jobId, status: "succeeded", result, error: null });
+    } catch (error) {
+      browserGenerationJobs.set(jobId, {
+        job_id: jobId,
+        status: "failed",
+        result: null,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  })();
+
+  return jobId;
+}
+
+/**
+ * 即梦短剧 CLI（`jimeng-novel`）图片生成的 job 封装。
+ *
+ * `generate-image --no-canvas` 直接下载到临时目录；这里再把每张图搬到统一落盘位置，
+ * 多图结果返回 JSON 数组字符串，由 Canvas 拆成多个下游结果节点。
+ */
+async function submitJimengNovelImageJob(request: GenerateRequest): Promise<string> {
+  const jobId = crypto.randomUUID();
+  browserGenerationJobs.set(jobId, { job_id: jobId, status: "running", result: null, error: null });
+
+  const model = request.model.slice(JIMENG_NOVEL_CLI_MODEL_PREFIX.length).trim();
+  const executable = useJimengNovelCliStore.getState().executable;
+
+  void (async () => {
+    try {
+      const referenceImages = request.reference_images?.length
+        ? await Promise.all(
+            request.reference_images.map((source) =>
+              invoke<string>("load_media_data_url", { source }),
+            ),
+          )
+        : undefined;
+      const entry = getJimengNovelCatalog()?.image.find((item) => item.modelId === model);
+      const generated = await generateJimengNovelImage({
+        executable,
+        prompt: request.prompt,
+        model,
+        aspectRatio: request.aspect_ratio,
+        resolution: request.size,
+        count: request.image_count ?? 1,
+        generateImageCount: entry?.fixedCount ?? undefined,
+        referenceImages,
+      });
+      const sources = parseJimengCanvasImageResult(generated);
+      if (sources.length === 0) sources.push(generated);
+      const persisted: string[] = [];
+      for (const source of sources) {
+        try {
+          persisted.push((await persistImageSource(source)).trim() || source);
+        } catch (error) {
+          console.warn("[jimeng-novel] 图片落盘失败，保留 CLI 下载路径", { source, error });
+          persisted.push(source);
+        }
+      }
+      const result = persisted.length > 1 ? JSON.stringify(persisted) : persisted[0];
+      browserGenerationJobs.set(jobId, {
+        job_id: jobId,
+        status: "succeeded",
+        result,
+        error: null,
+      });
     } catch (error) {
       browserGenerationJobs.set(jobId, {
         job_id: jobId,
@@ -5329,6 +5408,7 @@ function extractBrowserImageResults(payload: unknown, protocol: "responses" | "c
 }
 
 export async function generateImage(request: GenerateRequest): Promise<string> {
+  if (request.model === CODEX_IMAGE) return codexImage(request);
   const startedAt = performance.now();
   console.info("[AI] generate_image request", {
     ...sanitizeGenerateRequestForLog(request),
@@ -5393,6 +5473,17 @@ export async function generateImage(request: GenerateRequest): Promise<string> {
 }
 
 export async function submitGenerateImageJob(request: GenerateRequest): Promise<string> {
+  if (request.model === CODEX_IMAGE) {
+    const job_id = crypto.randomUUID();
+    browserGenerationJobs.set(job_id, { job_id, status: "running", result: null, error: null });
+    void codexImage(request).then(
+      (result) => browserGenerationJobs.set(job_id, { job_id, status: "succeeded", result, error: null }),
+      (error) => browserGenerationJobs.set(job_id, {
+        job_id, status: "failed", result: null, error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return job_id;
+  }
   console.info("[AI] submit_generate_image_job request", {
     ...sanitizeGenerateRequestForLog(request),
     tauri: isTauri(),
@@ -5410,6 +5501,9 @@ export async function submitGenerateImageJob(request: GenerateRequest): Promise<
   }
   if (request.model.startsWith(JIMENG_CANVAS_CLI_MODEL_PREFIX)) {
     return await submitJimengCanvasImageJob(request);
+  }
+  if (request.model.startsWith(JIMENG_NOVEL_CLI_MODEL_PREFIX)) {
+    return await submitJimengNovelImageJob(request);
   }
 
   assertWindowsModelSupported(request);
@@ -5835,6 +5929,7 @@ export async function chatCompletion(
   model: string,
   messages: ChatCompletionMessage[],
 ): Promise<string> {
+  if (baseUrl === CODEX_CHAT) return codexChat(model, messages);
   if (shouldUseWebviewProviderRequests()) {
     const base = normalizeBaseUrl(baseUrl).replace(/\/v1$/, "");
     return browserTextChat(`${base}/v1/chat/completions`, apiKey, { model, messages, temperature: 0.4 });

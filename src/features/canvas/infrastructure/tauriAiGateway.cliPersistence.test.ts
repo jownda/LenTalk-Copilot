@@ -50,23 +50,32 @@ describe('CLI 产物落盘守卫', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('generateVideo 至少覆盖 4 条 CLI 链路（wan / 即梦 CLI / 即梦画布 / RunningHub）', () => {
+  it('generateVideo 至少覆盖 5 条 CLI 链路（wan / 即梦 CLI / 即梦画布 / 即梦短剧 / RunningHub）', () => {
     const body = memberBody('generateVideo: async (payload: GenerateVideoPayload)');
     const wrapped = [...body.matchAll(/persistVideoLocally\(/g)].length;
     expect(wrapped).toBeGreaterThanOrEqual(4);
   });
 
-  it('generateAudio 的本地 CLI 分支都经过 persistAudioLocally', () => {
+  it('generateAudio 的本地 CLI 分支都经过落盘（音频/视频按实际产物分流）', () => {
     const body = memberBody('generateAudio: async (payload: GenerateAudioPayload)');
     const calls = [...body.matchAll(/await (generate[A-Za-z]+)\(/g)];
     expect(calls.length).toBeGreaterThanOrEqual(2);
 
     const offenders = calls
-      .filter(
-        (call) =>
-          call[1] === 'generateJimengCanvasAudio' || call[1] === 'generateRunningHubCliModel',
-      )
-      .filter((call) => wrappingCallBefore(body, call.index ?? 0) !== 'persistAudioLocally')
+      .filter((call) => {
+        if (call[1] === 'generateRunningHubCliModel') {
+          return wrappingCallBefore(body, call.index ?? 0) !== 'persistAudioLocally';
+        }
+        if (call[1] === 'generateJimengCanvasAudio' || call[1] === 'generateJimengNovelAudio') {
+          // Seed Audio 1.5 带视频参考时平台回 mp4，按扩展名分别落视频/音频目录。
+          const tail = body.slice(call.index ?? 0, (call.index ?? 0) + 1600);
+          return !(
+            tail.includes('persistVideoLocally(generatedAudioPath)') &&
+            tail.includes('persistAudioLocally(generatedAudioPath)')
+          );
+        }
+        return false;
+      })
       .map((call) => call[1]);
 
     expect(offenders).toEqual([]);

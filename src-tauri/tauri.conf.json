@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LenTalk",
-  "version": "1.2.88",
+  "version": "1.2.89",
   "identifier": "com.storyboard.copilot",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && npm run setup:pajuben",
     "frontendDist": "../dist"
   },
   "app": {

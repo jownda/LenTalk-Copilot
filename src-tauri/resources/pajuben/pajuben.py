@@ -131,8 +131,8 @@ def guess_ep(video_path):
     if m:
         return int(m.group(1))
     # 不含拉丁字母的名字（`9月19日.mp4`）才允许取首段数字；
-    # uuid / C6218 / IMG_20260207 这类含字母的名字一律不猜。
-    if not re.search(r"[A-Za-z]", name):
+    # uuid / C6218 / IMG_20260207 / 2026-12-12-17-36-38 这类日期时间戳一律不猜。
+    if not re.search(r"[A-Za-z]", name) and not re.match(r"^\d{4}[-_.年]\d{1,2}", name):
         m = re.search(r"(\d{1,3})", name)
         if m:
             return int(m.group(1))

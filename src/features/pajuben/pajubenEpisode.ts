@@ -34,8 +34,8 @@ export function guessEpisodeFromVideoName(path: string): number {
   if (pure) return Number(pure[1]);
 
   // 不含拉丁字母的名字（9月19日.mp4）才允许取首段数字；
-  // uuid / C6218 / IMG_20260207 这类含字母的名字一律不猜。
-  if (!/[A-Za-z]/.test(name)) {
+  // uuid / C6218 / IMG_20260207 / 2026-12-12-17-36-38 这类日期时间戳一律不猜。
+  if (!/[A-Za-z]/.test(name) && !/^\d{4}[-_.年]\d{1,2}/.test(name)) {
     const loose = /(\d{1,3})/.exec(name);
     if (loose) return Number(loose[1]);
   }
@@ -55,6 +55,6 @@ export function describeEpisodeGuess(path: string): { episode: number; recognize
     /[Ss]\d{1,3}\s*[Ee]\s*\d{1,4}(?![0-9])/.test(name) ||
     /(?:^|[^A-Za-z0-9])[Ee][Pp]?[-_. ]?\d{1,4}(?![0-9])/.test(name) ||
     /^[\s[\]()（）【】]*\d{1,4}[\s[\]()（）【】]*$/.test(name) ||
-    (!/[A-Za-z]/.test(name) && /\d{1,3}/.test(name));
+    (!/[A-Za-z]/.test(name) && !/^\d{4}[-_.年]\d{1,2}/.test(name) && /\d{1,3}/.test(name));
   return { episode, recognized: explicit };
 }

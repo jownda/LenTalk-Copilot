@@ -468,6 +468,8 @@ export interface AudioNodeData extends NodeDisplayData {
   pajubenExtractedAt?: number | null;
   /** 上面那次扒出来的集号，用于按钮提示与「重新生成」时的说明。 */
   pajubenScriptEpisode?: number | null;
+  /** 上一次扒视频使用的引擎：local = 本地双模型；jimeng-novel = 即梦短剧 CLI。 */
+  pajubenEngine?: "local" | "jimeng-novel" | null;
   /** 下游生成中状态(AI 视频节点生成时写入) */
   isGenerating?: boolean;
   generationStartedAt?: number | null;

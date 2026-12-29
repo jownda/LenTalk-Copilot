@@ -14,6 +14,9 @@ import type {
   ActionBeat, Asset, AssetActingProfile, AssetKind, CameraBehavior, CameraMovement, CutStyle,
   CharacterPerformancePlan, LightingDirection, LockLevel, Optics, PerformanceBeat, PerformancePlan, PhysicsAnchor, ProjectV2, SceneV2, ShotParticipant, ShotV2,
 } from "../../shared-types";
+import { codexChat } from "@/commands/codexCli";
+import { CODEX_PROVIDER } from "@/features/canvas/models/codex";
+import { useCodexCliStore } from "@/stores/codexCliStore";
 import { isRemoteConfigured, loadAISettings, normalizeBaseUrl, openAICompatibleBaseUrl, type AISettings } from "./aiSettings";
 import { describeProviderFailure, isUpstreamPromptPolicyRejection } from "@/commands/providerError";
 import { createProviderStreamWatchdog } from "./providerStreamWatchdog";
@@ -517,12 +520,19 @@ async function chatCompletionsJSON(
   // 参考图先转成模型可读取的形式（本机路径 / asset 协议对模型不可见）
   const imageParts = await Promise.all(imageUrls.map(async (source, index) => {
     try {
-      return { type: "image_url", image_url: { url: await prepareReferenceImageSource(source) } };
+      return { type: "image_url" as const, image_url: { url: await prepareReferenceImageSource(source) } };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(`第 ${index + 1} 张参考图无法读取：${detail}`);
     }
   }));
+  if (settings.provider === CODEX_PROVIDER.id) {
+    onProgress?.("waiting");
+    return extractJSON(await codexChat(settings.model, [
+      { role: "system", content: system },
+      { role: "user", content: [{ type: "text", text: user }, ...imageParts, ...audioParts] },
+    ], settings.reasoningEffort));
+  }
   const messages = [
     { role: "system", content: system },
     {
@@ -751,6 +761,12 @@ async function audioSourceToInputPart(source: string): Promise<AudioInputPart> {
  */
 async function chatCompletionsTextRaw(settings: AISettings, system: string, user: string, onProgress?: SceneCompileProgressListener): Promise<string> {
   const endpoint = `${openAICompatibleBaseUrl(settings.baseUrl)}/chat/completions`;
+  if (settings.provider === CODEX_PROVIDER.id) {
+    onProgress?.("waiting");
+    return codexChat(settings.model, [
+      { role: "system", content: system }, { role: "user", content: user },
+    ], settings.reasoningEffort);
+  }
   const baseMessages = [{ role: "system", content: system }, { role: "user", content: user }];
   /**
    * `withBudget` 用来在渠道拒收输出预算字段时降级重发。
@@ -1323,6 +1339,7 @@ async function fetchModelList(
 
 /** 拉取接口可用语言模型（GET {baseUrl}/v1/models 等）；Key 为空时也允许尝试（部分中转不需要鉴权） */
 export async function fetchAvailableModels(settings: AISettings): Promise<AvailableModelsResult> {
+  if (settings.provider === CODEX_PROVIDER.id) return { ok: true, models: useCodexCliStore.getState().models };
   const base = normalizeBaseUrl(settings.baseUrl);
   if (!base) return { ok: false, errorKind: "base", error: "Base URL 为空" };
   const candidates = Array.from(new Set([
@@ -1344,6 +1361,10 @@ export async function fetchAvailableModels(settings: AISettings): Promise<Availa
 export async function testAIConnection(settings: AISettings): Promise<AIConnectionTestResult> {
   const endpoint = `${openAICompatibleBaseUrl(settings.baseUrl)}/chat/completions`;
   try {
+    if (settings.provider === CODEX_PROVIDER.id) {
+      const content = await codexChat(settings.model, [{ role: "user", content: "Reply with exactly OK" }]);
+      return { ok: /ok/i.test(content), model: settings.model };
+    }
     const response = await remoteFetch(endpoint, {
       method: "POST",
       headers: {
@@ -1372,7 +1393,7 @@ export async function testAIConnection(settings: AISettings): Promise<AIConnecti
 /** 获取 AI Provider：有 Key 时用远程模型，否则本地建议 */
 export function getAssistant(): AIAssistant {
   const settings = loadAISettings();
-  if (settings.provider === "none" || !settings.apiKey.trim() || !settings.model.trim() || !settings.baseUrl.trim()) {
+  if (settings.provider === "none" || !isRemoteConfigured(settings)) {
     return new LocalSuggestionProvider();
   }
   return new RemoteAssistant(settings);

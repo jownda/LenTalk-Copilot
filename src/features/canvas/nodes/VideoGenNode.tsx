@@ -61,6 +61,7 @@ import {
   getVideoModelProfile,
   resolveVideoModelProfile,
   JIMENG_CANVAS_CLI_PROVIDER_ID,
+  JIMENG_NOVEL_CLI_PROVIDER_ID,
   JIMENG_CLI_PROVIDER_ID,
   RUNNINGHUB_CLI_PROVIDER_ID,
   listVideoModels,
@@ -523,6 +524,7 @@ export const VideoGenNode = memo(({ id, data, selected, width, height }: VideoGe
   const isJimengCli = selectedModel?.providerId === JIMENG_CLI_PROVIDER_ID;
   // 画布 CLI 同样是本地命令、没有 API Key, 必须一起跳过密钥校验, 否则报「请在设置中填写 API Key」。
   const isJimengCanvasCli = selectedModel?.providerId === JIMENG_CANVAS_CLI_PROVIDER_ID;
+  const isJimengNovelCli = selectedModel?.providerId === JIMENG_NOVEL_CLI_PROVIDER_ID;
   const isWanCli = selectedModel?.providerId === "wan-cli";
   const isRunningHubCli = selectedModel?.providerId === RUNNINGHUB_CLI_PROVIDER_ID;
   // 参考图上限：优先读模型自带的 `maxReferenceImages`（知鸟 muse-video 只收 4 张），
@@ -1473,7 +1475,7 @@ export const VideoGenNode = memo(({ id, data, selected, width, height }: VideoGe
       return;
     }
     const apiKey = apiKeys[selectedModel.providerId] ?? "";
-    if (!isJimengCli && !isJimengCanvasCli && !isWanCli && !isRunningHubCli && !apiKey) {
+    if (!isJimengCli && !isJimengCanvasCli && !isJimengNovelCli && !isWanCli && !isRunningHubCli && !apiKey) {
       const message = "请在设置中填写 API Key";
       setError(message);
       void showErrorDialog(message, t("common.error"));
@@ -1484,7 +1486,7 @@ export const VideoGenNode = memo(({ id, data, selected, width, height }: VideoGe
     beginCooldown();
     const customId = selectedModel.providerId.slice("custom:".length);
     const baseUrl =
-      isJimengCli || isJimengCanvasCli || isWanCli || isRunningHubCli
+      isJimengCli || isJimengCanvasCli || isJimengNovelCli || isWanCli || isRunningHubCli
         ? undefined
         : customApis.find((api) => api.id === customId)?.baseUrl;
     const manualReferenceVideos = Array.isArray(data.binghuoReferenceVideos)
@@ -1538,7 +1540,7 @@ export const VideoGenNode = memo(({ id, data, selected, width, height }: VideoGe
     // 与 AI 图片节点一致: 点击生成即出现结果节点 + 连线, 报错信息显示在节点上。
     // 尺寸采用与图片结果节点相同的紧凑算法, 避免下游节点过大。
     const generationStartedAt = Date.now();
-    const clientJobId = isWanCli || isJimengCanvasCli ? crypto.randomUUID() : id;
+    const clientJobId = isWanCli || isJimengCanvasCli || isJimengNovelCli ? crypto.randomUUID() : id;
     const compactSize = resolveMinEdgeFittedSize(data.aspectRatio, {
       minWidth: EXPORT_RESULT_NODE_MIN_WIDTH,
       minHeight: EXPORT_RESULT_NODE_MIN_HEIGHT,

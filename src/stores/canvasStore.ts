@@ -461,12 +461,35 @@ function normalizeNodes(rawNodes: CanvasNode[]): CanvasNode[] {
             ? (mergedData as { generationJobId?: string }).generationJobId?.trim() ?? ''
             : '';
         const generationRequest = (mergedData as { generationRequest?: unknown }).generationRequest;
+        let recoverableJimengAudio = false;
+        if (generationRequest && typeof generationRequest === 'object') {
+          const request = generationRequest as {
+            kind?: unknown;
+            model?: unknown;
+            extraParams?: unknown;
+          };
+          const extraParams =
+            request.extraParams && typeof request.extraParams === 'object'
+              ? (request.extraParams as Record<string, unknown>)
+              : undefined;
+          const token = extraParams?.jimeng_generation_token;
+          const model = typeof request.model === 'string' ? request.model : '';
+          const providerId =
+            typeof (mergedData as { generationProviderId?: unknown }).generationProviderId === 'string'
+              ? (mergedData as { generationProviderId?: string }).generationProviderId
+              : '';
+          recoverableJimengAudio =
+            request.kind === 'audio' &&
+            typeof token === 'string' &&
+            token.trim().length > 0 &&
+            (providerId === 'jimeng-novel' || model.startsWith('jimeng-novel/'));
+        }
         if (!generationJobId && (!generationRequest || typeof generationRequest !== 'object')) {
           mergedData.isGenerating = false;
           if ('generationStartedAt' in mergedData) {
             mergedData.generationStartedAt = null;
           }
-        } else if (!generationJobId) {
+        } else if (!generationJobId && !recoverableJimengAudio) {
           mergedData.isGenerating = false;
           if ('generationStartedAt' in mergedData) {
             mergedData.generationStartedAt = null;

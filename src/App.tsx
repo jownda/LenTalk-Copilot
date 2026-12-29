@@ -22,12 +22,14 @@ import {
 } from './features/update/application/checkForUpdate';
 import { subscribeOpenGlobalErrorDialog, type GlobalErrorDialogDetail } from './features/app/errorDialogEvents';
 import { subscribeOpenSettingsDialog, type SettingsCategory } from './features/settings/settingsEvents';
-import { bootstrapJimengCatalog } from './features/canvas/models/jimengCatalog';
+import { bootstrapJimengCatalog, refreshJimengCatalog } from './features/canvas/models/jimengCatalog';
+import { bootstrapJimengNovelCatalog } from './features/canvas/models/jimengNovelCatalog';
 import { runJimengCanvasAutoUpdate } from './features/settings/jimengCanvasAutoUpdate';
 import { bootstrapRhtvCatalog } from './features/canvas/models/rhtvCatalog';
 import { TemplatePage } from './features/templates/TemplatePage';
 import { TemplateDetailPage } from './features/templates/TemplateDetailPage';
 import { TemplateGraphPage } from './features/templates/TemplateGraphPage';
+import { startMcpToolBridge } from './features/mcp/mcpBridgeClient';
 
 function toRgbCssValue(hexColor: string): string {
   const hex = hexColor.replace('#', '');
@@ -74,6 +76,8 @@ function AppShell() {
     // 即梦画布 CLI 的模型目录：缓存优先（24h），失败静默 —— 模型列表会退回内置策展表，
     // 所以这里不需要任何错误提示，也不该阻塞首屏。
     void bootstrapJimengCatalog();
+    // 即梦短剧 CLI 的模型目录：同样缓存优先，未登录/未安装时静默，下拉先用内置兜底。
+    void bootstrapJimengNovelCatalog();
     // RunningHub 画布的模型目录：装了 rhtvcli 才有内容，没装就静默（下拉里只少一个平台）。
     bootstrapRhtvCatalog();
   }, []);
@@ -129,6 +133,32 @@ function AppShell() {
         return;
       }
       unlisten = stop;
+    })();
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // 外部 Agent（Codex / 豆包等）通过本机 MCP 服务调用画布工具时，由这里执行并回传结果。
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    void (async () => {
+      try {
+        const stop = await startMcpToolBridge();
+        if (cancelled) {
+          stop();
+          return;
+        }
+        unlisten = stop;
+      } catch (error) {
+        console.warn('启动 MCP 画布工具桥失败', error);
+      }
     })();
 
     return () => {
@@ -313,8 +343,10 @@ function AppShell() {
         return;
       }
       // `updateAvailable` 在 apply 之后会被重新计算成 false，所以看 message 前缀判断是否真装上了。
+      // 必须**强制**刷新目录：bootstrap 走 24h 缓存，刚升级完 CLI 也会原样返回旧清单，
+      // 表现就是「CLI 提示已更新到 1.6.0，但新模型一个都没出来」。
       if (status.message.startsWith('已更新到')) {
-        void bootstrapJimengCatalog();
+        void refreshJimengCatalog();
       }
     })();
     return () => {

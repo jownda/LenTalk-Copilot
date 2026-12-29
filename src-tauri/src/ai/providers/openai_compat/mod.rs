@@ -2392,7 +2392,20 @@ transfer-encoding={}；request_id={}。本次请求平台已受理，这类断�
                     }
                 }
                 Value::Object(object) => {
+                    // 有的平台（如知鸟 AI）在同一个图片对象里同时返回 `b64_json` 和 `url`，
+                    // 两者是同一张图的两种载体；只留一种，否则一张图会被拆成两个下游节点。
+                    let has_b64 = object
+                        .get("b64_json")
+                        .and_then(Value::as_str)
+                        .map(|text| !text.trim().is_empty())
+                        .unwrap_or(false);
                     for (child_key, child_value) in object {
+                        if has_b64
+                            && matches!(child_key.as_str(), "url" | "image_url" | "image")
+                            && child_value.is_string()
+                        {
+                            continue;
+                        }
                         if matches!(child_key.as_str(), "b64_json" | "url" | "image" | "images" | "image_url" | "image_urls" | "result" | "results" | "artifacts") {
                             push_value(child_value, child_key, output);
                         } else if matches!(child_key.as_str(), "data" | "output" | "choices" | "message" | "content" | "task" | "job" | "images" | "results" | "artifacts") {
@@ -3581,6 +3594,38 @@ mod tests {
             vec![
                 "https://cdn.example.com/two.png".to_string(),
                 "https://cdn.example.com/three.png".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn same_image_item_with_b64_and_url_counts_once() {
+        // 知鸟 AI（gemini-nano-banana-3-image）实测返回：data[0] 同时带 b64_json 与 url，
+        // 两者是同一张图，不能拆成两个下游结果节点。
+        let single = json!({
+            "created": 1797844160,
+            "data": [{
+                "b64_json": "QUJD",
+                "url": "https://cdn.token6688.com/sha256/ab/cdef.jpg.q95.jpg"
+            }]
+        });
+        assert_eq!(
+            OpenAICompatibleProvider::extract_image_data_all(&single),
+            vec!["data:image/png;base64,QUJD".to_string()]
+        );
+
+        // 多张图各带一份 b64 + url 时，仍按张数保留全部结果。
+        let multi = json!({
+            "data": [
+                { "b64_json": "QQ==", "url": "https://cdn.example.com/one.jpg" },
+                { "b64_json": "Qg==", "url": "https://cdn.example.com/two.jpg" }
+            ]
+        });
+        assert_eq!(
+            OpenAICompatibleProvider::extract_image_data_all(&multi),
+            vec![
+                "data:image/png;base64,QQ==".to_string(),
+                "data:image/png;base64,Qg==".to_string(),
             ]
         );
     }

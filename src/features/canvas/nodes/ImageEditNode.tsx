@@ -66,6 +66,7 @@ import {
   resolveImageModelResolutions,
 } from '@/features/canvas/models';
 import { resolveModelPriceDisplay } from '@/features/canvas/pricing';
+import { useCodexModels } from '@/stores/codexCliStore';
 import { useJimengCatalogRevision } from '@/features/canvas/models/jimengCatalog';
 import { useRhtvModelSpec } from '@/features/canvas/models/useRhtvModelSpec';
 import { isWgspaiProvider } from '@/features/canvas/models/wgspaiPricing';
@@ -443,6 +444,7 @@ export const ImageEditNode = memo(({ id, data, selected, width, height }: ImageE
 
   // 目录同步后重渲染，模型下拉才会出现平台上新的型号。
   useJimengCatalogRevision();
+  useCodexModels();
   const imageModels = listImageModels();
   const selectedModel = getImageModel(data.model ?? DEFAULT_IMAGE_MODEL_ID);
   // 画布模型：选中后异步拉参数清单，拉到即重渲染（档位换成该模型真实支持的）。

@@ -9,8 +9,9 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { Handle, Position, useStore, useUpdateNodeInternals } from "@xyflow/react";
-import { AudioLines, ChevronDown, LoaderCircle, Music2, Play, Sparkles, Volume2 } from "lucide-react";
+import { AudioLines, ChevronDown, Clapperboard, LoaderCircle, Music2, Play, Sparkles, Volume2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { generateMmxVoiceId } from "@/commands/minimaxVoice";
@@ -28,9 +29,16 @@ import {
   AUDIO_NODE_DEFAULT_WIDTH,
   CANVAS_NODE_TYPES,
   DEFAULT_ASPECT_RATIO,
+  EXPORT_RESULT_NODE_MIN_HEIGHT,
+  EXPORT_RESULT_NODE_MIN_WIDTH,
   type AudioGenNodeData,
   type CanvasNodeType,
 } from "@/features/canvas/domain/canvasNodes";
+import { resolveMinEdgeFittedSize } from "@/features/canvas/application/imageNodeSizing";
+import {
+  isVideoMediaOutputPath,
+  resolveAudioVideoOutputAspectRatio,
+} from "@/features/canvas/application/mediaOutputKind";
 import { resolveNodeDisplayName } from "@/features/canvas/domain/nodeDisplay";
 import { canvasAiGateway } from "@/features/canvas/application/canvasServices";
 import { resolveErrorContent, showErrorDialog } from "@/features/canvas/application/errorDialog";
@@ -46,6 +54,8 @@ import {
   findReferenceTokens,
   insertReferenceToken,
   remapAudioReferenceTokens,
+  remapImageReferenceTokens,
+  remapVideoReferenceTokens,
   removeTextRange,
   resolveReferenceAwareDeleteRange,
 } from "@/features/canvas/application/referenceTokenEditing";
@@ -62,7 +72,7 @@ import {
   resolveAudioFamilyLayout,
 } from "@/features/canvas/models";
 import type { AudioModelDefinition } from "@/features/canvas/models";
-import { isApiKeylessProvider, JIMENG_CANVAS_CLI_PROVIDER_ID, RUNNINGHUB_CLI_PROVIDER_ID } from "@/features/canvas/models";
+import { isApiKeylessProvider, JIMENG_CANVAS_CLI_PROVIDER_ID, JIMENG_NOVEL_CLI_PROVIDER_ID, RUNNINGHUB_CLI_PROVIDER_ID } from "@/features/canvas/models";
 import { resolveModelPriceDisplay } from "@/features/canvas/pricing";
 import { NodeHeader, NODE_HEADER_FLOATING_POSITION_CLASS } from "@/features/canvas/ui/NodeHeader";
 import { NodePriceBadge } from "@/features/canvas/ui/NodePriceBadge";
@@ -83,10 +93,23 @@ import { useAudioPreview } from "./audio/useAudioPreview";
 import { rememberVoice, resolveVoiceForModel } from "./audio/voiceMemory";
 import { NodeResizeHandle } from "@/features/canvas/ui/NodeResizeHandle";
 import { AudioViewerModal } from "@/features/canvas/ui/AudioViewerModal";
+import { VideoViewerModal } from "@/features/canvas/ui/VideoViewerModal";
+import { CanvasNodeImage } from "@/features/canvas/ui/CanvasNodeImage";
+import { CanvasRefThumb } from "@/features/canvas/ui/CanvasRefThumb";
+import { resolveImageDisplayUrl } from "@/features/canvas/application/imageData";
 import { graphImageResolver } from "@/features/canvas/application/canvasServices";
 import { readLiveInputText } from "@/features/canvas/application/liveInputText";
 import { useCanvasInputGraph } from "@/features/canvas/application/useCanvasInputGraph";
-import { buildUpstreamAudioTiles, audioSourceLabel } from "@/features/canvas/application/upstreamAudioTiles";
+import {
+  buildUpstreamAudioTiles,
+  audioSourceLabel,
+  type UpstreamAudioTile,
+} from "@/features/canvas/application/upstreamAudioTiles";
+import {
+  emptyAudioReferenceLimits,
+  planJimengAudioReferences,
+  resolveJimengAudioReferenceLimits,
+} from "./audio/audioReferenceSupport";
 import { useCanvasStore } from "@/stores/canvasStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { registerNodeGenerationHandler } from "@/features/canvas/application/nodeGenerationRegistry";
@@ -155,6 +178,22 @@ const KIND_ICON = {
 
 type FamilyGroup = { family: AudioModelFamily; models: AudioModelDefinition[] };
 
+type AudioReferencePickerItem =
+  | { kind: "image"; index: number; label: string; source: string; displayUrl: string | null }
+  | { kind: "audio" | "video"; index: number; label: string; source: string };
+
+type AudioInputStripTile =
+  | { key: string; kind: "image"; source: string; label: string; displayUrl: string | null; used: boolean }
+  | { key: string; kind: "video"; source: string; label: string; used: boolean }
+  | {
+      key: string;
+      kind: "audio";
+      source: string;
+      label: string;
+      used: boolean;
+      audioTile: UpstreamAudioTile;
+    };
+
 /**
  * 家族布局 → 音频类型。
  *
@@ -169,22 +208,25 @@ function resolveNodeAudioKind(layout: AudioFamilyLayout): "speech" | "sound-effe
 }
 
 /**
- * 提示词高亮层里的 `@音频N`。
+ * 提示词高亮层里的 `@图N` / `@视频N` / `@音频N`。
  *
- * 与「AI 图片」的 `@图N` 是同一套读法：token 文字保持透明（占位与光标位置都和输入框
- * 逐字对齐），上面盖一枚小胶囊显示素材名。胶囊**可点**——点开就是这条音频的试听弹窗，
- * 因为音频没有缩略图，光写着「音频1」用户根本认不出是哪一条。
- *
- * 只解析音频引用：音频节点没有图片输入，`@图N` 在这里只是一段普通文字，
- * 不该被画成一个指向不存在素材的胶囊。
+ * 与「AI 图片 / AI 视频」节点同一套读法：token 文字保持透明（占位与光标位置都和输入框
+ * 逐字对齐），上面盖一枚胶囊/缩略图。
+ * - 图片：和 AI 图片节点一样显示行内缩略图，点击放大查看；
+ * - 视频：蓝色胶囊（胶片图标 + 视频N），点击播放；
+ * - 音频：蓝色胶囊（波形图标 + 素材名），点击试听。
  */
-function renderPromptWithAudioChips(
+function renderPromptWithReferenceChips(
   prompt: string,
-  maxAudioCount: number,
-  audioSources: string[],
+  counts: { image: number; audio: number; video: number },
+  sources: { image: string[]; audio: string[]; video: string[] },
   resolveAudioLabel: (source: string, index: number) => string,
-  onAudioChipClick: (source: string, label: string) => void,
-  audioChipHint: string,
+  handlers: {
+    onImageClick: (source: string, index: number) => void;
+    onAudioClick: (source: string, label: string) => void;
+    onVideoClick: (source: string, label: string) => void;
+  },
+  hints: { image: string; audio: string; video: string },
 ): ReactNode {
   if (!prompt) {
     return " ";
@@ -192,25 +234,93 @@ function renderPromptWithAudioChips(
 
   const segments: ReactNode[] = [];
   let lastIndex = 0;
-  for (const token of findReferenceTokens(prompt, 0, maxAudioCount, 0)) {
+  for (const token of findReferenceTokens(prompt, counts.image, counts.audio, counts.video)) {
     const matchStart = token.start;
     const matchText = token.token;
     if (matchStart > lastIndex) {
       segments.push(<span key={`plain-${lastIndex}`}>{prompt.slice(lastIndex, matchStart)}</span>);
     }
 
-    const source = token.kind === "audio" ? audioSources[token.value - 1] : undefined;
+    const refIndex = token.value - 1;
+    if (token.kind === "image") {
+      const source = sources.image[refIndex];
+      if (source) {
+        const label = `图${token.value}`;
+        segments.push(
+          <span
+            key={`ref-${matchStart}`}
+            className="pointer-events-auto relative z-0 cursor-zoom-in select-none text-transparent"
+            title={`${label} · ${hints.image}`}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onClick={(event) => {
+              event.stopPropagation();
+              handlers.onImageClick(source, refIndex);
+            }}
+          >
+            <span className="pointer-events-none relative -mr-5 inline-flex h-5 w-5 shrink-0 translate-x-1/2 align-middle items-center justify-center overflow-hidden rounded-md bg-accent/20 shadow-sm">
+              <CanvasRefThumb source={source} alt={matchText} className="h-full w-full shrink-0 object-cover" />
+            </span>
+            {matchText}
+          </span>,
+        );
+      } else {
+        segments.push(
+          <span key={`ref-${matchStart}`} className="relative z-0 text-transparent">
+            {matchText}
+          </span>,
+        );
+      }
+      lastIndex = matchStart + matchText.length;
+      continue;
+    }
+
+    if (token.kind === "video") {
+      const source = sources.video[refIndex];
+      if (source) {
+        const label = `视频${token.value}`;
+        segments.push(
+          <span key={`ref-${matchStart}`} className="relative z-0 text-transparent">
+            {matchText}
+            <span
+              title={`${label} · ${hints.video}`}
+              className="pointer-events-auto absolute left-0 top-1/2 inline-flex h-[18px] max-w-full -translate-y-1/2 cursor-zoom-in items-center gap-0.5 overflow-hidden rounded-[5px] bg-accent px-1 text-[10px] font-medium leading-none text-white hover:opacity-85"
+              onClick={(event) => {
+                event.stopPropagation();
+                handlers.onVideoClick(source, label);
+              }}
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <Clapperboard className="h-3 w-3 shrink-0" />
+              <span className="truncate">{label}</span>
+            </span>
+          </span>,
+        );
+      } else {
+        segments.push(
+          <span key={`ref-${matchStart}`} className="relative z-0 text-transparent">
+            {matchText}
+          </span>,
+        );
+      }
+      lastIndex = matchStart + matchText.length;
+      continue;
+    }
+
+    const source = sources.audio[refIndex];
     if (source) {
-      const label = resolveAudioLabel(source, token.value - 1);
+      const label = resolveAudioLabel(source, refIndex);
       segments.push(
         <span key={`ref-${matchStart}`} className="relative z-0 text-transparent">
           {matchText}
           <span
-            title={`${label} · ${audioChipHint}`}
+            title={`${label} · ${hints.audio}`}
             className="pointer-events-auto absolute left-0 top-1/2 inline-flex h-[18px] max-w-full -translate-y-1/2 cursor-zoom-in items-center gap-0.5 overflow-hidden rounded-[5px] bg-accent px-1 text-[10px] font-medium leading-none text-white hover:opacity-85"
             onClick={(event) => {
               event.stopPropagation();
-              onAudioChipClick(source, label);
+              handlers.onAudioClick(source, label);
             }}
             onMouseDown={(event) => event.stopPropagation()}
           >
@@ -361,6 +471,7 @@ export const AudioGenNode = memo(function AudioGenNode({
   const updateNodeData = useCanvasStore((state) => state.updateNodeData);
   const updateNodeSize = useCanvasStore((state) => state.updateNodeSize);
   const findNodePosition = useCanvasStore((state) => state.findNodePosition);
+  const openImageViewer = useCanvasStore((state) => state.openImageViewer);
   const apiKeys = useSettingsStore((state) => state.apiKeys);
   const customApis = useSettingsStore((state) => state.customApis);
   const saveVoiceProfile = useSettingsStore((state) => state.saveVoiceProfile);
@@ -496,7 +607,9 @@ export const AudioGenNode = memo(function AudioGenNode({
       const label =
         model.providerId === JIMENG_CANVAS_CLI_PROVIDER_ID
           ? "即梦画布 CLI"
-          : model.providerId === RUNNINGHUB_CLI_PROVIDER_ID
+          : model.providerId === JIMENG_NOVEL_CLI_PROVIDER_ID
+            ? "即梦短剧 CLI"
+            : model.providerId === RUNNINGHUB_CLI_PROVIDER_ID
             ? "RunningHub"
             : (customApis.find((api) => api.id === model.providerId.replace(/^custom:/, ""))?.name ?? "自定义平台");
       const bucket = buckets.get(label);
@@ -533,7 +646,11 @@ export const AudioGenNode = memo(function AudioGenNode({
     voices: jimengVoices,
     loading: jimengVoicesLoading,
     error: jimengVoiceError,
-  } = useJimengVoices(jimengProfile?.model ?? "", jimengVoiceEnabled);
+  } = useJimengVoices(
+    jimengProfile?.model ?? "",
+    jimengVoiceEnabled,
+    selectedModel?.providerId,
+  );
   /**
    * 这个模型提交时**必须**带音色。
    *
@@ -591,6 +708,78 @@ export const AudioGenNode = memo(function AudioGenNode({
     return buildUpstreamAudioTiles(sources, inputNodes);
   }, [id, inputEdges, inputNodes]);
   /**
+   * 上游连进来的图片 / 视频素材。
+   *
+   * 以前音频节点只收音频：上游连了视频（如 Seed Audio 1.5 全能配音的参考视频）或图片，
+   * 提示词里按 `@` 什么候选都没有。现在和 AI 图片 / AI 视频节点一样统一收集，
+   * 再由当前模型场景的参考规格决定哪些可以 @、哪些会真正提交。
+   */
+  const upstreamImages = useMemo(
+    () => graphImageResolver.collectInputImages(id, inputNodes, inputEdges),
+    [id, inputEdges, inputNodes],
+  );
+  const upstreamVideos = useMemo(
+    () => graphImageResolver.collectInputVideos(id, inputNodes, inputEdges),
+    [id, inputEdges, inputNodes],
+  );
+  const upstreamImageViewerList = useMemo(
+    () =>
+      upstreamImages
+        .map((source) => resolveImageDisplayUrl(source))
+        .filter((url): url is string => Boolean(url)),
+    [upstreamImages],
+  );
+  /**
+   * 当前模型 / 场景能接收的参考素材上限。
+   *
+   * 即梦模型按档案里的场景规格（Seed Audio 1.5 全能配音：图 1 / 音频 6 / 视频 1）；
+   * 其它家族维持既有行为 —— 只允许 @ 上游音频（HTTP 音频接口没有图片/视频参考字段）。
+   */
+  const referenceLimits = useMemo(() => {
+    if (jimengProfile) {
+      return resolveJimengAudioReferenceLimits(jimengProfile, jimengScenarioValue);
+    }
+    return { ...emptyAudioReferenceLimits(), audio: Number.POSITIVE_INFINITY };
+  }, [jimengProfile, jimengScenarioValue]);
+  /** 提示词 token 识别 / 胶囊渲染 / 原子退格使用的有效参考数量。 */
+  const referenceCounts = useMemo(
+    () => ({
+      image: referenceLimits.image > 0 ? upstreamImages.length : 0,
+      audio: referenceLimits.audio > 0 ? upstreamAudioTiles.length : 0,
+      video: referenceLimits.video > 0 ? upstreamVideos.length : 0,
+    }),
+    [referenceLimits, upstreamAudioTiles.length, upstreamImages.length, upstreamVideos.length],
+  );
+  /** 输入素材条：图片 / 视频 / 音频都在这里显示，一眼确认上游到底连了什么。 */
+  const inputStripTiles = useMemo<AudioInputStripTile[]>(
+    () => [
+      ...upstreamImages.map((source, index) => ({
+        key: `image-${source}`,
+        kind: "image" as const,
+        source,
+        label: `图${index + 1}`,
+        displayUrl: resolveImageDisplayUrl(source) || null,
+        used: referenceLimits.image > 0,
+      })),
+      ...upstreamVideos.map((source, index) => ({
+        key: `video-${source}`,
+        kind: "video" as const,
+        source,
+        label: `视频${index + 1}`,
+        used: referenceLimits.video > 0,
+      })),
+      ...upstreamAudioTiles.map((tile) => ({
+        key: `audio-${tile.source}`,
+        kind: "audio" as const,
+        source: tile.source,
+        label: tile.label,
+        used: referenceLimits.audio > 0,
+        audioTile: tile,
+      })),
+    ],
+    [referenceLimits, upstreamAudioTiles, upstreamImages, upstreamVideos],
+  );
+  /**
    * 上游接入的文本 —— 与 AI 视频节点同一套行为：
    * 提示词框底部以灰色只读行回显，生成时拼在提示词后面一起送出去。
    *
@@ -604,9 +793,10 @@ export const AudioGenNode = memo(function AudioGenNode({
   );
   /** 点开输入素材的试听弹窗（自带 portal，见 `AudioViewerModal`）。 */
   const [inputAudioPreview, setInputAudioPreview] = useState<{ url: string; title: string } | null>(null);
+  const [inputVideoPreview, setInputVideoPreview] = useState<{ url: string; title: string } | null>(null);
 
   // ---------------------------------------------------------------------
-  // 提示词里的 @音频N 引用 —— 与「AI 图片」节点的 @图N 同一套交互
+  // 提示词里的 @图N / @视频N / @音频N 引用 —— 与「AI 图片」节点同一套交互
   // ---------------------------------------------------------------------
   /**
    * 上游音频地址列表。
@@ -626,27 +816,54 @@ export const AudioGenNode = memo(function AudioGenNode({
     },
     [upstreamAudioTiles],
   );
-  /** `@` 候选：音频节点只有音频输入，所以列表里就只有音频。 */
-  const referencePickerItems = useMemo(
-    () =>
-      upstreamAudioTiles.map((tile, index) => ({
-        kind: "audio" as const,
-        index,
-        label: tile.label,
-        source: tile.source,
-      })),
-    [upstreamAudioTiles],
+  /** `@` 候选：按当前场景能力汇总图片 / 音频 / 视频。 */
+  const referencePickerItems = useMemo<AudioReferencePickerItem[]>(
+    () => [
+      ...(referenceLimits.image > 0
+        ? upstreamImages.map((source, index) => ({
+            kind: "image" as const,
+            index,
+            label: `图${index + 1}`,
+            source,
+            displayUrl: resolveImageDisplayUrl(source) || null,
+          }))
+        : []),
+      ...(referenceLimits.audio > 0
+        ? upstreamAudioTiles.map((tile, index) => ({
+            kind: "audio" as const,
+            index,
+            label: tile.label,
+            source: tile.source,
+          }))
+        : []),
+      ...(referenceLimits.video > 0
+        ? upstreamVideos.map((source, index) => ({
+            kind: "video" as const,
+            index,
+            label: `视频${index + 1}`,
+            source,
+          }))
+        : []),
+    ],
+    [referenceLimits, upstreamAudioTiles, upstreamImages, upstreamVideos],
   );
 
   /**
-   * 插入 `@音频N`。
+   * 插入 `@图N` / `@视频N` / `@音频N`。
    *
    * 与图片节点同样的三件小事：优先用按 `@` 那一刻记下的光标（而不是「文末」）、
-   * 先吃掉光标前多余的 `@`（否则会插出 `@@音频1`）、插完把光标停在标记之后。
+   * 先吃掉光标前多余的 `@`（否则会插出 `@@视频1`）、插完把光标停在标记之后。
    */
-  const insertAudioReference = useCallback(
-    (index: number) => {
-      const marker = `@音频${index + 1}`;
+  const insertReference = useCallback(
+    (pickerIndex: number) => {
+      const item = referencePickerItems[pickerIndex];
+      if (!item) return;
+      const marker =
+        item.kind === "image"
+          ? `@图${item.index + 1}`
+          : item.kind === "video"
+            ? `@视频${item.index + 1}`
+            : `@音频${item.index + 1}`;
       let basePrompt = promptDraftRef.current;
       let baseCursor = pickerCursor ?? promptRef.current?.selectionStart ?? basePrompt.length;
       const trimmedBefore = basePrompt.slice(0, baseCursor).replace(/\s+$/, "");
@@ -665,7 +882,7 @@ export const AudioGenNode = memo(function AudioGenNode({
       setPickerCursor(null);
       setPickerActiveIndex(0);
     },
-    [cancelCommit, id, pickerCursor, updateNodeData],
+    [cancelCommit, id, pickerCursor, referencePickerItems, updateNodeData],
   );
 
   /** 高亮层要跟着输入框一起滚 —— 两层差一个像素就会看出重影。 */
@@ -714,9 +931,9 @@ export const AudioGenNode = memo(function AudioGenNode({
           selectionStart,
           selectionEnd,
           event.key === "Backspace" ? "backward" : "forward",
-          0,
-          upstreamAudioSources.length,
-          0,
+          referenceCounts.image,
+          referenceCounts.audio,
+          referenceCounts.video,
         );
         if (deleteRange) {
           event.preventDefault();
@@ -745,7 +962,7 @@ export const AudioGenNode = memo(function AudioGenNode({
         }
         if (event.key === "Enter") {
           event.preventDefault();
-          insertAudioReference(pickerActiveIndex);
+          insertReference(pickerActiveIndex);
           return;
         }
         if (event.key === "Escape") {
@@ -769,11 +986,11 @@ export const AudioGenNode = memo(function AudioGenNode({
     [
       cancelCommit,
       id,
-      insertAudioReference,
+      insertReference,
       pickerActiveIndex,
+      referenceCounts,
       referencePickerItems,
       showReferencePicker,
-      upstreamAudioSources.length,
       updateNodeData,
       zoom,
     ],
@@ -811,6 +1028,35 @@ export const AudioGenNode = memo(function AudioGenNode({
     cancelCommit();
     updateNodeData(id, { prompt: next });
   }, [cancelCommit, id, upstreamAudioSources, updateNodeData]);
+
+  /** 上游图片 / 视频断连或换序时，同样同步 `@图N` / `@视频N`（判据与音频一致）。 */
+  const previousImageSourcesRef = useRef(upstreamImages);
+  useEffect(() => {
+    const previous = previousImageSourcesRef.current;
+    previousImageSourcesRef.current = upstreamImages;
+    if (previous === upstreamImages || previous.length === 0) return;
+    if (!upstreamImages.every((source) => previous.includes(source))) return;
+    const next = remapImageReferenceTokens(promptDraftRef.current, previous, upstreamImages);
+    if (next === promptDraftRef.current) return;
+    promptDraftRef.current = next;
+    setPromptDraft(next);
+    cancelCommit();
+    updateNodeData(id, { prompt: next });
+  }, [cancelCommit, id, upstreamImages, updateNodeData]);
+
+  const previousVideoSourcesRef = useRef(upstreamVideos);
+  useEffect(() => {
+    const previous = previousVideoSourcesRef.current;
+    previousVideoSourcesRef.current = upstreamVideos;
+    if (previous === upstreamVideos || previous.length === 0) return;
+    if (!upstreamVideos.every((source) => previous.includes(source))) return;
+    const next = remapVideoReferenceTokens(promptDraftRef.current, previous, upstreamVideos);
+    if (next === promptDraftRef.current) return;
+    promptDraftRef.current = next;
+    setPromptDraft(next);
+    cancelCommit();
+    updateNodeData(id, { prompt: next });
+  }, [cancelCommit, id, upstreamVideos, updateNodeData]);
 
   /**
    * Suno 的「源 clip」候选 —— 只有带 clip id 的输入才能当续写/翻唱/分离/出片的源。
@@ -1078,6 +1324,29 @@ export const AudioGenNode = memo(function AudioGenNode({
         void showErrorDialog(message, t("common.error"));
         return;
       }
+      /**
+       * 即梦 Seed Audio 的参考素材（上游图片 / 视频 / 音频）与场景上限校验。
+       * 与 AI 图片节点一致：超限 / 互斥时明确报错，不静默截断，也不把平台必拒的请求发出去。
+       */
+      const jimengReferencePlan =
+        jimengProfile && !isPreview
+          ? planJimengAudioReferences({
+              modelName: selectedModel.displayName,
+              scenario: jimengScenarioValue,
+              limits: referenceLimits,
+              images: upstreamImages,
+              videos: upstreamVideos,
+              audios: upstreamAudioSources,
+              voiceSelected: Boolean(
+                typeof data.jimengVoiceId === "string" ? data.jimengVoiceId.trim() : "",
+              ),
+            })
+          : { images: [], videos: [], audios: [] };
+      if (jimengReferencePlan.error) {
+        setError(jimengReferencePlan.error);
+        void showErrorDialog(jimengReferencePlan.error, t("common.error"));
+        return;
+      }
       if (isIndexTts && !referenceAudio) {
         const message = "请先选择声线参考样音";
         setError(message);
@@ -1136,12 +1405,28 @@ export const AudioGenNode = memo(function AudioGenNode({
       }
 
       const generationStartedAt = Date.now();
+      const generationToken = crypto.randomUUID();
+      /**
+       * Seed Audio 1.5 带视频参考时，平台返回「原视频画面 + 新配音」的 mp4 成片，
+       * 输出节点要按视频节点创建（沿用参考视频画幅），不能先按音频节点建出来。
+       * 最终仍以后端按文件头修正后的产物扩展名为准，在结果回填时再兜底校正。
+       */
+      const expectsVideoOutput = Boolean(jimengProfile && jimengReferencePlan.videos.length > 0);
+      const outputAspectRatio = expectsVideoOutput
+        ? resolveAudioVideoOutputAspectRatio(inputNodes, jimengReferencePlan.videos)
+        : DEFAULT_ASPECT_RATIO;
+      const compactVideoSize = expectsVideoOutput
+        ? resolveMinEdgeFittedSize(outputAspectRatio, {
+            minWidth: EXPORT_RESULT_NODE_MIN_WIDTH,
+            minHeight: EXPORT_RESULT_NODE_MIN_HEIGHT,
+          })
+        : null;
       const outputId = addNode(CANVAS_NODE_TYPES.audio, findNodePosition(id, 380, 220), {
         displayName: isPreview
           ? `${t("node.audioGen.preview")} · ${voice}`
           : prompt || (indexTtsMode === "polyphone" ? "IndexTTS2.5 多音字语音克隆" : "IndexTTS2.5 情感参考克隆"),
-        mediaType: "audio",
-        aspectRatio: DEFAULT_ASPECT_RATIO,
+        mediaType: expectsVideoOutput ? "video" : "audio",
+        aspectRatio: outputAspectRatio,
         isGenerating: true,
         generationStartedAt,
         generationClientSessionId: CURRENT_RUNTIME_SESSION_ID,
@@ -1186,9 +1471,21 @@ export const AudioGenNode = memo(function AudioGenNode({
                 },
               }
             : {}),
+          ...(jimengProfile
+            ? {
+                extraParams: {
+                  jimeng_generation_token: generationToken,
+                  ...(jimengProfile.scenarios?.length ? { jimeng_scenario: jimengScenarioValue } : {}),
+                },
+              }
+            : {}),
         },
       });
-      updateNodeSize(outputId, AUDIO_NODE_DEFAULT_WIDTH, AUDIO_NODE_DEFAULT_HEIGHT);
+      updateNodeSize(
+        outputId,
+        compactVideoSize ? compactVideoSize.width : AUDIO_NODE_DEFAULT_WIDTH,
+        compactVideoSize ? compactVideoSize.height : AUDIO_NODE_DEFAULT_HEIGHT,
+      );
       addEdge(id, outputId);
       setIsGenerating(true);
       if (isMmxStudio) setActiveCard("speech");
@@ -1274,25 +1571,50 @@ export const AudioGenNode = memo(function AudioGenNode({
               ? {
                   // 场景不进 GenerateAudioPayload 的类型：它是即梦独有的 CLI flag，
                   // 塞进公共字段会让每个平台都被迫认识一个自己用不上的参数。
+                  jimeng_generation_token: generationToken,
                   ...(jimengProfile.scenarios?.length ? { jimeng_scenario: jimengScenarioValue } : {}),
                 }
               : undefined,
-        });
-        recordGenerationOutcome({
-          nodeId: outputId,
-          kind: "audio",
-          providerId: selectedModel.providerId,
-          modelId: selectedModel.id,
-          size: audioKind,
-          duration: audioKind === "sound-effects" ? durationSeconds : 0,
-          status: "succeeded",
-          durationMs: Date.now() - generationStartedAt,
+          // 上游素材（图片 / 视频 / 音频）→ 即梦 Seed Audio 的 --ref 参考；
+          // 非即梦模型没有这几类字段，留在通道外，不污染其它平台请求。
+          ...(jimengProfile && !isPreview
+            ? {
+                referenceImages: jimengReferencePlan.images,
+                referenceVideos: jimengReferencePlan.videos,
+                referenceAudios: jimengReferencePlan.audios,
+              }
+            : {}),
         });
         const audioUrl = audioUrls[0];
         if (!audioUrl) {
           throw new Error("音频生成失败: 平台没有返回任何结果文件");
         }
+        /**
+         * 以后端按文件头修正后的真实扩展名为准：带视频参考时平台可能直接返回 mp4，
+         * 此时输出节点改成视频节点（保留原画面+新配音），纯音频仍维持音频节点。
+         */
+        const resultIsVideo = isVideoMediaOutputPath(audioUrl);
+        const resultAspectRatio = resultIsVideo ? outputAspectRatio : DEFAULT_ASPECT_RATIO;
+        const resultSize = resultIsVideo
+          ? resolveMinEdgeFittedSize(resultAspectRatio, {
+              minWidth: EXPORT_RESULT_NODE_MIN_WIDTH,
+              minHeight: EXPORT_RESULT_NODE_MIN_HEIGHT,
+            })
+          : { width: AUDIO_NODE_DEFAULT_WIDTH, height: AUDIO_NODE_DEFAULT_HEIGHT };
+        updateNodeSize(outputId, resultSize.width, resultSize.height);
+        recordGenerationOutcome({
+          nodeId: outputId,
+          kind: resultIsVideo ? "video" : "audio",
+          providerId: selectedModel.providerId,
+          modelId: selectedModel.id,
+          size: resultIsVideo ? undefined : audioKind,
+          duration: resultIsVideo ? 0 : audioKind === "sound-effects" ? durationSeconds : 0,
+          status: "succeeded",
+          durationMs: Date.now() - generationStartedAt,
+        });
         updateNodeData(outputId, {
+          mediaType: resultIsVideo ? "video" : "audio",
+          aspectRatio: resultAspectRatio,
           sourcePath: audioUrl,
           generationResultProtected: true,
           isGenerating: false,
@@ -1322,6 +1644,14 @@ export const AudioGenNode = memo(function AudioGenNode({
           const originY = anchor?.position.y ?? 0;
           const stackStep = AUDIO_NODE_DEFAULT_HEIGHT + 28;
           audioUrls.slice(1).forEach((url, index) => {
+            const extraIsVideo = isVideoMediaOutputPath(url);
+            const extraAspectRatio = extraIsVideo ? resultAspectRatio : DEFAULT_ASPECT_RATIO;
+            const extraSize = extraIsVideo
+              ? resolveMinEdgeFittedSize(extraAspectRatio, {
+                  minWidth: EXPORT_RESULT_NODE_MIN_WIDTH,
+                  minHeight: EXPORT_RESULT_NODE_MIN_HEIGHT,
+                })
+              : { width: AUDIO_NODE_DEFAULT_WIDTH, height: AUDIO_NODE_DEFAULT_HEIGHT };
             const extraId = addNode(
               CANVAS_NODE_TYPES.audio,
               { x: originX, y: originY + stackStep * (index + 1) },
@@ -1329,8 +1659,8 @@ export const AudioGenNode = memo(function AudioGenNode({
                 displayName: isSunoMusic
                   ? `${prompt ? prompt.slice(0, 12) : t("node.audioGen.suno.studioPrefix")} · 第${index + 2}首`
                   : t("node.audioGen.suno.studioPrefix"),
-                mediaType: "audio",
-                aspectRatio: DEFAULT_ASPECT_RATIO,
+                mediaType: extraIsVideo ? "video" : "audio",
+                aspectRatio: extraAspectRatio,
                 sourcePath: url,
                 generationResultProtected: true,
                 ...(isSunoMusic
@@ -1338,14 +1668,14 @@ export const AudioGenNode = memo(function AudioGenNode({
                   : {}),
               },
             );
-            updateNodeSize(extraId, AUDIO_NODE_DEFAULT_WIDTH, AUDIO_NODE_DEFAULT_HEIGHT);
+            updateNodeSize(extraId, extraSize.width, extraSize.height);
             addEdge(id, extraId);
           });
         }
         // 没有官方试听的音色(legacy 44 条)第一次被用来合成成功后, 把这份结果收编为
         // 它的本地试听 —— 下次在下拉里就能直接点着听, 不用再花一次合成的钱。
         // 有官方样本的不收(官方的更好), 非官方系统音色/非 MiniMax 页不归这条管。
-        if (audioKind === "speech" && voice) {
+        if (audioKind === "speech" && voice && !resultIsVideo) {
           const systemVoice = isMmxStudio ? findMmxSystemVoice(voice) : undefined;
           if (shouldCaptureMmxVoicePreview(systemVoice)) {
             saveSystemVoicePreview(voice, audioUrl);
@@ -1361,11 +1691,11 @@ export const AudioGenNode = memo(function AudioGenNode({
         setError(resolved.message);
         recordGenerationOutcome({
           nodeId: outputId,
-          kind: "audio",
+          kind: expectsVideoOutput ? "video" : "audio",
           providerId: selectedModel.providerId,
           modelId: selectedModel.id,
-          size: audioKind,
-          duration: audioKind === "sound-effects" ? durationSeconds : 0,
+          size: expectsVideoOutput ? undefined : audioKind,
+          duration: expectsVideoOutput ? 0 : audioKind === "sound-effects" ? durationSeconds : 0,
           status: "failed",
           errorMessage: resolved.message,
           durationMs: Date.now() - generationStartedAt,
@@ -1474,6 +1804,7 @@ export const AudioGenNode = memo(function AudioGenNode({
       musicLengthMs,
       nodeType,
       referenceAudio,
+      referenceLimits,
       resolveProviderContext,
       saveSystemVoicePreview,
       selectedModel,
@@ -1481,6 +1812,9 @@ export const AudioGenNode = memo(function AudioGenNode({
       t,
       updateNodeData,
       updateNodeSize,
+      upstreamAudioSources,
+      upstreamImages,
+      upstreamVideos,
       voice,
       voiceProfileId,
     ],
@@ -1969,13 +2303,28 @@ export const AudioGenNode = memo(function AudioGenNode({
               style={{ scrollbarGutter: "stable" }}
             >
               <div className="min-h-full whitespace-pre-wrap break-words p-2">
-                {renderPromptWithAudioChips(
+                {renderPromptWithReferenceChips(
                   promptDraft,
-                  upstreamAudioSources.length,
-                  upstreamAudioSources,
+                  referenceCounts,
+                  {
+                    image: upstreamImages,
+                    audio: upstreamAudioSources,
+                    video: upstreamVideos,
+                  },
                   resolveAudioLabel,
-                  (source, label) => setInputAudioPreview({ url: source, title: label }),
-                  t("node.audioGen.previewAsset", "点击试听"),
+                  {
+                    onImageClick: (source) => {
+                      const displayUrl = resolveImageDisplayUrl(source);
+                      if (displayUrl) openImageViewer(displayUrl, upstreamImageViewerList);
+                    },
+                    onAudioClick: (source, label) => setInputAudioPreview({ url: source, title: label }),
+                    onVideoClick: (source, label) => setInputVideoPreview({ url: source, title: label }),
+                  },
+                  {
+                    image: "点击查看大图",
+                    audio: t("node.audioGen.previewAsset", "点击试听"),
+                    video: "点击播放",
+                  },
                 )}
               </div>
             </div>
@@ -2008,15 +2357,22 @@ export const AudioGenNode = memo(function AudioGenNode({
                   key: `${item.kind}-${item.source}-${index}`,
                   kind: item.kind,
                   label: item.label,
-                  thumbUrl: null,
+                  thumbUrl: item.kind === "image" ? item.displayUrl : null,
+                  viewerSourceUrl: item.kind === "image" ? item.displayUrl : null,
+                  viewerImageList: item.kind === "image" ? upstreamImageViewerList : undefined,
                 }))}
                 activeIndex={pickerActiveIndex}
-                onSelect={(index) => insertAudioReference(index)}
+                onSelect={(index) => insertReference(index)}
                 onHover={setPickerActiveIndex}
                 previewAudioTitle={t("node.audioGen.previewAsset", "点击试听")}
                 onPreviewAudio={(index) => {
                   const item = referencePickerItems[index];
-                  if (item) setInputAudioPreview({ url: item.source, title: item.label });
+                  if (item?.kind === "audio") setInputAudioPreview({ url: item.source, title: item.label });
+                }}
+                previewVideoTitle="点击播放"
+                onPreviewVideo={(index) => {
+                  const item = referencePickerItems[index];
+                  if (item?.kind === "video") setInputVideoPreview({ url: item.source, title: item.label });
                 }}
               />
             )}
@@ -2042,92 +2398,153 @@ export const AudioGenNode = memo(function AudioGenNode({
         </div>
       )}
 
-      {/* 上游输入素材: 与 AI 视频节点同构 —— 连上就有一格图标, 点开能听, 一眼确认
-          「到底收到了什么」。以前这里什么都没有, 用户只能靠猜。 */}
-      {upstreamAudioTiles.length > 0 && (
+      {/* 上游输入素材: 与 AI 视频节点同构 —— 连上就有一格缩略图/图标, 点开能看/听, 一眼确认
+          「到底收到了什么」。以前这里只有音频, 连了视频/图片完全看不见。 */}
+      {inputStripTiles.length > 0 && (
         <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5">
-          {upstreamAudioTiles.map((tile) => {
-            // 两条互斥的源：吃 clip 的操作（续写/翻唱/分离/拼接/出片）要 clipId；
-            // 「上传翻唱」吃任意音频，用它自己的画布地址（提交前换公网直链）。
-            const sunoOperation = isSunoMusic ? normalizeSunoOperation(effectiveSunoOperation) : null;
-            const clipField = sunoOperation ? sunoClipNodeField(sunoOperation) : null;
-            const audioUrlField = sunoOperation ? sunoAudioUrlNodeField(sunoOperation) : null;
-            const sourceField = clipField ?? audioUrlField;
-            const sourceValue = clipField ? tile.clipId : tile.source;
-            const usableAsSource = Boolean(sourceField && sourceValue);
-            const activeValue =
-              sourceField && typeof data[sourceField as keyof AudioGenNodeData] === "string"
-                ? (data[sourceField as keyof AudioGenNodeData] as string)
+          {inputStripTiles.map((tile) => {
+            if (tile.kind === "audio") {
+              const audioTile = tile.audioTile;
+              // 两条互斥的源：吃 clip 的操作（续写/翻唱/分离/拼接/出片）要 clipId；
+              // 「上传翻唱」吃任意音频，用它自己的画布地址（提交前换公网直链）。
+              const sunoOperation = isSunoMusic ? normalizeSunoOperation(effectiveSunoOperation) : null;
+              const clipField = sunoOperation ? sunoClipNodeField(sunoOperation) : null;
+              const audioUrlField = sunoOperation ? sunoAudioUrlNodeField(sunoOperation) : null;
+              const sourceField = clipField ?? audioUrlField;
+              const sourceValue = clipField ? audioTile.clipId : tile.source;
+              const usableAsSource = Boolean(sourceField && sourceValue);
+              const activeValue =
+                sourceField && typeof data[sourceField as keyof AudioGenNodeData] === "string"
+                  ? (data[sourceField as keyof AudioGenNodeData] as string)
+                  : "";
+              const sourceActive = usableAsSource && activeValue === sourceValue;
+              // 只有「这个操作吃 clip、而这条素材没有 clip id」才需要虚线 + 解释。
+              const clipMissing = Boolean(isSunoMusic && clipField && !audioTile.clipId);
+              const unavailableHint = clipMissing
+                ? t(
+                    "node.audioGen.suno.sourceUnavailable",
+                    "当前操作只接受 Suno 生成的 clip 作源；想用普通音频请把操作切到「上传翻唱」",
+                  )
                 : "";
-            const sourceActive = usableAsSource && activeValue === sourceValue;
-            // 只有「这个操作吃 clip、而这条素材没有 clip id」才需要虚线 + 解释。
-            const clipMissing = Boolean(isSunoMusic && clipField && !tile.clipId);
-            const unavailableHint = clipMissing
-              ? t(
-                  "node.audioGen.suno.sourceUnavailable",
-                  "当前操作只接受 Suno 生成的 clip 作源；想用普通音频请把操作切到「上传翻唱」",
-                )
-              : "";
+              const ignoredHint = tile.used ? "" : " · 当前模型不使用这项参考";
+              return (
+                <div
+                  key={tile.key}
+                  role="button"
+                  tabIndex={0}
+                  className={`nodrag group/ref relative h-9 w-9 shrink-0 cursor-pointer overflow-hidden rounded border transition-colors hover:border-accent ${
+                    usableAsSource
+                      ? sourceActive
+                        ? "border-accent bg-black/40"
+                        : "border-border-dark bg-black/40"
+                      : clipMissing || !tile.used
+                        ? "border-dashed border-border-dark/70 bg-black/25"
+                        : "border-border-dark bg-black/40"
+                  }`}
+                  title={`${tile.label} · ${t(
+                    "node.audioGen.previewAsset",
+                    "点击试听",
+                  )}${clipMissing ? ` · ${unavailableHint}` : ignoredHint}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setInputAudioPreview({ url: tile.source, title: tile.label });
+                  }}
+                  onMouseDown={(event) => event.stopPropagation()}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter" && event.key !== " ") return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setInputAudioPreview({ url: tile.source, title: tile.label });
+                  }}
+                >
+                  <span className="flex h-full w-full items-center justify-center text-accent">
+                    <AudioLines className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                  {/* hover 盖一枚播放键：36px 的格子里只有一条波形，看不出「点一下能听」。
+                      pointer-events-none —— 点击仍然落在格子本身，一处入口。 */}
+                  <span className="pointer-events-none absolute inset-0 hidden items-center justify-center bg-black/45 group-hover/ref:flex">
+                    <Play className="h-3.5 w-3.5 fill-white text-white" aria-hidden="true" />
+                  </span>
+                  <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/65 px-0.5 text-center text-[9px] leading-[11px] text-white">
+                    {tile.label}
+                  </span>
+                  {/* 能当 Suno 源的那几条给个角标: 点它直接把这个 clip 设为当前操作的源,
+                      不用再去下面的下拉里对名字。 */}
+                  {usableAsSource && sourceField && (
+                    <button
+                      type="button"
+                      className={`absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-bl ${
+                        sourceActive ? "bg-accent text-white" : "bg-black/70 text-white/80 hover:bg-accent hover:text-white"
+                      }`}
+                      title={t("node.audioGen.suno.useAsSource", "把这条设为当前操作的源")}
+                      aria-label={t("node.audioGen.suno.useAsSource", "把这条设为当前操作的源")}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        updateNodeData(id, { [sourceField]: sourceValue } as Partial<AudioGenNodeData>);
+                      }}
+                      onMouseDown={(event) => event.stopPropagation()}
+                    >
+                      <Music2 className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              );
+            }
+
+            const isImage = tile.kind === "image";
+            const previewHint = isImage ? "点击查看大图" : "点击播放";
+            const ignoredHint = tile.used ? "" : " · 当前模型不使用这项参考";
+            const openPreview = () => {
+              if (isImage) {
+                const viewerUrl = tile.displayUrl ?? resolveImageDisplayUrl(tile.source);
+                if (viewerUrl) openImageViewer(viewerUrl, upstreamImageViewerList);
+                return;
+              }
+              setInputVideoPreview({ url: tile.source, title: tile.label });
+            };
             return (
               <div
-                key={tile.source}
+                key={tile.key}
                 role="button"
                 tabIndex={0}
                 className={`nodrag group/ref relative h-9 w-9 shrink-0 cursor-pointer overflow-hidden rounded border transition-colors hover:border-accent ${
-                  usableAsSource
-                    ? sourceActive
-                      ? "border-accent bg-black/40"
-                      : "border-border-dark bg-black/40"
-                    : clipMissing
-                      ? "border-dashed border-border-dark/70 bg-black/25"
-                      : "border-border-dark bg-black/40"
+                  tile.used
+                    ? "border-border-dark bg-black/40"
+                    : "border-dashed border-border-dark/70 bg-black/25 opacity-70"
                 }`}
-                title={`${tile.label} · ${t(
-                  "node.audioGen.previewAsset",
-                  "点击试听",
-                )}${clipMissing ? ` · ${unavailableHint}` : ""}`}
+                title={`${tile.label} · ${previewHint}${ignoredHint}`}
+                data-reference-tile={tile.kind}
                 onClick={(event) => {
                   event.stopPropagation();
-                  setInputAudioPreview({ url: tile.source, title: tile.label });
+                  openPreview();
                 }}
                 onMouseDown={(event) => event.stopPropagation()}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" && event.key !== " ") return;
                   event.preventDefault();
                   event.stopPropagation();
-                  setInputAudioPreview({ url: tile.source, title: tile.label });
+                  openPreview();
                 }}
               >
-                <span className="flex h-full w-full items-center justify-center text-accent">
-                  <AudioLines className="h-4 w-4" aria-hidden="true" />
-                </span>
-                {/* hover 盖一枚播放键：36px 的格子里只有一条波形，看不出「点一下能听」。
-                    pointer-events-none —— 点击仍然落在格子本身，一处入口。 */}
-                <span className="pointer-events-none absolute inset-0 hidden items-center justify-center bg-black/45 group-hover/ref:flex">
-                  <Play className="h-3.5 w-3.5 fill-white text-white" aria-hidden="true" />
-                </span>
+                {isImage && tile.displayUrl ? (
+                  <CanvasNodeImage
+                    src={tile.displayUrl}
+                    alt={tile.label}
+                    disableViewer
+                    draggable={false}
+                    className="pointer-events-none h-full w-full object-cover"
+                  />
+                ) : (
+                  <span className="pointer-events-none relative flex h-full w-full items-center justify-center bg-accent/10 text-accent">
+                    <Clapperboard className="h-4 w-4" aria-hidden="true" />
+                    <span className="absolute inset-0 hidden items-center justify-center bg-black/45 group-hover/ref:flex">
+                      <Play className="h-3.5 w-3.5 fill-white text-white" aria-hidden="true" />
+                    </span>
+                  </span>
+                )}
                 <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/65 px-0.5 text-center text-[9px] leading-[11px] text-white">
                   {tile.label}
                 </span>
-                {/* 能当 Suno 源的那几条给个角标: 点它直接把这个 clip 设为当前操作的源,
-                    不用再去下面的下拉里对名字。 */}
-                {usableAsSource && sourceField && (
-                  <button
-                    type="button"
-                    className={`absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-bl ${
-                      sourceActive ? "bg-accent text-white" : "bg-black/70 text-white/80 hover:bg-accent hover:text-white"
-                    }`}
-                    title={t("node.audioGen.suno.useAsSource", "把这条设为当前操作的源")}
-                    aria-label={t("node.audioGen.suno.useAsSource", "把这条设为当前操作的源")}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      updateNodeData(id, { [sourceField]: sourceValue } as Partial<AudioGenNodeData>);
-                    }}
-                    onMouseDown={(event) => event.stopPropagation()}
-                  >
-                    <Music2 className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                )}
               </div>
             );
           })}
@@ -2507,6 +2924,17 @@ export const AudioGenNode = memo(function AudioGenNode({
         title={inputAudioPreview?.title}
         onClose={() => setInputAudioPreview(null)}
       />
+      {/* 视频查看器同 VideoViewerModal：节点在 React Flow transform 容器里，必须 portal 到 body。 */}
+      {inputVideoPreview !== null &&
+        createPortal(
+          <VideoViewerModal
+            open
+            videoUrl={inputVideoPreview.url}
+            title={inputVideoPreview.title}
+            onClose={() => setInputVideoPreview(null)}
+          />,
+          document.body,
+        )}
     </div>
   );
 });

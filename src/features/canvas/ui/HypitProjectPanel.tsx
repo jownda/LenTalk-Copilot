@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { UiButton, UiInput, UiSelect, UiTextArea } from "@/components/ui/primitives";
-import { useSettingsStore } from "@/stores/settingsStore";
+import { useChatProviders } from '@/features/canvas/application/chatProviders';
 import { useCanvasStore } from "@/stores/canvasStore";
 import type { HypitStudioNodeData } from "../domain/canvasNodes";
 import {
@@ -20,7 +20,7 @@ type SourceFile = "main.svml" | "style.svs" | "main.svrun";
 
 export function HypitProjectPanel({ id, data }: { id: string; data: HypitStudioNodeData }) {
   const { t } = useTranslation();
-  const apis = useSettingsStore((s) => s.customApis);
+  const apis = useChatProviders();
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");

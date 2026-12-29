@@ -8,7 +8,7 @@ import {
   RUNNINGHUB_QUERY_PATH,
 } from '@/commands/runningHubProtocol';
 
-export type VideoProfileId = 'openai-video' | 'seedance-v2' | 'sub2api-video' | 'dramaya-video' | 'likeai-video' | 'zzdh-v8-video' | 'binghuo-video' | 'wgspai-video' | 'zhiniao-video' | 'kuaizi-video' | 'zhenjian-task-api' | 'runninghub-model' | 'jimeng-cli' | 'jimeng-canvas' | 'wan-cli';
+export type VideoProfileId = 'openai-video' | 'seedance-v2' | 'sub2api-video' | 'dramaya-video' | 'likeai-video' | 'zzdh-v8-video' | 'binghuo-video' | 'wgspai-video' | 'zhiniao-video' | 'kuaizi-video' | 'zhenjian-task-api' | 'runninghub-model' | 'jimeng-cli' | 'jimeng-canvas' | 'jimeng-novel' | 'wan-cli';
 export type VideoProfileStatus = 'verified' | 'pending-adaptation';
 export type VideoReferenceTarget = 'data-url' | 'public-url' | 'platform-file';
 
@@ -82,6 +82,22 @@ const JIMENG_CLI_VIDEO_PROFILE: VideoModelProfile = {
   referenceImageTarget: 'platform-file',
   supportsReferenceImages: true,
   supportsFirstLast: true,
+  supportsReferenceAudio: true,
+};
+
+/**
+ * 即梦短剧 CLI（`jimeng-novel`）专用。
+ *
+ * `generate-video --no-canvas` 支持 `--image/--video/--audio` 参考，但当前命令没有
+ * 独立的首尾帧参数（参考图统一走 `--image`），所以 `supportsFirstLast` 先标 false。
+ */
+const JIMENG_NOVEL_CLI_VIDEO_PROFILE: VideoModelProfile = {
+  id: 'jimeng-novel',
+  status: 'verified',
+  protocolLabel: '即梦短剧 CLI / 本地命令',
+  referenceImageTarget: 'platform-file',
+  supportsReferenceImages: true,
+  supportsFirstLast: false,
   supportsReferenceAudio: true,
 };
 
@@ -365,6 +381,7 @@ export function resolveVideoModelProfile(modelId: string, providerBaseUrl?: stri
   if (provider === 'jimeng-cli') return JIMENG_CLI_VIDEO_PROFILE;
   // 即梦画布 CLI(`dreamina-canvas`)是另一个工具, 与 `dreamina` 的模型/命令都不通用。
   if (provider === 'jimeng-canvas') return JIMENG_CANVAS_CLI_VIDEO_PROFILE;
+  if (provider === 'jimeng-novel') return JIMENG_NOVEL_CLI_VIDEO_PROFILE;
   // RunningHub 必须排在下面的 seedance 正则之前: 它的端点 ID 里就带 seedance
   // (`seedance-v1.5-pro/text-to-video`), 认成通用 Seedance 平台会挑错协议页签。
   if (isRunningHubVideoProvider(provider, providerBaseUrl)) return RUNNINGHUB_VIDEO_PROFILE;
@@ -404,6 +421,7 @@ export function getVideoModelProfile(profileId?: string): VideoModelProfile {
     'runninghub-model': RUNNINGHUB_VIDEO_PROFILE,
     'jimeng-cli': JIMENG_CLI_VIDEO_PROFILE,
     'jimeng-canvas': JIMENG_CANVAS_CLI_VIDEO_PROFILE,
+    'jimeng-novel': JIMENG_NOVEL_CLI_VIDEO_PROFILE,
   };
   return profiles[profileId as VideoProfileId] ?? OPENAI_VIDEO_PROFILE;
 }

@@ -35,6 +35,12 @@ describe('guessEpisodeFromVideoName', () => {
     expect(guessEpisodeFromVideoName('9月23日 (1)(2).mp4')).toBe(9);
   });
 
+  it('日期时间戳文件名不再被误认成集号', () => {
+    expect(guessEpisodeFromVideoName('2026-12-12-17-36-38.mp4')).toBe(1);
+    expect(guessEpisodeFromVideoName('2026.10.17.mp4')).toBe(1);
+    expect(describeEpisodeGuess('2026-12-12-17-36-38.mp4')).toEqual({ episode: 1, recognized: false });
+  });
+
   it('describeEpisodeGuess 标出是否真的识别到了', () => {
     expect(describeEpisodeGuess('第16集.mp4')).toEqual({ episode: 16, recognized: true });
     expect(describeEpisodeGuess('node-16e678df-df36-4ed2-9142-3d9c23737f88.mp4')).toEqual({

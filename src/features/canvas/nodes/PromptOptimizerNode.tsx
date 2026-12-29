@@ -32,7 +32,9 @@ import {
   type PickerAnchor,
 } from '@/features/canvas/ui/nodeReferencePickerLayout';
 import { useCanvasStore } from '@/stores/canvasStore';
-import { useSettingsStore } from '@/stores/settingsStore';
+import { useChatProviders } from '../application/chatProviders';
+import { showErrorDialog } from '../application/errorDialog';
+import { CODEX_PROVIDER } from '../models/codex';
 import { chatCompletion, type ChatCompletionContentPart } from '@/commands/ai';
 
 type PromptOptimizerNodeProps = NodeProps & {
@@ -316,7 +318,7 @@ export const PromptOptimizerNode = memo(({
   const resolvedWidth = Math.max(MIN_WIDTH, Math.round(width ?? DEFAULT_WIDTH));
   const resolvedHeight = Math.max(MIN_HEIGHT, Math.round(height ?? DEFAULT_HEIGHT));
   const enhanceMode = data.enhanceMode;
-  const customApis = useSettingsStore((state) => state.customApis);
+  const customApis = useChatProviders();
   const outputLang: 'zh' | 'en' = data.outputLang ?? 'zh';
 
   useEffect(() => {
@@ -416,8 +418,8 @@ export const PromptOptimizerNode = memo(({
     chatModelOptions.find(
       (option) => option.providerId === data.chatProviderId && option.model === data.chatModel,
     ) ??
-    chatModelOptions[0] ??
-    null;
+    (data.chatProviderId === CODEX_PROVIDER.id ? null : chatModelOptions[0] ?? null);
+  const codexUnavailable = data.chatProviderId === CODEX_PROVIDER.id && !selectedChatModel;
 
   const selectNode = () => setSelectedNode(id);
   const emitResultNode = (content: string) => {
@@ -477,6 +479,10 @@ export const PromptOptimizerNode = memo(({
       ? customApis.find((api) => api.id === chatModel.providerId)
       : undefined;
     if (!chatModel || !provider) {
+      if (codexUnavailable) {
+        void showErrorDialog(t('settings.codex.errors.disabled'), t('common.error'));
+        return;
+      }
       emitResultNode(local.prompt);
       updateNodeData(id, {
         optimizedPrompt: '',
@@ -543,6 +549,10 @@ export const PromptOptimizerNode = memo(({
         notes: [],
       });
     } catch (error) {
+      if (provider.id === CODEX_PROVIDER.id) {
+        void showErrorDialog(error instanceof Error ? error.message : String(error), t('common.error'));
+        return;
+      }
       emitResultNode(local.prompt);
       updateNodeData(id, {
         optimizedPrompt: '',
@@ -586,6 +596,10 @@ export const PromptOptimizerNode = memo(({
       ? customApis.find((api) => api.id === chatModel.providerId)
       : undefined;
     if (!chatModel || !provider) {
+      if (codexUnavailable) {
+        void showErrorDialog(t('settings.codex.errors.disabled'), t('common.error'));
+        return;
+      }
       emitResultNode(local.prompt);
       updateNodeData(id, {
         optimizedPrompt: '',
@@ -642,6 +656,10 @@ export const PromptOptimizerNode = memo(({
         notes: [],
       });
     } catch (error) {
+      if (provider.id === CODEX_PROVIDER.id) {
+        void showErrorDialog(error instanceof Error ? error.message : String(error), t('common.error'));
+        return;
+      }
       emitResultNode(local.prompt);
       updateNodeData(id, {
         optimizedPrompt: '',
@@ -907,6 +925,7 @@ export const PromptOptimizerNode = memo(({
             onChange={(event) => handleChatModelChange(event.target.value)}
             className="nodrag nowheel h-8 min-w-0 flex-1 rounded-md border border-white/10 bg-black/20 px-2 text-sm text-text-dark outline-none focus:border-accent/60"
           >
+            {codexUnavailable && <option disabled value="">{t('settings.codex.errors.disabled')}</option>}
             {chatModelOptions.length > 0 ? (
               chatModelOptions.map((option) => (
                 <option key={`${option.providerId}\u0000${option.model}`} value={`${option.providerId}\u0000${option.model}`}>
@@ -914,7 +933,7 @@ export const PromptOptimizerNode = memo(({
                 </option>
               ))
             ) : (
-              <option value="">{t('node.promptOptimizer.chatModelEmpty')}</option>
+              !codexUnavailable && <option value="">{t('node.promptOptimizer.chatModelEmpty')}</option>
             )}
           </select>
 

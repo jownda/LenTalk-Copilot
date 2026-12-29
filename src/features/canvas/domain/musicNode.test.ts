@@ -24,6 +24,13 @@ describe('AI 音乐节点', () => {
     expect(order[studioIndex + 3]).toBe(CANVAS_NODE_TYPES.musicGen);
   });
 
+  it('菜单里不显示已隐藏的 Hypit 视频工作室入口', () => {
+    const menuTypes = getMenuNodeDefinitions().map((definition) => definition.type);
+    expect(menuTypes).not.toContain(CANVAS_NODE_TYPES.hypitStudio);
+    // 定义本身保留，旧工程里的 Hypit 节点仍可正常渲染。
+    expect(canvasNodeDefinitions[CANVAS_NODE_TYPES.hypitStudio]).toBeDefined();
+  });
+
   it('默认数据就是一个音乐节点, 而不是语音节点', () => {
     const data = canvasNodeDefinitions[CANVAS_NODE_TYPES.musicGen].createDefaultData();
 

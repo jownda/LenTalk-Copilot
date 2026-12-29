@@ -157,12 +157,36 @@ export interface JimengCanvasImageRequest {
   projectId?: string;
 }
 
-/** 用即梦画布 CLI 生成图片，返回本地文件路径（走 `node create image --run --wait`）。 */
+/** 用即梦画布 CLI 生成图片，返回 JSON 字符串：本地文件路径数组（多图模型一档多张）。 */
 export async function generateJimengCanvasImage(
   request: JimengCanvasImageRequest
 ): Promise<string> {
   requireDesktop();
   return await invoke<string>("generate_jimeng_canvas_image", { request });
+}
+
+/**
+ * 解析画布 CLI 图片结果。
+ *
+ * 后端统一返回 JSON 路径数组；兼容历史/异常情况下的单个路径字符串。
+ * MJ 8.2 一档 4 张必须原样保留 4 个路径，后续 Canvas 才能拆成 4 个结果节点。
+ */
+export function parseJimengCanvasImageResult(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        const sources = parsed.filter(
+          (value): value is string => typeof value === "string" && value.trim().length > 0
+        );
+        if (sources.length > 0) return sources;
+      }
+    } catch {
+      // 非法 JSON 按旧版单个路径兜底。
+    }
+  }
+  return trimmed ? [trimmed] : [];
 }
 
 /** 账号下一张协作画布的定位摘要（`canvas ls` 的 items 一一对应）。 */
@@ -208,6 +232,10 @@ export interface JimengCanvasAudioRequest {
   /** music 模式的时长（秒，最小 30） */
   duration?: number;
   referenceAudio?: string[];
+  /** 参考图片（Seed Audio 全能配音支持 1 张，随上游图片节点传入）。 */
+  referenceImages?: string[];
+  /** 参考视频（Seed Audio 1.5 全能配音支持 1 段，随上游视频节点传入）。 */
+  referenceVideos?: string[];
   /**
    * 模型场景：`text-reading`（朗读）或 `omni-dubbing`（全能配音）。
    * Seed Audio 系模型的 flag 表里 `--scenario` 是 **required**；其余模型没有这一项，
@@ -269,6 +297,8 @@ export interface JimengCanvasUpdateStatus {
   installedBuild: string | null;
   /** 有更新可装（首次检查恒为 false —— 只落基线不下载） */
   updateAvailable: boolean;
+  /** 配套 Skill（~/.agents/skills/dreamina-canvas-cli）也需要更新 */
+  skillUpdateAvailable?: boolean;
   /** 直接展示给人的一句话结论 */
   message: string;
 }

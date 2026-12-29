@@ -1359,7 +1359,7 @@ export default function App({
                 <span className="eyebrow">{t.promptEditor}</span>
                 <span className="provider-pill">
                   <span />{" "}
-                  {aiSettings.provider !== "none" && aiSettings.apiKey && aiSettings.model
+                  {aiSettings.provider !== "none" && isRemoteConfigured(aiSettings)
                     ? `${t.aiProviderRemote} · ${aiSettings.model}`
                     : t.localCompiler}
                 </span>

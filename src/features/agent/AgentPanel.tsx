@@ -26,7 +26,7 @@ import {
 } from "@/features/cinematicStudio/app/providers/aiSettings";
 import { openSettingsDialog } from "@/features/settings/settingsEvents";
 import { useProjectStore } from "@/stores/projectStore";
-import { useSettingsStore } from "@/stores/settingsStore";
+import { useChatProviders } from '@/features/canvas/application/chatProviders';
 
 import { selectSessionsForProject, useAgentStore } from "./agentStore";
 import { extractNodeMediaUrl, extractToolResultNodeIds, getCanvasAgentSnapshot } from "./canvasContext";
@@ -232,7 +232,7 @@ function SkillThumbnail({ skill }: { skill: AgentSkill }) {
 
 function AgentPanelImpl({ open, onClose }: AgentPanelProps) {
   const projectId = useProjectStore((state) => state.currentProjectId);
-  const customApis = useSettingsStore((state) => state.customApis);
+  const customApis = useChatProviders();
 
   const hydrated = useAgentStore((state) => state.hydrated);
   const sessions = useAgentStore((state) => state.sessions);

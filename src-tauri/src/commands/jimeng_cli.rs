@@ -596,7 +596,158 @@ fn materialize_data_urls(
 ///
 /// 以前这里只认本地路径，其余一律报「必须来自已连接的本地音频节点」——
 /// 用户明明连了节点，看到这句无从下手。现在统一落到临时目录再交给 CLI。
-fn materialize_audio_files(
+/// 把参考图片物化成**本地文件**（`resource upload --type=image` 只认本地路径）。
+///
+/// 上游图片节点可能是本地路径、`asset://` 展示地址、素材库的 `data:image/...`，
+/// 或者远端生成后的 https 地址 —— 和音频 / 视频参考一样统一落盘再上传。
+pub(crate) fn materialize_image_files(sources: &[String], directory: &Path) -> Result<Vec<PathBuf>, String> {
+    sources
+        .iter()
+        .filter(|source| !source.trim().is_empty())
+        .enumerate()
+        .map(|(index, source)| materialize_image_source(source, directory, index))
+        .collect()
+}
+
+fn materialize_image_source(
+    source: &str,
+    directory: &Path,
+    index: usize,
+) -> Result<PathBuf, String> {
+    let trimmed = source.trim();
+
+    // ① data URL：解码落盘
+    if trimmed.starts_with("data:") {
+        let (meta, encoded) = trimmed
+            .split_once(',')
+            .ok_or_else(|| "参考图片的 data URL 格式无效".to_string())?;
+        let mime = meta.trim_start_matches("data:").split(';').next().unwrap_or("");
+        if !mime.starts_with("image/") {
+            return Err(format!("参考图片不是图片数据（{mime}）"));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|error| format!("无法解码参考图片: {error}"))?;
+        let extension = image_extension(mime, "");
+        let path = directory.join(format!("image-{}.{extension}", index + 1));
+        fs::write(&path, bytes).map_err(|error| format!("无法写入参考图片: {error}"))?;
+        return Ok(path);
+    }
+
+    // ② asset:// / http://asset.localhost：前端展示地址，真实文件就在本机
+    if let Some(local) = local_path_from_asset_url(trimmed) {
+        if local.is_file() {
+            return normalize_image_extension(local, directory, index);
+        }
+    }
+
+    // ③ http(s)：下载到临时目录
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return download_image_to_file(trimmed, directory, index);
+    }
+
+    // ④ 本地路径
+    let path = source_path(trimmed);
+    if path.is_file() {
+        return normalize_image_extension(path, directory, index);
+    }
+    Err(format!(
+        "参考图片文件不存在：{}。请重新连接图片节点，或把它导入素材库后再试",
+        if trimmed.is_empty() { "(空)".to_string() } else { trimmed.to_string() }
+    ))
+}
+
+fn normalize_image_extension(
+    path: PathBuf,
+    directory: &Path,
+    index: usize,
+) -> Result<PathBuf, String> {
+    if let Some(actual) = crate::commands::image::sniff_media_extension(&read_file_head(&path, 12))
+    {
+        if !matches!(actual, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif") {
+            return Err(format!(
+                "参考图片实际不是图片文件（{}）：{}。请把真正的图片节点连到「引用素材」里",
+                actual,
+                path.display()
+            ));
+        }
+        let current = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if current == actual || (current == "jpeg" && actual == "jpg") {
+            return Ok(path);
+        }
+        let target = directory.join(format!("image-{}.{actual}", index + 1));
+        fs::copy(&path, &target)
+            .map_err(|error| format!("无法准备参考图片（扩展名与内容不一致）: {error}"))?;
+        return Ok(target);
+    }
+    Ok(path)
+}
+
+fn image_extension(content_type: &str, url: &str) -> String {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let from_mime = match mime.as_str() {
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/bmp" => Some("bmp"),
+        "image/avif" => Some("avif"),
+        "image/png" => Some("png"),
+        _ => None,
+    };
+    if let Some(value) = from_mime {
+        return value.to_string();
+    }
+    url.split('?')
+        .next()
+        .and_then(|path| path.rsplit('.').next())
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| matches!(value.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif"))
+        .unwrap_or_else(|| "png".to_string())
+}
+
+fn download_image_to_file(
+    url: &str,
+    directory: &Path,
+    index: usize,
+) -> Result<PathBuf, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|error| format!("无法创建下载客户端: {error}"))?;
+    let response = client
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .send()
+        .map_err(|error| format!("参考图片下载失败（网络）: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("参考图片下载失败（HTTP {}）: {url}", status.as_u16()));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = response
+        .bytes()
+        .map_err(|error| format!("读取参考图片响应失败: {error}"))?;
+    let extension = image_extension(&content_type, url);
+    let path = directory.join(format!("image-{}.{extension}", index + 1));
+    fs::write(&path, bytes).map_err(|error| format!("无法写入参考图片: {error}"))?;
+    Ok(path)
+}
+
+pub(crate) fn materialize_audio_files(
     sources: &[String],
     directory: &Path,
 ) -> Result<Vec<PathBuf>, String> {
@@ -2175,44 +2326,78 @@ pub(crate) fn spawn_cli_capture(
     timeout: Duration,
     extra_env: &[(String, String)],
 ) -> Result<(bool, String), String> {
-    spawn_cli_capture_inner(executable, arguments, timeout, extra_env, true)
+    spawn_cli_capture_with_lock(
+        executable,
+        arguments,
+        timeout,
+        extra_env,
+        CliProcessLock::Wait,
+        None,
+    )
 }
 
-/// 与 {@link spawn_cli_capture} 相同, 但**抢不到进程锁就立刻放弃**（不排队）。
+/// 指定工作目录的版本，供 `jimeng-novel init` 这类依赖当前目录 `.jimeng/config.json` 的命令使用。
+pub(crate) fn spawn_cli_capture_in_dir(
+    executable: &str,
+    arguments: &[String],
+    timeout: Duration,
+    extra_env: &[(String, String)],
+    current_dir: &Path,
+) -> Result<(bool, String), String> {
+    spawn_cli_capture_with_lock(
+        executable,
+        arguments,
+        timeout,
+        extra_env,
+        CliProcessLock::Skip,
+        Some(current_dir),
+    )
+}
+
+/// 只读探针专用：**不碰全局进程锁**。
 ///
-/// 给「模型目录 / 型号同步」这类后台任务用: 它们一次要跑好几个进程、每个十几秒,
-/// 而进程锁是全局的 —— 后台同步排上队, 用户这时候点的「生成」就得一起等。
-/// 抢不到锁说明用户正在生成, 后台任务让路, 下次再同步。
-pub(crate) fn try_spawn_cli_capture(
+/// 型号目录同步一次要并发起多个十几秒的进程；排队等锁会把它拖成几分钟，更糟的是
+/// 画布 CLI 走的是同一把全局锁 —— 它一占用，旧 CLI 同步里「抢不到锁就放弃」的探针
+/// 全部落空（以前旧 CLI 型号目录长期刷新失败、新模型一直不出现，直接原因就是这个）。
+/// 这些探针都停在参数校验阶段（不提交生成），和正在进行的生成没有竞争关系。
+pub(crate) fn probe_spawn_cli_capture(
     executable: &str,
     arguments: &[String],
     timeout: Duration,
     extra_env: &[(String, String)],
 ) -> Result<(bool, String), String> {
-    spawn_cli_capture_inner(executable, arguments, timeout, extra_env, false)
+    spawn_cli_capture_with_lock(
+        executable,
+        arguments,
+        timeout,
+        extra_env,
+        CliProcessLock::Skip,
+        None,
+    )
 }
 
-fn spawn_cli_capture_inner(
+#[derive(Clone, Copy)]
+enum CliProcessLock {
+    Wait,
+    Skip,
+}
+
+fn spawn_cli_capture_with_lock(
     executable: &str,
     arguments: &[String],
     timeout: Duration,
     extra_env: &[(String, String)],
-    wait_for_lock: bool,
+    lock_mode: CliProcessLock,
+    current_dir: Option<&Path>,
 ) -> Result<(bool, String), String> {
     let mutex = JIMENG_CLI_PROCESS_LOCK.get_or_init(|| Mutex::new(()));
-    let lock = if wait_for_lock {
-        mutex
-            .lock()
-            .map_err(|_| "即梦 CLI 调用锁异常，请重启应用后重试".to_string())?
-    } else {
-        mutex.try_lock().map_err(|error| match error {
-            std::sync::TryLockError::WouldBlock => {
-                "即梦 CLI 正在执行其它任务，稍后再同步模型".to_string()
-            }
-            std::sync::TryLockError::Poisoned(_) => {
-                "即梦 CLI 调用锁异常，请重启应用后重试".to_string()
-            }
-        })?
+    let lock = match lock_mode {
+        CliProcessLock::Wait => Some(
+            mutex
+                .lock()
+                .map_err(|_| "即梦 CLI 调用锁异常，请重启应用后重试".to_string())?,
+        ),
+        CliProcessLock::Skip => None,
     };
     let resolved = resolve_executable(executable)?;
     let mut command = build_cli_command(&resolved, extra_env);
@@ -2237,6 +2422,9 @@ fn spawn_cli_capture_inner(
         // 避免 CLI 因无控制台而尝试分配新的控制台窗口。
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    if let Some(dir) = current_dir {
+        command.current_dir(dir);
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2248,29 +2436,54 @@ fn spawn_cli_capture_inner(
             )
         })?;
     let started_at = Instant::now();
-    let output = loop {
+    // 必须并发把 stdout / stderr 读空：CLI 1.6.0 的模型目录单个就有 60~70KB，超过 Windows
+    // 匿名管道缓冲区。以前只 `try_wait` 不读管道，子进程写满管道就卡死，直到 60 秒超时被杀 ——
+    // 表现为视频清单永远拉不到、缓存里 video 为空（前端只展示内置 9 个样片/收藏模型）。
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let stderr_reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => break child
-                .wait_with_output()
-                .map_err(|error| format!("读取即梦 CLI 输出失败: {error}"))?,
+            Ok(Some(status)) => break status,
             Ok(None) if started_at.elapsed() >= timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(format!("即梦 CLI 命令超过 {} 秒未返回", timeout.as_secs()));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(format!("无法检查即梦 CLI 进程状态: {error}"));
             }
         }
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let combined = format!("{stdout}\n{stderr}");
     drop(lock);
-    Ok((output.status.success(), combined))
+    Ok((status.success(), combined))
 }
 
 /// 常规调用: 非零退出码一律视为失败。
@@ -3397,6 +3610,72 @@ mod tests {
         assert!(!text.contains("取回已生成产品"));
     }
 
+    /// 已扣费成功后读节点视图超时，必须重试同一节点，而不是把结果判死。
+    #[test]
+    fn canvas_node_read_retries_transport_timeout_then_returns_data() {
+        let mut calls = 0;
+        let data = show_canvas_node_with_policy(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err("即梦 CLI 命令超过 30 秒未返回\n失败阶段：查询生成节点".into())
+                } else {
+                    Ok(serde_json::json!({
+                        "status": "success",
+                        "resources": [{"resourceId": "res-1", "status": "success"}]
+                    }))
+                }
+            },
+            &[0],
+            "proj-1",
+            "node-1",
+        )
+        .expect("第二次应读成功");
+        assert_eq!(calls, 2);
+        assert_eq!(
+            find_json_string_field(&data, "resourceId").as_deref(),
+            Some("res-1")
+        );
+    }
+
+    /// 重试耗尽仍联系不上时，给出原节点与只读取回命令，提醒不要重新生成。
+    #[test]
+    fn canvas_node_read_exhausted_returns_recovery_message() {
+        let mut calls = 0;
+        let error = show_canvas_node_with_policy(
+            || {
+                calls += 1;
+                Err("即梦 CLI 命令超过 30 秒未返回\n失败阶段：查询生成节点".into())
+            },
+            &[0, 0],
+            "proj-1",
+            "node-1",
+        )
+        .unwrap_err();
+        assert_eq!(calls, 3);
+        assert!(error.contains("node-1"), "{error}");
+        assert!(error.contains("不要重新生成"), "{error}");
+        assert!(error.contains("resource download"), "{error}");
+    }
+
+    /// 服务端业务拒绝不是传输失败，不能空耗重试，也不能包装成“平台可能已生成”。
+    #[test]
+    fn canvas_node_read_business_error_is_not_retried() {
+        let mut calls = 0;
+        let error = show_canvas_node_with_policy(
+            || {
+                calls += 1;
+                Err("内容审核未通过（errorCode 20110）".into())
+            },
+            &[0, 0],
+            "proj-1",
+            "node-1",
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error, "内容审核未通过（errorCode 20110）");
+    }
+
     /// 「提交前取消」的记账: 置位后检查点必须抛统一的取消文案, 且 guard 一结束
     /// 就摘表 —— 否则同一个 clientJobId 的旧标志会误杀下一次提交。
     #[test]
@@ -4321,6 +4600,13 @@ pub(crate) fn describe_canvas_failure(value: &serde_json::Value) -> String {
         .find_map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str))
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    // 1.6.0 起每条命令都会带排查编号 `meta.invocationId`（成功失败都有），
+    // 反馈问题时它和版本号、脱敏命令、报错信息一起提供，比 requestId 更通用。
+    let invocation_id = ["/meta/invocationId", "/error/invocationId"]
+        .iter()
+        .find_map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let mut base = if code.is_empty() {
         message.to_string()
     } else {
@@ -4338,7 +4624,7 @@ pub(crate) fn describe_canvas_failure(value: &serde_json::Value) -> String {
     // 这里补上「会重试 + 没扣分 + 仍失败怎么办」，并保留原文供反馈。
     if canvas_failure_is_transient_generic(message) {
         let hint = "即梦服务端临时无法完成这次请求。运行提交不会自动重发；节点状态不能确认是否受理或计费，请核对原任务。";
-        return append_request_id(format!("{base}：{hint}"), request_id);
+        return append_request_id(format!("{base}：{hint}"), request_id, invocation_id);
     }
     // 提交被拒（`node run`）单独走一条路：CLI 只给一句英文壳子，真实原因是
     // 服务端对某个字段的校验，用户既看不懂也猜不到怎么改。这里按字段路径翻成人话，
@@ -4360,7 +4646,7 @@ pub(crate) fn describe_canvas_failure(value: &serde_json::Value) -> String {
                 text.push_str(&format!("（字段 {field_path}）"));
             }
         }
-        return append_request_id(text, request_id);
+        return append_request_id(text, request_id, invocation_id);
     }
 
     if !detail.is_empty() && !message.contains(detail) {
@@ -4379,7 +4665,7 @@ pub(crate) fn describe_canvas_failure(value: &serde_json::Value) -> String {
         "credit_insufficient" => Some("即梦积分不足"),
         _ => None,
     } {
-        return append_request_id(format!("{base}：{hint}"), request_id);
+        return append_request_id(format!("{base}：{hint}"), request_id, invocation_id);
     }
 
     if let Some(hint) = match code {
@@ -4394,23 +4680,31 @@ pub(crate) fn describe_canvas_failure(value: &serde_json::Value) -> String {
         // 回执没拿到（`cli.invalid_service_response` 等）：见 describe_run_rejection。
         other => describe_run_rejection(other),
     } {
-        return append_request_id(format!("{base}：{hint}"), request_id);
+        return append_request_id(format!("{base}：{hint}"), request_id, invocation_id);
     }
 
     if reason.is_empty() {
-        append_request_id(base, request_id)
+        append_request_id(base, request_id, invocation_id)
     } else {
-        append_request_id(format!("{base}（reason: {reason}）"), request_id)
+        append_request_id(format!("{base}（reason: {reason}）"), request_id, invocation_id)
     }
 }
 
-/// 把 `requestId` 挂到错误文案末尾（没有就不加）。
+/// 把 `requestId` / `invocationId` 挂到错误文案末尾（没有就不加）。
 ///
 /// 单独抽出来是为了让「有 ID 就带上」这件事在几条 return 分支里保持一致 ——
-/// 服务端拒绝时用户唯一的追查凭据就是它。
-fn append_request_id(mut message: String, request_id: Option<&str>) -> String {
+/// 服务端拒绝时用户唯一的追查凭据就是它们。排查编号（`invocationId`）是 CLI 1.6.0 起
+/// 每条命令都返回的，反馈问题时比 requestId 更容易被官方定位到具体一次调用。
+fn append_request_id(
+    mut message: String,
+    request_id: Option<&str>,
+    invocation_id: Option<&str>,
+) -> String {
     if let Some(id) = request_id {
         message.push_str(&format!("\n请求 ID（向即梦核查时提供）：{id}"));
+    }
+    if let Some(id) = invocation_id {
+        message.push_str(&format!("\n排查编号（向即梦反馈时提供）：{id}"));
     }
     message
 }
@@ -4544,10 +4838,47 @@ pub(crate) fn run_canvas_cli_with_timeout(
 /// 从失败输出里取最有用的一句话: 优先 `error.message（error.code）`, 没有信封时才退回原始摘要。
 fn canvas_cli_failure_reason(output: &str) -> String {
     match parse_canvas_payload(output) {
-        Err(message) => message,
+        Err(message) => with_text_invocation_id(message, output),
         // 退出码非 0 但信封是 ok=true —— 结构和判定不一致, 这时原始摘要信息更多。
-        Ok(_) => output_summary(output),
+        Ok(_) => with_text_invocation_id(output_summary(output), output),
     }
+}
+
+/// 从纯文本输出里找排查编号（`invocation_id: xxx`，或散落的 `"invocationId":"xxx"`）。
+fn extract_invocation_id_from_text(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        for prefix in ["invocation_id:", "invocationId:"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let id = rest.trim().trim_matches(',').trim_matches('"');
+                if !id.is_empty() {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        if let Some(index) = trimmed.find("\"invocationId\"") {
+            let rest = &trimmed[index + "\"invocationId\"".len()..];
+            if let Some(rest) = rest.trim_start().strip_prefix(':') {
+                let id = rest.trim_start().trim_start_matches('"');
+                let id: String = id.chars().take_while(|c| *c != '"').collect();
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 消息里还没有排查编号时，从原始输出兜底解析并追加。
+fn with_text_invocation_id(mut message: String, output: &str) -> String {
+    if message.contains("排查编号") {
+        return message;
+    }
+    if let Some(id) = extract_invocation_id_from_text(output) {
+        message.push_str(&format!("\n排查编号（向即梦反馈时提供）：{id}"));
+    }
+    message
 }
 
 /// 产物下载的重试策略。
@@ -5282,7 +5613,7 @@ fn generate_canvas_video_blocking(
         for reference in &references {
             content_args.push(format!("--ref={reference}"));
         }
-        let (node_id, quoted) = create_quote_confirm_run(
+        let outcome = create_quote_confirm_run(
             &executable,
             &project_id,
             "video",
@@ -5291,25 +5622,24 @@ fn generate_canvas_video_blocking(
             Some(cancel.flag()),
             Some(&mut receipt),
         )?;
-        if let Some(credits) = quoted {
+        let node_id = outcome.node_id;
+        if let Some(credits) = outcome.quoted {
             eprintln!("即梦画布 CLI 报价: {credits} 积分");
         }
 
-        // 产物在节点视图的 resources 里; node.run 的返回不一定带, 统一再读一次。
-        let show_output = run_canvas_cli(
-            &executable,
-            &[
-                "node".to_string(),
-                "show".to_string(),
-                format!("--project-id={project_id}"),
-                format!("--node-id={node_id}"),
-                "--format".to_string(),
-                "json".to_string(),
-            ],
-        )?;
-        let show_data = parse_canvas_payload(&show_output)?;
+        // 轮询到 success 时已经拿到完整的节点视图；只有该视图里暂时没有产物资源时才补查，
+        // 且补查带传输重试。成功后不再做一次“裸 node show”——那一枪超时会把已经扣费
+        // 并生成好的任务直接判失败（用户 1.2.88 实报：查询生成节点超过 30 秒）。
+        let show_data = if find_json_string_field(&outcome.node_data, "resourceId").is_some() {
+            outcome.node_data
+        } else {
+            show_canvas_node_with_retry(&executable, &project_id, &node_id)?
+        };
         let resource_id = find_json_string_field(&show_data, "resourceId").ok_or_else(|| {
-            format!("即梦画布 CLI 节点 {node_id} 运行完成但没有产物资源, 请到即梦画布网页端确认")
+            format!(
+                "即梦画布 CLI 节点 {node_id} 运行完成但没有产物资源, 请到即梦画布网页端确认。\n\
+                 请先不要重新生成；只读查询：dreamina-canvas node show --project-id={project_id} --node-id={node_id}"
+            )
         })?;
 
         let download_dir = resolve_download_dir(app, &run_id)?;
@@ -5478,7 +5808,7 @@ fn generate_canvas_image_blocking(
         for reference in &references {
             content_args.push(format!("--ref={reference}"));
         }
-        let (node_id, _quoted) = create_quote_confirm_run(
+        let outcome = create_quote_confirm_run(
             &executable,
             &project_id,
             "image",
@@ -5487,25 +5817,20 @@ fn generate_canvas_image_blocking(
             None,
             None,
         )?;
-
-        let show_output = run_canvas_cli(
-            &executable,
-            &[
-                "node".to_string(),
-                "show".to_string(),
-                format!("--project-id={project_id}"),
-                format!("--node-id={node_id}"),
-                "--format".to_string(),
-                "json".to_string(),
-            ],
-        )?;
-        let show_data = parse_canvas_payload(&show_output)?;
+        let node_id = outcome.node_id;
+        // 直接复用提交轮询结束时已经拿到的节点视图，避免成功后再次裸查 node show 超时。
+        let show_data = if !collect_json_string_values(&outcome.node_data, "resourceId").is_empty() {
+            outcome.node_data
+        } else {
+            show_canvas_node_with_retry(&executable, &project_id, &node_id)?
+        };
         // 多图模型（MJ 8.2 一档 4 张）会返回多个 resourceId：全部下载，
         // 否则用户为 4 张付了积分却只拿到 1 张。
         let resource_ids = collect_json_string_values(&show_data, "resourceId");
         let Some(primary) = resource_ids.first().cloned() else {
             return Err(format!(
-                "即梦画布 CLI 节点 {node_id} 运行完成但没有产物资源, 请到即梦画布网页端确认"
+                "即梦画布 CLI 节点 {node_id} 运行完成但没有产物资源, 请到即梦画布网页端确认。\n\
+                 请先不要重新生成；只读查询：dreamina-canvas node show --project-id={project_id} --node-id={node_id}"
             ));
         };
 
@@ -5525,16 +5850,31 @@ fn generate_canvas_image_blocking(
                 target.display()
             ));
         }
-        // 其余几张：下不下来都不该把整次生成判死（第一张已经拿到了）。
+        let mut downloaded = vec![target.to_string_lossy().to_string()];
+        // 其余几张：下不下来都不该把整次生成判死（第一张已经拿到了），
+        // 成功落盘的要一并返回，前端按多图拆成多个下游结果节点。
         for (index, extra) in resource_ids.iter().enumerate().skip(1) {
             let extra_target = download_dir.join(format!("canvas-{run_id}-{}.png", index + 1));
-            if let Err(error) =
-                download_canvas_resource(&executable, &project_id, extra, &extra_target)
-            {
-                eprintln!("即梦画布第 {} 张下载失败（{extra}）：{error}", index + 1);
+            match download_canvas_resource(&executable, &project_id, extra, &extra_target) {
+                Ok(()) if extra_target.is_file() => {
+                    downloaded.push(extra_target.to_string_lossy().to_string());
+                }
+                Ok(()) => {
+                    eprintln!(
+                        "即梦画布第 {} 张下载后未落盘（{extra}，期望 {}）",
+                        index + 1,
+                        extra_target.display()
+                    );
+                }
+                Err(error) => {
+                    eprintln!("即梦画布第 {} 张下载失败（{extra}）：{error}", index + 1);
+                }
             }
         }
-        Ok(target.to_string_lossy().to_string())
+        // 始终返回 JSON 数组字符串：单图也走同一条解析路径，多图（MJ 8.2 一档 4 张）
+        // 才能被 Canvas 的 parseImageResultSources 拆成 4 个下游节点。
+        serde_json::to_string(&downloaded)
+            .map_err(|error| format!("即梦画布图片结果序列化失败: {error}"))
     })();
 
     let _ = fs::remove_dir_all(&input_dir);
@@ -5553,6 +5893,10 @@ pub struct GenerateJimengCanvasAudioRequest {
     pub duration: Option<u32>,
     /// 全能配音的参考音频（本地文件或 data URL）
     pub reference_audio: Option<Vec<String>>,
+    /// 全能配音的参考图片（Seed Audio 1.x 最多 1 张）
+    pub reference_images: Option<Vec<String>>,
+    /// 全能配音的参考视频（Seed Audio 1.5 最多 1 段）
+    pub reference_videos: Option<Vec<String>>,
     /// 模型场景 —— `text-reading`（朗读）/ `omni-dubbing`（全能配音）。
     ///
     /// Seed Audio 系模型**必填**（CLI 的 flag 表里 `--scenario` 是 required），
@@ -5575,6 +5919,107 @@ pub async fn generate_jimeng_canvas_audio(
     tokio::task::spawn_blocking(move || generate_canvas_audio_blocking(&app, request))
         .await
         .map_err(|error| format!("即梦画布 CLI 任务执行中断: {error}"))?
+}
+
+/// 把提示词里的 `@图N` / `@视频N` / `@音频N` 绑定成即梦画布 CLI 的正文占位符
+/// `{{res:<resourceId>}}`。
+///
+/// 参考素材同时会通过 `--ref=res:<id>` 挂进生成引用；正文占位符则让素材出现在用户
+/// @ 的那个语义位置（例如「给{{res:xxx}}重新配音」）。只有确实上传成功的序号才替换，
+/// 超出数量或没有对应素材的 token 原样保留。
+fn localize_canvas_reference_tokens(
+    prompt: &str,
+    image_refs: &[String],
+    video_refs: &[String],
+    audio_refs: &[String],
+) -> String {
+    let prefixes: [(&str, &[String]); 3] = [
+        ("@图", image_refs),
+        ("@视频", video_refs),
+        ("@音频", audio_refs),
+    ];
+    let mut out = String::with_capacity(prompt.len() + 64);
+    let mut index = 0;
+    while index < prompt.len() {
+        let rest = &prompt[index..];
+        let mut matched = false;
+        if rest.starts_with('@') {
+            for (prefix, refs) in prefixes {
+                if !rest.starts_with(prefix) {
+                    continue;
+                }
+                let after = &rest[prefix.len()..];
+                let digits_len = after
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                if digits_len == 0 {
+                    continue;
+                }
+                if let Ok(number) = after[..digits_len].parse::<usize>() {
+                    if number >= 1 && number <= refs.len() {
+                        let reference = refs[number - 1].trim();
+                        if !reference.is_empty() {
+                            let resource_id = reference.strip_prefix("res:").unwrap_or(reference);
+                            out.push_str("{{res:");
+                            out.push_str(resource_id);
+                            out.push_str("}}");
+                            index += prefix.len() + digits_len;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// 即梦音频产物允许落盘的扩展名。
+///
+/// Seed Audio 1.5 带视频参考时，平台返回的是「原视频画面 + 新配音」的 mp4 成片；
+/// 纯音频场景则是 mp3 / wav / m4a 等音轨。扩展名必须跟文件头一致，否则画布会把
+/// mp4 当成音频节点渲染（或反过来把音频当视频播放）。
+const CANVAS_AUDIO_OUTPUT_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "m4a", "flac", "ogg", "mp4", "mov", "webm", "mkv",
+];
+
+/// 下载完成后按文件头把 `.mp3` 临时名修正成真实媒体扩展名，并返回最终路径。
+fn normalize_downloaded_audio_output_extension(target: &Path) -> Result<PathBuf, String> {
+    let head = read_file_head(target, 16);
+    let sniffed = crate::commands::image::sniff_media_extension(&head);
+    let extension = sniffed
+        .filter(|value| CANVAS_AUDIO_OUTPUT_EXTENSIONS.contains(value))
+        .unwrap_or("mp3");
+    let current = target
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    if current.eq_ignore_ascii_case(extension) {
+        return Ok(target.to_path_buf());
+    }
+    let final_target = target.with_extension(extension);
+    if final_target != target {
+        if final_target.exists() {
+            let _ = fs::remove_file(&final_target);
+        }
+        fs::rename(target, &final_target).map_err(|error| {
+            format!(
+                "产物已生成但无法按真实格式 .{extension} 修正文件名（{}）: {error}",
+                target.display()
+            )
+        })?;
+    }
+    Ok(final_target)
 }
 
 fn generate_canvas_audio_blocking(
@@ -5604,14 +6049,43 @@ fn generate_canvas_audio_blocking(
         .map_err(|error| format!("无法创建即梦画布 CLI 临时目录: {error}"))?;
 
     let result = (|| {
-        // 参考音频同样要先登记成项目资源, `--ref` 只认 `res:<id>`。
+        // 参考图片 / 视频 / 音频都要先登记成项目资源；`--ref` 只认 `res:<id>`。
+        // 每类内部保持与画布 @ 序号一致的顺序（@图1 / @视频1 / @音频1 对第 1 条）。
+        let image_files = materialize_image_files(
+            request.reference_images.as_deref().unwrap_or_default(),
+            &input_dir,
+        )?;
+        let video_files = materialize_video_files(
+            request.reference_videos.as_deref().unwrap_or_default(),
+            &input_dir,
+        )?;
         let audio_files = materialize_audio_files(
             request.reference_audio.as_deref().unwrap_or_default(),
             &input_dir,
         )?;
-        let mut references: Vec<String> = Vec::new();
+        let mut image_refs: Vec<String> = Vec::new();
+        for path in &image_files {
+            image_refs.push(upload_canvas_resource(
+                &executable,
+                &project_id,
+                path,
+                "image",
+                "参考图片",
+            )?);
+        }
+        let mut video_refs: Vec<String> = Vec::new();
+        for path in &video_files {
+            video_refs.push(upload_canvas_resource(
+                &executable,
+                &project_id,
+                path,
+                "video",
+                "参考视频",
+            )?);
+        }
+        let mut audio_refs: Vec<String> = Vec::new();
         for path in &audio_files {
-            references.push(upload_canvas_resource(
+            audio_refs.push(upload_canvas_resource(
                 &executable,
                 &project_id,
                 path,
@@ -5619,11 +6093,17 @@ fn generate_canvas_audio_blocking(
                 "参考音频",
             )?);
         }
+        let mut references: Vec<String> = Vec::new();
+        references.extend(image_refs.iter().cloned());
+        references.extend(video_refs.iter().cloned());
+        references.extend(audio_refs.iter().cloned());
+        let localized_prompt =
+            localize_canvas_reference_tokens(&request.prompt, &image_refs, &video_refs, &audio_refs);
 
         let mut content_args = vec![
             format!("--mode={}", request.mode),
             format!("--model={}", request.model),
-            format!("--prompt={}", request.prompt),
+            format!("--prompt={localized_prompt}"),
         ];
         if request.mode == "music" {
             if let Some(duration) = request.duration.filter(|value| *value >= 30) {
@@ -5660,7 +6140,7 @@ fn generate_canvas_audio_blocking(
         for reference in &references {
             content_args.push(format!("--ref={reference}"));
         }
-        let (node_id, _quoted) = create_quote_confirm_run(
+        let outcome = create_quote_confirm_run(
             &executable,
             &project_id,
             "audio",
@@ -5669,41 +6149,39 @@ fn generate_canvas_audio_blocking(
             None,
             None,
         )?;
-
-        let show_output = run_canvas_cli(
-            &executable,
-            &[
-                "node".to_string(),
-                "show".to_string(),
-                format!("--project-id={project_id}"),
-                format!("--node-id={node_id}"),
-                "--format".to_string(),
-                "json".to_string(),
-            ],
-        )?;
-        let show_data = parse_canvas_payload(&show_output)?;
+        let node_id = outcome.node_id;
+        let show_data = if find_json_string_field(&outcome.node_data, "resourceId").is_some() {
+            outcome.node_data
+        } else {
+            show_canvas_node_with_retry(&executable, &project_id, &node_id)?
+        };
         let resource_id = find_json_string_field(&show_data, "resourceId").ok_or_else(|| {
-            format!("即梦画布 CLI 节点 {node_id} 运行完成但没有产物资源, 请到即梦画布网页端确认")
+            format!(
+                "即梦画布 CLI 节点 {node_id} 运行完成但没有产物资源, 请到即梦画布网页端确认。\n\
+                 请先不要重新生成；只读查询：dreamina-canvas node show --project-id={project_id} --node-id={node_id}"
+            )
         })?;
 
-        // 音频服务端可能回 mp3 也可能回 wav, 先落成临时名再按实际扩展名修正。
+        // 先落成临时 `.mp3` 名再按文件头修正扩展名：纯音频可能是 mp3 / wav / m4a，
+        // Seed Audio 1.5 带视频参考时平台直接返回 mp4（原画面 + 新配音）。
         let download_dir = resolve_download_dir(app, &run_id)?;
         let target = download_dir.join(format!("canvas-{run_id}.mp3"));
         download_canvas_resource(&executable, &project_id, &resource_id, &target).map_err(
             |error| {
                 format!(
-                    "音频已生成但下载失败（resourceId={resource_id}）: {error}。\
+                    "音视频已生成但下载失败（resourceId={resource_id}）: {error}。\
                      可手动取回: dreamina-canvas resource download {resource_id} --project-id={project_id} -o <路径>"
                 )
             },
         )?;
         if !target.is_file() {
             return Err(format!(
-                "音频已生成但本地没有落盘文件（resourceId={resource_id}, 期望 {}）",
+                "音视频已生成但本地没有落盘文件（resourceId={resource_id}, 期望 {}）",
                 target.display()
             ));
         }
-        Ok(target.to_string_lossy().to_string())
+        let final_target = normalize_downloaded_audio_output_extension(&target)?;
+        Ok(final_target.to_string_lossy().to_string())
     })();
 
     let _ = fs::remove_dir_all(&input_dir);
@@ -5926,6 +6404,76 @@ fn submit_canvas_node_run(
     }))
 }
 
+/// 节点读取的传输重试：成功后补查节点时不能一次超时就把已扣费结果判死。
+const CANVAS_NODE_READ_BACKOFF_SECS: [u64; 2] = [2, 5];
+const CLI_NODE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct CanvasRunOutcome {
+    node_id: String,
+    quoted: Option<f64>,
+    /// 轮询到 success 时的完整 `node show` 视图，供调用方直接取 resourceId。
+    node_data: serde_json::Value,
+}
+
+fn show_canvas_node_with_retry(
+    executable: &str,
+    project_id: &str,
+    node_id: &str,
+) -> Result<serde_json::Value, String> {
+    show_canvas_node_with_policy(
+        || {
+            let output = run_canvas_cli_with_timeout(
+                executable,
+                &canvas_cli_args(&[
+                    "node",
+                    "show",
+                    &format!("--project-id={project_id}"),
+                    &format!("--node-id={node_id}"),
+                    "--format",
+                    "json",
+                ]),
+                CLI_NODE_READ_TIMEOUT,
+            )?;
+            parse_canvas_payload(&output)
+        },
+        &CANVAS_NODE_READ_BACKOFF_SECS,
+        project_id,
+        node_id,
+    )
+}
+
+fn show_canvas_node_with_policy<F>(
+    mut run: F,
+    backoffs: &[u64],
+    project_id: &str,
+    node_id: &str,
+) -> Result<serde_json::Value, String>
+where
+    F: FnMut() -> Result<serde_json::Value, String>,
+{
+    let attempts = backoffs.len() + 1;
+    for attempt in 0..attempts {
+        match run() {
+            Ok(data) => return Ok(data),
+            Err(reason) if is_canvas_transport_reason(&reason) && attempt + 1 < attempts => {
+                let wait = backoffs[attempt];
+                eprintln!(
+                    "即梦画布读取节点 {node_id} 第 {} 次传输失败，{wait} 秒后重试：{reason}",
+                    attempt + 1
+                );
+                if wait > 0 {
+                    thread::sleep(Duration::from_secs(wait));
+                }
+            }
+            Err(reason) if is_canvas_transport_reason(&reason) => {
+                return Err(canvas_orphan_node_message(project_id, node_id, &reason));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("attempts 至少为 1")
+}
+
 fn create_quote_confirm_run(
     executable: &str,
     project_id: &str,
@@ -5934,7 +6482,7 @@ fn create_quote_confirm_run(
     content_args: &[String],
     cancel: Option<&Arc<AtomicBool>>,
     mut receipt: Option<&mut super::jimeng_canvas_submission::VideoReceipt>,
-) -> Result<(String, Option<f64>), String> {
+) -> Result<CanvasRunOutcome, String> {
     // 1) 建节点(不触发生成)
     // `--title` 必带：纯保存（不带 --run）时 CLI 要求非空标题，见 `canvas_node_title`。
     let mut create_args = vec![
@@ -6021,7 +6569,7 @@ fn create_quote_confirm_run(
     let mut transport_streak = 0usize;
     // A long-empty node after a lost receipt remains unknown, never retryable.
     let mut empty_streak_with_run_error = 0usize;
-    loop {
+    let final_node_data = loop {
         let show = match run_canvas_cli(
             executable,
             &canvas_cli_args(&[
@@ -6058,7 +6606,7 @@ fn create_quote_confirm_run(
             .unwrap_or_default()
             .to_lowercase();
         match status.as_str() {
-            "success" => break,
+            "success" => break data,
             "failed" | "canceled" | "cancelled" => {
                 // 失败原因通常在节点的 error 字段里, 原样带回比只说「失败」有用。
                 //
@@ -6106,9 +6654,13 @@ fn create_quote_confirm_run(
             ));
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
-    }
+    };
 
-    Ok((node_id, quoted))
+    Ok(CanvasRunOutcome {
+        node_id,
+        quoted,
+        node_data: final_node_data,
+    })
 }
 
 /// 即梦 CLI 的账户积分。
@@ -6868,36 +7420,17 @@ fn jimeng_cli_upgrade_blocking(
         ));
     }
 
-    // 备份：同目录 `dreamina.exe.bak`，覆盖上一次的备份。
-    let backup_path = if target.is_file() {
-        let backup = PathBuf::from(format!("{}.bak", target.to_string_lossy()));
-        let _ = fs::remove_file(&backup);
-        match fs::copy(&target, &backup) {
-            Ok(_) => Some(backup),
-            // 备份失败不阻断，但要在结果里说清楚「这次没有回滚点」。
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-
-    if target.exists() {
-        // Windows 上若还有 CLI 进程占着文件，这里会失败 —— 交给调用方提示重试。
-        fs::remove_file(&target).map_err(|error| {
-            let _ = fs::remove_file(&tmp_path);
-            format!(
-                "无法替换旧版本（{error}），若正在生成请等任务结束后重试：{}",
-                target.display()
-            )
-        })?;
+    // 替换：同目录 rename 换位 —— 旧文件挪成 `dreamina.exe.bak`，新文件改名为 target。
+    // 不再先 `copy` 备份再 `remove_file(target)`：Windows 上只要还有 CLI 进程
+    // （后台型号同步、版本探测、正在生成）占着 exe，删除/覆盖都会失败，
+    // 而**重命名运行中的 exe 是允许的**，旧进程继续用改名的文件跑完即可。
+    let backup = PathBuf::from(format!("{}.bak", target.to_string_lossy()));
+    let had_target = target.is_file();
+    if let Err(error) = super::jimeng_update::swap_binary_file(&tmp_path, &target, &backup) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("无法替换旧版本：{error}"));
     }
-    fs::rename(&tmp_path, &target)
-        .or_else(|_| fs::copy(&tmp_path, &target).map(|_| ()))
-        .map_err(|error| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("无法写入 {}: {error}", target.display())
-        })?;
-    let _ = fs::remove_file(&tmp_path);
+    let backup_path = if had_target { Some(backup) } else { None };
 
     #[cfg(unix)]
     {
@@ -7335,18 +7868,10 @@ fn upscale_canvas_video_blocking(
             .unwrap_or_else(|| source_node_id.clone());
 
         // 5) 读产物节点视图，取 resourceId 后下载。
-        let show_output = run_canvas_cli(
-            &executable,
-            &[
-                "node".to_string(),
-                "show".to_string(),
-                format!("--project-id={project_id}"),
-                format!("--node-id={output_node_id}"),
-                "--format".to_string(),
-                "json".to_string(),
-            ],
-        )?;
-        let show_data = parse_canvas_payload(&show_output)?;
+        // `node upscale --wait` 已经成功（积分已扣），这里读节点视图不能再因一次 30 秒
+        // 超时把超清结果判死；失败时带 nodeId 提示只读查询，不重新提交。
+        let show_data =
+            show_canvas_node_with_retry(&executable, &project_id, &output_node_id)?;
         let resource_id = find_json_string_field(&show_data, "resourceId").ok_or_else(|| {
             format!(
                 "即梦视频超清节点 {output_node_id} 完成但没有产物资源，请到即梦画布网页端确认"
@@ -7676,6 +8201,93 @@ fn upscale_image_blocking(
 
     let _ = fs::remove_dir_all(&input_dir);
     result
+}
+
+#[cfg(test)]
+mod audio_reference_tests {
+    use super::*;
+
+    #[test]
+    fn localize_canvas_reference_tokens_binds_image_video_audio_placeholders() {
+        let images = vec!["res:img-1".to_string()];
+        let videos = vec!["res:vid-1".to_string()];
+        let audios = vec!["res:aud-1".to_string(), "res:aud-2".to_string()];
+        let prompt = "给@视频1重新配音，参考@图1和@音频2，保留@音频1，忽略越界的@视频9与@图0";
+        let localized = localize_canvas_reference_tokens(prompt, &images, &videos, &audios);
+        assert_eq!(
+            localized,
+            "给{{res:vid-1}}重新配音，参考{{res:img-1}}和{{res:aud-2}}，保留{{res:aud-1}}，忽略越界的@视频9与@图0"
+        );
+    }
+
+    #[test]
+    fn localize_canvas_reference_tokens_leaves_non_reference_text_untouched() {
+        let localized = localize_canvas_reference_tokens(
+            "用户邮箱 a@图1.com 与空提示",
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(localized, "用户邮箱 a@图1.com 与空提示");
+    }
+
+    #[test]
+    fn audio_request_accepts_reference_images_and_videos() {
+        let request: GenerateJimengCanvasAudioRequest = serde_json::from_str(
+            r#"{"executable":"dreamina-canvas","prompt":"给@视频1重新配音","model":"seed_audio_v1_5","mode":"tts","scenario":"omni-dubbing","referenceImages":["a.png"],"referenceVideos":["v.mp4"],"referenceAudio":["a.mp3"]}"#,
+        )
+        .expect("deserialize audio request");
+        assert_eq!(request.reference_images.as_deref(), Some(&["a.png".to_string()][..]));
+        assert_eq!(request.reference_videos.as_deref(), Some(&["v.mp4".to_string()][..]));
+    }
+
+    /// Seed Audio 1.5 参考视频时平台回 mp4：下载临时名是 `.mp3`，必须按文件头改成 `.mp4`。
+    #[test]
+    fn downloaded_audio_output_detects_mp4_video_from_magic_bytes() {
+        let dir = std::env::temp_dir().join(format!("lentalk-audio-ext-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("canvas-video.mp3");
+        let mut bytes = vec![0u8, 0, 0, 24];
+        bytes.extend_from_slice(b"ftypisom");
+        bytes.extend_from_slice(&[0u8; 16]);
+        fs::write(&target, &bytes).expect("write mp4 magic");
+
+        let final_path = normalize_downloaded_audio_output_extension(&target).expect("normalize");
+        assert_eq!(final_path.extension().and_then(|v| v.to_str()), Some("mp4"));
+        assert!(final_path.is_file());
+        assert!(!target.exists(), "旧的 .mp3 临时文件应被改名移走");
+        assert_eq!(fs::read(&final_path).expect("read result"), bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 纯音频输出仍保留 mp3 / wav 扩展名，不能被误判成视频。
+    #[test]
+    fn downloaded_audio_output_keeps_audio_extensions() {
+        let dir = std::env::temp_dir().join(format!("lentalk-audio-ext-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mp3 = dir.join("canvas-audio.mp3");
+        let mut mp3_bytes = b"ID3".to_vec();
+        mp3_bytes.extend_from_slice(&[0u8; 20]);
+        fs::write(&mp3, &mp3_bytes).expect("write mp3 magic");
+        let mp3_final = normalize_downloaded_audio_output_extension(&mp3).expect("normalize mp3");
+        assert_eq!(mp3_final, mp3);
+        assert_eq!(mp3_final.extension().and_then(|v| v.to_str()), Some("mp3"));
+
+        let wav = dir.join("canvas-wav.mp3");
+        let mut wav_bytes = b"RIFF".to_vec();
+        wav_bytes.extend_from_slice(&[0u8; 4]);
+        wav_bytes.extend_from_slice(b"WAVE");
+        wav_bytes.extend_from_slice(&[0u8; 12]);
+        fs::write(&wav, &wav_bytes).expect("write wav magic");
+        let wav_final = normalize_downloaded_audio_output_extension(&wav).expect("normalize wav");
+        assert_eq!(wav_final.extension().and_then(|v| v.to_str()), Some("wav"));
+        assert!(wav_final.is_file());
+        assert!(!wav.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -8013,6 +8625,37 @@ mod image_tests {
         });
         assert!(!describe_canvas_failure(&bare).lines().any(|line|
             line.starts_with("请求 ID（向即梦核查时提供）：")));
+    }
+
+    #[test]
+    fn failure_message_carries_invocation_id_from_meta_or_plain_text() {
+        // 1.6.0 信封：`meta.invocationId` 是排查编号
+        let value = serde_json::json!({
+            "schemaVersion": "1",
+            "ok": false,
+            "error": { "code": "service.2", "message": "rejected" },
+            "meta": { "invocationId": "1768944b-e3fa-449c-b66b-39ae3b5c6e6b" }
+        });
+        let message = describe_canvas_failure(&value);
+        assert!(
+            message.contains("排查编号（向即梦反馈时提供）：1768944b-e3fa-449c-b66b-39ae3b5c6e6b"),
+            "{message}"
+        );
+
+        // 没有 invocationId 时不凭空加一行
+        let bare = serde_json::json!({"ok": false, "error": {"code": "service.2", "message": "rejected"}});
+        assert!(!describe_canvas_failure(&bare).contains("排查编号"));
+
+        // 非 JSON 输出：从原始文本里的 `invocation_id: xxx` 兜底
+        let text_output = "错误: 请求参数非法\ninvocation_id: b3001140-06d1-45da-b616-399753caee00\n";
+        assert_eq!(
+            extract_invocation_id_from_text(text_output).as_deref(),
+            Some("b3001140-06d1-45da-b616-399753caee00")
+        );
+        let reason = canvas_cli_failure_reason(text_output);
+        assert!(reason.contains("排查编号（向即梦反馈时提供）：b3001140-06d1-45da-b616-399753caee00"), "{reason}");
+        // 已有排查编号时不重复追加
+        assert_eq!(reason.matches("排查编号").count(), 1, "{reason}");
     }
 
     #[test]
@@ -8378,6 +9021,29 @@ mod image_tests {
         assert!(collect_json_string_values(&value, "resourceId").is_empty());
     }
 
+    /// MJ 8.2 实测 `node show`：resources 里有 4 张图，currentResourceId 重复第一个。
+    #[test]
+    fn mj82_node_show_yields_all_four_resource_ids() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"nodes":[{"node":{"type":"image","resources":[
+                {"resourceId":"0a2d7ba4","status":"success"},
+                {"resourceId":"49ea1110","status":"success"},
+                {"resourceId":"2f913dcc","status":"success"},
+                {"resourceId":"8982830a","status":"success"}
+            ],"currentResourceId":"0a2d7ba4"}}]}"#,
+        )
+        .expect("valid json");
+        assert_eq!(
+            collect_json_string_values(&value, "resourceId"),
+            vec![
+                "0a2d7ba4".to_string(),
+                "49ea1110".to_string(),
+                "2f913dcc".to_string(),
+                "8982830a".to_string(),
+            ]
+        );
+    }
+
     #[test]
     fn failure_without_reason_falls_back_to_message_and_code() {        let value: serde_json::Value = serde_json::from_str(
             r#"{"ok":false,"error":{"code":"cli.invalid_flag","message":"Invalid flag"}}"#,
@@ -8457,5 +9123,26 @@ mod upgrade_tests {
             let expected = install_bin_dir(&home, platform).join(platform.binary_name());
             assert_eq!(target.as_deref(), Some(expected.as_path()));
         }
+    }
+
+    /// 回归：子进程输出超过管道缓冲区（画布 CLI 1.6.0 的视频目录约 67KB）时，
+    /// 必须一边等退出一边把 stdout/stderr 读空，否则子进程写满管道就卡死直到超时。
+    #[test]
+    #[cfg(windows)]
+    fn spawn_cli_capture_drains_large_output_without_deadlock() {
+        let cmd = r"C:\Windows\System32\cmd.exe";
+        if !std::path::Path::new(cmd).is_file() {
+            return;
+        }
+        let started = Instant::now();
+        let arguments = vec![
+            "/c".to_string(),
+            "for /l %i in (1,1,12000) do @echo xxxxxxxxxxxxxxxxxxxx".to_string(),
+        ];
+        let (success, output) =
+            spawn_cli_capture(cmd, &arguments, Duration::from_secs(20), &[]).expect("spawn cmd");
+        assert!(success, "output: {}", &output.chars().take(200).collect::<String>());
+        assert!(output.len() > 128 * 1024, "len={}", output.len());
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 }

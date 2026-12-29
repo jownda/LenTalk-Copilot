@@ -1,5 +1,5 @@
 import { chatCompletion } from "@/commands/ai";
-import { useSettingsStore } from "@/stores/settingsStore";
+import { getChatProviders, hasChatAccess } from "./chatProviders";
 import { useCanvasStore } from "@/stores/canvasStore";
 import { hypitGateway } from "@/commands/hypit";
 import { graphImageResolver } from "./canvasServices";
@@ -28,8 +28,8 @@ export async function editHypitSource(input: {
   references: string;
   file: string;
 }): Promise<string> {
-  const provider = useSettingsStore.getState().customApis.find((api) => api.id === input.providerId);
-  if (!provider?.apiKey || !input.model) throw new Error(i18n.t("hypit.noModel"));
+  const provider = getChatProviders().find((api) => api.id === input.providerId);
+  if (!hasChatAccess(provider) || !input.model) throw new Error(i18n.t("hypit.noModel"));
   const result = await chatCompletion(provider.baseUrl, provider.apiKey, input.model, [
     {
       role: "system",

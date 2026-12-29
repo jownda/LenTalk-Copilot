@@ -1,6 +1,6 @@
 import { chatCompletion, type ChatCompletionContentPart } from "@/commands/ai";
 import { probeVideoAudio } from "@/commands/videoEdit";
-import { useSettingsStore } from "@/stores/settingsStore";
+import { getChatProviders, hasChatAccess } from "./chatProviders";
 import i18n from "@/i18n";
 import { captureVideoFrame } from "./videoFrameCapture";
 import { persistImageLocally } from "./imageData";
@@ -100,8 +100,8 @@ export async function analyzeHypitVideo(
   interval: number,
   progress: (text: string) => void,
 ): Promise<ReplicationAnalysis> {
-  const provider = useSettingsStore.getState().customApis.find((p) => p.id === providerId);
-  if (!provider?.apiKey || !provider.chatModels?.includes(model)) throw new Error(i18n.t("hypit.noModel"));
+  const provider = getChatProviders().find((p) => p.id === providerId);
+  if (!hasChatAccess(provider) || !provider.chatModels?.includes(model)) throw new Error(i18n.t("hypit.noModel"));
   const meta = await probeVideoAudio(source);
   const duration = meta.durationSec ?? 0;
   const times = sampleTimes(duration, interval);

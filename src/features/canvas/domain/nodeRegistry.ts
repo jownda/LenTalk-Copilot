@@ -796,7 +796,8 @@ export const canvasNodeDefinitions: Record<CanvasNodeType, CanvasNodeDefinition>
   [CANVAS_NODE_TYPES.seamlessMosaic]: seamlessMosaicNodeDefinition,
   [CANVAS_NODE_TYPES.hypitStudio]: {
     type: CANVAS_NODE_TYPES.hypitStudio,
-    menuLabelKey: 'hypit.title', menuIcon: 'clapperboard', visibleInMenu: true,
+    // 按用户要求隐藏入口（功能代码保留，已有工程里的旧节点仍可正常显示）。
+    menuLabelKey: 'hypit.title', menuIcon: 'clapperboard', visibleInMenu: false,
     capabilities: { toolbar: true, promptInput: false },
     connectivity: { sourceHandle: true, targetHandle: true, connectMenu: { fromSource: true, fromTarget: false } },
     createDefaultData: () => ({ projectPath: '', outputName: 'final.video' }),

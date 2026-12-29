@@ -135,6 +135,8 @@ export interface LegacyCliCatalog {
   cliVersion: string;
   /** 抓取时间（秒）；老缓存是 0，会被后端当成过期。 */
   fetchedAt?: number;
+  /** 能力探测格式版本（后端据此作废旧缓存里错误的视频档位）。 */
+  probeVersion?: number;
   image: LegacyCliModel[];
   video: LegacyCliModel[];
 }

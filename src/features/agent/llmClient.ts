@@ -17,6 +17,8 @@ import {
   openAICompatibleBaseUrl,
   type AISettings,
 } from "@/features/cinematicStudio/app/providers/aiSettings";
+import { codexChat } from "@/commands/codexCli";
+import { CODEX_PROVIDER } from "@/features/canvas/models/codex";
 import { describeProviderFailure } from "@/commands/providerError";
 
 import { createSseChatParser } from "./sseParser";
@@ -96,6 +98,27 @@ function httpErrorText(status: number, raw: string, body: Record<string, unknown
  */
 export async function streamChat(params: StreamChatParams): Promise<StreamChatResult> {
   const { settings, messages, signal, onDelta } = params;
+  if (settings.provider === CODEX_PROVIDER.id) {
+    if (signal?.aborted) throw abortError();
+    // Match the HTTP stream's stop behaviour: stop waiting immediately and
+    // never apply a late canvas instruction after the user has pressed Stop.
+    let stop: (() => void) | undefined;
+    const answer = codexChat(settings.model, messages, settings.reasoningEffort);
+    try {
+      const text = signal ? await Promise.race([
+        answer,
+        new Promise<never>((_, reject) => {
+          stop = () => reject(abortError());
+          signal.addEventListener("abort", stop, { once: true });
+        }),
+      ]) : await answer;
+      if (signal?.aborted) throw abortError();
+      onDelta(text);
+      return { text, status: 200 };
+    } finally {
+      if (stop) signal?.removeEventListener("abort", stop);
+    }
+  }
   const base = openAICompatibleBaseUrl(settings.baseUrl);
   if (!base) {
     throw new Error("尚未选择可用的 Chat 模型，请到「设置 → 自定义平台」添加 Chat 模型");

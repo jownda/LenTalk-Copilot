@@ -18,6 +18,7 @@ use commands::jimeng_update as jimeng_update;
 use commands::jimeng_cli;
 use commands::{jimeng_canvas_auth, jimeng_canvas_install};
 use commands::jimeng_post_edit;
+use commands::jimeng_novel;
 use commands::media_file;
 use commands::media_output;
 use commands::text_file;
@@ -177,6 +178,12 @@ fn frontend_ready(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // `--mcp` 是外部 Agent（Codex、豆包等）通过 stdio 启动的 MCP 桥：
+    // 必须保持在初始化日志与 Tauri 之前，且不能往 stdout 写任何非 JSON-RPC 内容。
+    if std::env::args().skip(1).any(|arg| arg == "--mcp") {
+        std::process::exit(commands::mcp_bridge::run_stdio_bridge());
+    }
+
     setup_logging();
 
     let app = with_single_instance(tauri::Builder::default())
@@ -303,6 +310,12 @@ pub fn run() {
                 Err(err) => warn!("failed to start media bridge: {err}"),
             }
 
+            // 本机 MCP 服务：让 Codex / 豆包等外部 Agent 通过标准 MCP 操作当前画布。
+            match commands::mcp_bridge::start(app.handle().clone()) {
+                Ok(port) => info!("MCP server listening on 127.0.0.1:{port}/mcp"),
+                Err(err) => warn!("failed to start MCP server: {err}"),
+            }
+
             Ok(())
         })
         .plugin(tauri_plugin_opener::init())
@@ -314,6 +327,10 @@ pub fn run() {
         .manage(commands::novel::NovelState::default())
         .invoke_handler(tauri::generate_handler![
             frontend_ready,
+            commands::codex_cli::codex_cli_models,
+            commands::codex_cli::codex_cli_run,
+            commands::mcp_bridge::mcp_tool_response,
+            commands::mcp_bridge::mcp_server_info,
             database::load_app_setting,
             database::save_app_setting,
             database::delete_app_setting,
@@ -457,6 +474,18 @@ pub fn run() {
             jimeng_catalog::jimeng_canvas_probe_model_prices,
             jimeng_catalog::jimeng_canvas_cached_model_prices,
             jimeng_catalog::jimeng_cli_model_catalog,
+            jimeng_novel::jimeng_novel_cli_status,
+            jimeng_novel::jimeng_novel_cli_login_start,
+            jimeng_novel::jimeng_novel_cli_login_check,
+            jimeng_novel::jimeng_novel_cli_logout,
+            jimeng_novel::jimeng_novel_model_catalog,
+            jimeng_novel::jimeng_novel_voice_list,
+            jimeng_novel::generate_jimeng_novel_image,
+            jimeng_novel::generate_jimeng_novel_video,
+            jimeng_novel::generate_jimeng_novel_audio,
+            jimeng_novel::recover_jimeng_novel_audio,
+            jimeng_novel::jimeng_novel_extract_script,
+            jimeng_novel::jimeng_novel_extract_cancel,
             wan_cli::wan_cli_credits,
             balance::query_provider_balance,
             ai_commands::chat_completion,

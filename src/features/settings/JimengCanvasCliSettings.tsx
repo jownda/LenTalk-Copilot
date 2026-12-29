@@ -453,7 +453,7 @@ export function JimengCanvasCliSettings() {
               <span>
                 <span className="block text-xs text-text-dark">自动更新</span>
                 <span className="mt-0.5 block text-[11px] leading-4 text-text-muted">
-                  每次打开 LenTalk 检查一次，有新版就静默装好；升级会修命令改名一类的兼容问题。
+                  每次打开 LenTalk 检查一次，有新版就静默装好（一键同步 CLI 和配套 Skill）；升级会修命令改名一类的兼容问题。
                 </span>
               </span>
               <input

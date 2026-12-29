@@ -8,7 +8,6 @@ import {
   ChevronDown,
   Clapperboard,
   LoaderCircle,
-  Settings2,
   Sparkles,
   Video,
   X,
@@ -50,6 +49,7 @@ import {
   isCinematicMirrorAsset,
 } from "@/features/library/cinematicMirror";
 import { useCanvasStore } from "@/stores/canvasStore";
+import { useChatProviders } from '@/features/canvas/application/chatProviders';
 import { useSettingsStore } from "@/stores/settingsStore";
 import { CinematicStudioWorkbench } from "@/features/cinematicStudio/CinematicStudioWorkbench";
 import type { CanvasImageSource } from "@/features/cinematicStudio/app/components/DirectorLayersCard";
@@ -198,7 +198,7 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
   const libraryAssets = useAssetLibraryStore((state) => state.assets);
   const assetLibraryHydrated = useAssetLibraryStore((state) => state.isHydrated);
   const hydrateAssetLibrary = useAssetLibraryStore((state) => state.hydrate);
-  const customApis = useSettingsStore((state) => state.customApis);
+  const customApis = useChatProviders();
   const cinematicAiSelection = useSettingsStore((state) => state.cinematicAiSelection);
   const [isOpen, setIsOpen] = useState(false);
   // 提示词 Agent 要跑几十秒到几分钟, 而画布开了 onlyRenderVisibleElements:
@@ -461,15 +461,6 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
   useEffect(() => {
     updateNodeInternals(id);
   }, [id, resolvedHeight, resolvedWidth, updateNodeInternals]);
-
-  const handleOpen = useCallback(
-    (event: React.MouseEvent) => {
-      event.stopPropagation();
-      setSelectedNode(id);
-      setIsOpen(true);
-    },
-    [id, setSelectedNode],
-  );
 
   const handleClose = useCallback(() => {
     setIsOpen(false);
@@ -1248,23 +1239,11 @@ export const CinematicStudioNode = memo(({ id, data, selected, width, height }: 
         onTitleChange={(value) => updateNodeData(id, { displayName: value })}
       />
 
-      {/* 「高级编辑」在**框内**右上角：浮动标题在框外上方（-top-7），
-          这块 mt-7 的空白正是给它让出来的，按钮落在这里既不压标题也不压内容。
-          以前它挂在标题栏的 rightSlot 上 —— 那是框外，和节点不再是一个视觉整体。 */}
-      <button
-        type="button"
-        className="nodrag absolute right-2 top-1 z-10 flex items-center gap-1 rounded px-1.5 py-1 text-[10px] text-text-muted transition-colors hover:bg-white/5 hover:text-text"
-        onClick={handleOpen}
-        title="进入完整高级工作台"
-      >
-        <Settings2 className="h-3 w-3" /> 高级编辑
-      </button>
-
       {/* 内容区不再自带边框/底色：外壳那一层 border 就是**唯一**一层，
           与「AI 视频」等节点的观感一致。此前这里是一块 rounded + border + bg 的面板，
           套在外壳里就成了「框里还有一层框」。 */}
       <section
-        className="relative mt-7 flex min-h-0 flex-1 flex-col gap-2.5 overflow-visible"
+        className="relative flex min-h-0 flex-1 flex-col gap-2.5 overflow-visible"
         onPointerDown={(event) => event.stopPropagation()}
       >
         {/* 两个输入框吸收节点尺寸变化（`flex-1`），其余块保持原高（`shrink-0`）

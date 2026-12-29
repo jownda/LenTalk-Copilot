@@ -18,6 +18,9 @@ import {
   isVideoGenerationModelName,
   useSettingsStore,
 } from "@/stores/settingsStore";
+import { CODEX_IMAGE, CODEX_PROVIDER } from "./codex";
+import { codexImageModel } from "./image/codex/image";
+import { useCodexCliStore } from "@/stores/codexCliStore";
 import { isWindowsDesktopRuntime } from "@/platform/runtime";
 import { IMAGE_GENERATION_COUNT_MAX } from "@/features/canvas/domain/canvasNodes";
 import { createPointsOnlyPricing } from "@/features/canvas/pricing";
@@ -37,6 +40,7 @@ import {
   jimengAutoVideoUnitCredits,
   type JimengCatalogEntry,
 } from "./jimengCatalog";
+import { getJimengNovelCatalog } from "./jimengNovelCatalog";
 import { getRhtvCatalog, getRhtvSpec } from "./rhtvCatalog";
 import type { RhtvParamSpec } from "@/commands/rhtvCli";
 import { createWgspaiImagePricing, createWgspaiVideoPricing, isWgspaiProvider } from "./wgspaiPricing";
@@ -117,6 +121,14 @@ const JIMENG_CANVAS_CLI_PROVIDER: ModelProviderDefinition = {
   label: "即梦画布 CLI",
 };
 
+/** 即梦短剧 CLI（`jimeng-novel`）—— 与画布 CLI、旧即梦 CLI 都是独立工具。 */
+export const JIMENG_NOVEL_CLI_PROVIDER_ID = "jimeng-novel";
+const JIMENG_NOVEL_CLI_PROVIDER: ModelProviderDefinition = {
+  id: JIMENG_NOVEL_CLI_PROVIDER_ID,
+  name: "即梦短剧 CLI",
+  label: "即梦短剧 CLI",
+};
+
 /** RunningHub 官方 CLI 使用本机 rh 配置中的 Key，模型仍复用官方端点目录。 */
 export const RUNNINGHUB_CLI_PROVIDER_ID = "runninghub-cli";
 const RUNNINGHUB_CLI_PROVIDER: ModelProviderDefinition = {
@@ -148,8 +160,10 @@ const RHTV_CANVAS_PROVIDER: ModelProviderDefinition = {
  * 否则它们的模型永远不会出现在列表里(视频侧不过滤, 所以没暴露这个问题)。
  */
 const API_KEYLESS_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  CODEX_PROVIDER.id,
   JIMENG_CLI_PROVIDER_ID,
   JIMENG_CANVAS_CLI_PROVIDER_ID,
+  JIMENG_NOVEL_CLI_PROVIDER_ID,
   WAN_CLI_PROVIDER_ID,
   RUNNINGHUB_CLI_PROVIDER_ID,
   // 画布 CLI 同样是「登录态而非密钥」：没填 Key 也必须出现在图片/视频模型选择器里。
@@ -201,6 +215,8 @@ const JIMENG_CANVAS_IMAGE_MODEL_KEYS: Record<string, string> = {
 
 /** 即梦 CLI 的 `--model_version` → 价目键。3.0/3.1/4.8 无实测数据, 故意不登记。 */
 const JIMENG_CLI_IMAGE_MODEL_KEYS: Record<string, string> = {
+  "5.5": "5.5",
+  "5.0Flash": "5.0flash",
   "5.0Pro": "5.0pro",
   // 即梦网页端的「图片 5.0」= 画布 CLI 的 Seedream 5.0 Lite, 同一个型号两个叫法。
   "5.0": "5.0lite",
@@ -279,15 +295,19 @@ const WINDOWS_UNCONFIGURED_IMAGE_MODEL: ImageModelDefinition = {
 const imageModelAliasMap = new Map<string, string>([]);
 
 export function listImageModels(): ImageModelDefinition[] {
+  const codex = useCodexCliStore.getState().models.length ? [codexImageModel] : [];
   // 即梦 CLI 在 Windows 上同样有原生制品(见 jimeng_cli.rs 的路径探测), 与视频侧一致放开。
   const jimengCliModels = buildJimengCliImageModels();
   const jimengCanvasModels = buildJimengCanvasCliImageModels();
+  const jimengNovelModels = buildJimengNovelCliImageModels();
   if (isWindowsDesktopRuntime()) {
     const available = [
       ...buildCustomImageModels(),
       ...jimengCliModels,
       ...jimengCanvasModels,
+      ...jimengNovelModels,
       ...buildRhtvCanvasImageModels(),
+      ...codex,
     ];
     return available.length > 0 ? available : [WINDOWS_UNCONFIGURED_IMAGE_MODEL];
   }
@@ -295,19 +315,22 @@ export function listImageModels(): ImageModelDefinition[] {
     ...imageModels,
     ...jimengCliModels,
     ...jimengCanvasModels,
+    ...jimengNovelModels,
     ...buildRhtvCanvasImageModels(),
     ...buildCustomImageModels(),
+    ...codex,
   ];
 }
 
 export function listModelProviders(): ModelProviderDefinition[] {
   if (isWindowsDesktopRuntime()) {
-    return buildCustomProviders();
+    return [...buildCustomProviders(), CODEX_PROVIDER];
   }
-  return [...providers, RUNNINGHUB_CLI_PROVIDER, RHTV_CANVAS_PROVIDER, ...buildCustomProviders()];
+  return [...providers, RUNNINGHUB_CLI_PROVIDER, RHTV_CANVAS_PROVIDER, CODEX_PROVIDER, ...buildCustomProviders()];
 }
 
 export function getImageModel(modelId: string): ImageModelDefinition {
+  if (modelId === CODEX_IMAGE) return codexImageModel;
   const resolvedModelId = imageModelAliasMap.get(modelId) ?? modelId;
   const custom = buildCustomImageModels().find((model) => model.id === resolvedModelId);
   if (custom) {
@@ -321,6 +344,12 @@ export function getImageModel(modelId: string): ImageModelDefinition {
   );
   if (jimengCanvas) {
     return jimengCanvas;
+  }
+  const jimengNovel = buildJimengNovelCliImageModels().find(
+    (model) => model.id === resolvedModelId
+  );
+  if (jimengNovel) {
+    return jimengNovel;
   }
   const jimengCli = buildJimengCliImageModels().find((model) => model.id === resolvedModelId);
   if (jimengCli) {
@@ -596,6 +625,7 @@ export function listVideoModels(): VideoModelDefinition[] {
     ...buildRunningHubCliVideoModels(),
     ...buildJimengCliVideoModels(),
     ...buildJimengCanvasCliVideoModels(),
+    ...buildJimengNovelCliVideoModels(),
     ...wanCliVideoModels,
   ];
 }
@@ -759,14 +789,14 @@ function buildCustomAudioModels(): AudioModelDefinition[] {
  * |---|---|---|
  * | Seed TTS | `legacy_tts` | 上百个预置音色，`--prompt` ≤ 300 字 |
  * | Seed TTS 3.0 | `seedtts3` | 音色更全（实测 143 个），提示词 ≤ 10000 字 |
+ * | 音频模型 Labs V3 / V4 | `speech_v_v3` / `speech_v_v4` | 音色 + 提示词，上限 2000 / 10000 字 |
  * | Seed Audio 1.0 | `seed_audio_v1` | **必须带 `--scenario`**：全能配音 / 文本朗读 |
  * | SeedMusic 1.0 Preview | `seed_music_1.0` | 音乐，`--duration` 30~360 秒 |
  * | MiniMax Speech 2.6/2.8 HD/Turbo | `minimax_speech_*` | 纯文本转语音 |
  *
- * `Seed Audio 1.5` 是平台 2026-11-30 发布的下一代（全模态参考 + 分轨），
- * 当前 CLI 的 `model list` **还没下发**（`model find "Seed Audio 1.5"` 返回空）。
- * 所以它走下面 `collectJimengAudioExtraModels()` 的运行时补录：一旦 CLI 列出来，
- * 就按 Seed Audio 1.0 的档案自动接上（同族同参数），不需要再改代码。
+ * 平台之后再下发新的纯 TTS 模型时，走 `buildJimengCanvasCliAudioModels()` 里的
+ * 运行时补录：不在 seeds 里、目录里只声明了 `tts` 模式的一律按通用 TTS 档案接上，
+ * 不需要再改代码。
  */
 interface JimengAudioSeed {
   model: string;
@@ -792,6 +822,24 @@ const JIMENG_AUDIO_SEEDS: JimengAudioSeed[] = [
     model: "seedtts3",
     label: "Seed TTS 3.0",
     blurb: "选择音色，输入台词生成语音",
+    kind: "speech",
+    isNew: true,
+    profile: { mode: "tts", supportsVoice: true, requiresVoice: true, maxPromptLength: 10000 },
+  },
+  {
+    // 画布 CLI 1.6.0 的 `model ls --type=audio` 新下发的两个 TTS 模型：
+    // 都要 `--voice-id` + `--prompt`，提示词上限 2000 / 10000 字。
+    model: "speech_v_v3",
+    label: "音频模型 Labs V3",
+    blurb: "选择音色，输入台词生成语音（提示词最长 2000 字）",
+    kind: "speech",
+    isNew: true,
+    profile: { mode: "tts", supportsVoice: true, requiresVoice: true, maxPromptLength: 2000 },
+  },
+  {
+    model: "speech_v_v4",
+    label: "音频模型 Labs V4",
+    blurb: "选择音色，输入台词生成语音（提示词最长 10000 字）",
     kind: "speech",
     isNew: true,
     profile: { mode: "tts", supportsVoice: true, requiresVoice: true, maxPromptLength: 10000 },
@@ -910,7 +958,29 @@ function buildJimengAudioDefinition(seed: JimengAudioSeed, model?: string): Audi
 }
 
 function buildJimengCanvasCliAudioModels(): AudioModelDefinition[] {
-  return JIMENG_AUDIO_SEEDS.map((seed) => buildJimengAudioDefinition(seed));
+  const seeds = JIMENG_AUDIO_SEEDS;
+  const known = new Set(seeds.map((seed) => seed.model));
+  // 运行时补录：画布 CLI 目录里新下发、seeds 还没登记的纯 TTS 模型（只认只声明了 `tts`
+  // 模式的条目；音乐类需要时长/歌词协议，不能套通用 TTS 档案）。
+  const extras: JimengAudioSeed[] = (getJimengCatalog()?.audio ?? [])
+    .filter(
+      (entry) =>
+        !known.has(entry.model) &&
+        entry.modes.length > 0 &&
+        entry.modes.every((mode) => mode === "tts")
+    )
+    .map((entry) => {
+      const label = entry.displayName || entry.model;
+      const promptLimit = entry.maxPromptLength && entry.maxPromptLength > 0 ? entry.maxPromptLength : 3000;
+      return {
+        model: entry.model,
+        label,
+        blurb: `即梦画布 CLI 同步的语音模型${entry.vipRequired ? "（需会员）" : ""}`,
+        kind: "speech" as const,
+        profile: { mode: "tts" as const, supportsVoice: true, requiresVoice: true, maxPromptLength: promptLimit },
+      };
+    });
+  return [...seeds, ...extras].map((seed) => buildJimengAudioDefinition(seed));
 }
 
 
@@ -919,6 +989,7 @@ export function listAudioModels(): AudioModelDefinition[] {
     ...buildCustomAudioModels(),
     ...buildRunningHubCliAudioModels(),
     ...buildJimengCanvasCliAudioModels(),
+    ...buildJimengNovelCliAudioModels(),
   ];
 }
 
@@ -1006,8 +1077,9 @@ const CANVAS_VIDEO_CURATION: ReadonlyArray<{
   // `node promote video-sample` 转成正式分辨率，别直接拿它当成品。
   { model: "seedance_2.5_draft", label: "Seedance 2.5 样片", minDuration: 4, maxDuration: 30, resolutions: ["480p"], maxVideos: 10 },
   { model: "seedance_2.5", label: "Seedance 2.5", minDuration: 4, maxDuration: 30, resolutions: ["480p", "720p", "1080p"], maxVideos: 10 },
-  // Flash 的档位和「旧 CLI 的 seedance2.5_flash」不是一回事：画布通道是 480p/720p,
-  // 旧 CLI 通道是 720p/1080p/4k（服务端各自校验，`480p requires model_version seedance2.5`）。
+  // Flash 的档位旧 CLI 通道和画布通道不一样：画布通道是 480p/720p；旧 CLI 通道实测只有 720p
+  //（CLI 1.4.22 本地只放行 720p，传 1080p/4k 都会报
+  // `video_resolution 1080p requires model_version seedance2.0_vip or seedance2.5`）。
   { model: "seedance_2.5_flash", label: "Seedance 2.5 Flash", minDuration: 4, maxDuration: 30, resolutions: ["480p", "720p"], maxVideos: 5 },
   { model: "seedance_2.0_vip", label: "Seedance 2.0 VIP", minDuration: 4, maxDuration: 15, resolutions: ["720p", "1080p", "4k"], maxVideos: 3 },
   { model: "seedance_2.0_fast_vip", label: "Seedance 2.0 Fast VIP", minDuration: 4, maxDuration: 15, resolutions: ["720p"], maxVideos: 3 },
@@ -1105,64 +1177,102 @@ function buildJimengCanvasCliVideoModels(): VideoModelDefinition[] {
   );
 }
 
+/**
+ * 旧 CLI（`dreamina`）的视频模型。
+ *
+ * 型号集合以服务端白名单为准（后端探针同步回来的 `legacy.video`），这里只决定：
+ * - 常用型号的排列顺序与中文名（curated）；
+ * - 清单里多出来的长尾型号追加在末尾（label 用它的 `model_version` 本身）；
+ * - `legacy` 还没同步到（null）时，用 curated 的兜底档位/时长撑住下拉。
+ *
+ * 档位/时长有清单时以清单为准：旧 CLI 的本地校验比服务端严 —— 除 `seedance2.5`
+ * 与 `seedance2.0_vip` 外只放行 720p（`seedance2.5_flash` 也是 720p，以前误写成
+ * 720p/1080p/4k，选中 1080p 必然报错）。
+ */
 function buildJimengCliVideoModels(): VideoModelDefinition[] {
   const legacy = getLegacyJimengCatalog();
   const fromCli = new Map((legacy?.video ?? []).map((entry) => [entry.version, entry]));
+  const catalogVersions = legacy ? new Set(fromCli.keys()) : null;
 
-  const curated = [
-    { version: "seedance2.0fast", label: "Seedance 2.0 Fast", maxDuration: 15, resolutions: ["720p"] },
-    { version: "seedance2.0", label: "Seedance 2.0", maxDuration: 15, resolutions: ["720p"] },
-    { version: "seedance2.0fast_vip", label: "Seedance 2.0 Fast VIP", maxDuration: 15, resolutions: ["720p"] },
-    { version: "seedance2.0_vip", label: "Seedance 2.0 VIP", maxDuration: 15, resolutions: ["720p", "1080p", "4k"] },
-    { version: "seedance2.0mini", label: "Seedance 2.0 Mini", maxDuration: 15, resolutions: ["720p"] },
-    { version: "seedance2.5", label: "Seedance 2.5", maxDuration: 30, resolutions: ["480p", "720p", "1080p"] },
-    // `seedance2.5_flash` 只在服务端白名单里（`text2video -h` 1.4.21 没写），
-    // 型号由后端探针补进来；这里给出中文名与默认档位，实测 720p/1080p/4k、4–30 秒。
-    // 480p 在这个通道上不可用：服务端原话 `video_resolution 480p requires model_version seedance2.5`，
-    // 想要 480p 小样请用 `seedance2.5`（480p=12 积分/秒）。
-    { version: "seedance2.5_flash", label: "Seedance 2.5 Flash", maxDuration: 30, resolutions: ["720p", "1080p", "4k"] },
+  const curated: Array<{
+    version: string;
+    label: string;
+    minDuration: number;
+    maxDuration: number;
+    resolutions: string[];
+  }> = [
+    { version: "seedance2.6", label: "Seedance 2.6", minDuration: 4, maxDuration: 30, resolutions: ["720p"] },
+    { version: "seedance2.6_flash", label: "Seedance 2.6 Flash", minDuration: 4, maxDuration: 30, resolutions: ["720p"] },
+    { version: "seedance2.5", label: "Seedance 2.5", minDuration: 4, maxDuration: 30, resolutions: ["480p", "720p", "1080p"] },
+    { version: "seedance2.5_flash", label: "Seedance 2.5 Flash", minDuration: 4, maxDuration: 30, resolutions: ["720p"] },
+    { version: "seedance2.0_vip", label: "Seedance 2.0 VIP", minDuration: 4, maxDuration: 15, resolutions: ["720p", "1080p", "4k"] },
+    { version: "seedance2.0fast_vip", label: "Seedance 2.0 Fast VIP", minDuration: 4, maxDuration: 15, resolutions: ["720p"] },
+    { version: "seedance2.0fast", label: "Seedance 2.0 Fast", minDuration: 4, maxDuration: 15, resolutions: ["720p"] },
+    { version: "seedance2.0", label: "Seedance 2.0", minDuration: 4, maxDuration: 15, resolutions: ["720p"] },
+    { version: "seedance2.0mini", label: "Seedance 2.0 Mini", minDuration: 4, maxDuration: 15, resolutions: ["720p"] },
+    { version: "seedance1.0fast", label: "Seedance 1.0 Fast", minDuration: 5, maxDuration: 10, resolutions: ["720p"] },
+    { version: "wan3.0", label: "Wan 3.0", minDuration: 4, maxDuration: 15, resolutions: ["720p"] },
+    { version: "wan_3.0_prime", label: "Wan 3.0 Prime", minDuration: 4, maxDuration: 15, resolutions: ["720p"] },
+    { version: "happyhorse1.1", label: "HappyHorse 1.1", minDuration: 4, maxDuration: 15, resolutions: ["720p"] },
+    { version: "happyhorse_1.0", label: "HappyHorse 1.0", minDuration: 4, maxDuration: 15, resolutions: ["720p"] },
+    { version: "dreamina_happywan", label: "HappyWan", minDuration: 4, maxDuration: 45, resolutions: ["720p"] },
+    { version: "dreamina_happywan_prime", label: "HappyWan Prime", minDuration: 4, maxDuration: 45, resolutions: ["720p"] },
+    { version: "dreamina_vidu_q2", label: "Vidu Q2", minDuration: 4, maxDuration: 10, resolutions: ["720p"] },
+    { version: "dreamina_vidu_q3", label: "Vidu Q3", minDuration: 4, maxDuration: 16, resolutions: ["720p"] },
+    { version: "dreamina_yling_video_4", label: "Kling 4.0", minDuration: 4, maxDuration: 30, resolutions: ["720p"] },
+    { version: "dreamina_pixverse_7", label: "PixVerse V7", minDuration: 4, maxDuration: 60, resolutions: ["720p"] },
+    { version: "dreamina_dreamvideo", label: "DreamVideo", minDuration: 4, maxDuration: 15, resolutions: ["720p"] },
+    { version: "3.0_fast", label: "视频 3.0 Fast", minDuration: 5, maxDuration: 10, resolutions: ["720p"] },
+    { version: "3.0fast", label: "视频 3.0", minDuration: 5, maxDuration: 10, resolutions: ["720p"] },
   ];
-  const known = new Set(curated.map((item) => item.version));
+  // 清单在手就按清单过滤：服务端已经下线的型号不再出现在下拉里。
+  const visibleCurated = catalogVersions
+    ? curated.filter((item) => catalogVersions.has(item.version))
+    : curated;
+  const known = new Set(visibleCurated.map((item) => item.version));
   const extras = (legacy?.video ?? [])
     .filter((entry) => !known.has(entry.version) && entry.resolutions.length > 0)
     .map((entry) => ({
       version: entry.version,
       label: entry.version,
+      minDuration: entry.minDuration ?? 4,
       maxDuration: entry.maxDuration ?? 15,
       resolutions: entry.resolutions,
     }));
 
-  return [...curated, ...extras].map(({ version, label, maxDuration, resolutions }) => {
-    const entry = fromCli.get(version);
-    // CLI 的 `-h` 声明比手写表可信：它同时给出分辨率与时长上限。
-    const tiers = entry?.resolutions.length ? entry.resolutions : resolutions;
-    const limit = entry?.maxDuration ?? maxDuration;
-    const minDuration = entry?.minDuration ?? 4;
-    return {
-      id: `${JIMENG_CLI_PROVIDER_ID}/${version}`,
-      mediaType: "video" as const,
-      displayName: `即梦 CLI · ${label}`,
-      providerId: JIMENG_CLI_PROVIDER_ID,
-      // 同上：缺 profileId 会掉进通用档案，`multimodal2video` 的参考视频额度就判不出来。
-      profileId: "jimeng-cli",
-      description: `即梦 CLI · ${label}`,
-      expectedDurationMs: 300000,
-      aspectRatios: CUSTOM_ASPECT_RATIOS.map((value) => ({ value, label: value })),
-      defaultAspectRatio: "16:9",
-      durationOptions: Array.from(
-        { length: Math.max(1, limit - minDuration + 1) },
-        (_, index) => index + minDuration
-      ),
-      defaultDuration: 5,
-      resolutions: tiers.map((value) => ({ value, label: value.toUpperCase() })),
-      defaultResolution: tiers[0],
-      pricing: createPointsOnlyPricing(
-        ({ resolution, extraParams }) =>
-          jimengVideoCreditsPerSecond(version, resolution, tiers[0]) *
-          Math.max(1, Number(extraParams?.duration) || 5)
-      ),
-    };
-  });
+  return [...visibleCurated, ...extras].map(
+    ({ version, label, minDuration, maxDuration, resolutions }) => {
+      const entry = fromCli.get(version);
+      // CLI 的 `-h` 声明 / 服务端探针比兜底表可信：它同时给出分辨率与时长区间。
+      const tiers = entry?.resolutions.length ? entry.resolutions : resolutions;
+      const lower = entry?.minDuration ?? minDuration;
+      const upper = entry?.maxDuration ?? maxDuration;
+      return {
+        id: `${JIMENG_CLI_PROVIDER_ID}/${version}`,
+        mediaType: "video" as const,
+        displayName: `即梦 CLI · ${label}`,
+        providerId: JIMENG_CLI_PROVIDER_ID,
+        // 同上：缺 profileId 会掉进通用档案，`multimodal2video` 的参考视频额度就判不出来。
+        profileId: "jimeng-cli",
+        description: `即梦 CLI · ${label}`,
+        expectedDurationMs: 300000,
+        aspectRatios: CUSTOM_ASPECT_RATIOS.map((value) => ({ value, label: value })),
+        defaultAspectRatio: "16:9",
+        durationOptions: Array.from(
+          { length: Math.max(1, upper - lower + 1) },
+          (_, index) => index + lower
+        ),
+        defaultDuration: 5,
+        resolutions: tiers.map((value) => ({ value, label: value.toUpperCase() })),
+        defaultResolution: tiers[0],
+        pricing: createPointsOnlyPricing(
+          ({ resolution, extraParams }) =>
+            jimengVideoCreditsPerSecond(version, resolution, tiers[0]) *
+            Math.max(1, Number(extraParams?.duration) || 5)
+        ),
+      };
+    }
+  );
 }
 
 /**
@@ -1412,17 +1522,37 @@ function buildRunningHubCliAudioModels(): AudioModelDefinition[] {
 const JIMENG_CLI_IMAGE_ASPECT_RATIOS = ["21:9", "16:9", "3:2", "4:3", "1:1", "3:4", "2:3", "9:16"] as const;
 
 /**
- * 即梦图片各版本支持的档位 —— `resolution_type` 会被 CLI 严格校验:
- * 3.x 只有 1K/2K, 4.x~5.0 是 2K/4K, 5.0Pro 多一档 1.5K。
+ * 即梦图片各版本支持的档位兜底表 —— 只在「没有任何清单」时使用；
+ * 有 CLI 声明 / 服务端探针结果时一律以清单为准。
+ * 3.x 只有 1K/2K；5.5 / 5.0 Flash 是 1.5K/2K；5.0Pro 多一档 1.5K；
+ * Image2.x / Max / N 系是 1K/2K/4K（N-3.0 多一档 8K）。
  */
 function resolveJimengCliImageResolutions(version: string): string[] {
-  if (version === "3.0" || version === "3.1") {
-    return ["1k", "2k"];
+  switch (version) {
+    case "3.0":
+    case "3.1":
+    case "aesthetic8.2":
+      return ["1k", "2k"];
+    case "5.0Pro":
+      return ["1.5k", "2k", "4k"];
+    case "5.5":
+    case "5.0Flash":
+      return ["1.5k", "2k"];
+    case "N-3.0":
+      return ["1k", "2k", "4k", "8k"];
+    case "Image2":
+    case "Image2.5Flash":
+    case "Image2.5Pro":
+    case "Image2.6Flash":
+    case "Image2.6Pro":
+    case "ImageMax1.0":
+    case "N-2.1":
+    case "N-Pro":
+      return ["1k", "2k", "4k"];
+    default:
+      // 4.x 系、5.0、5.0lite、Anycook
+      return ["2k", "4k"];
   }
-  if (version === "5.0Pro") {
-    return ["1.5k", "2k", "4k"];
-  }
-  return ["2k", "4k"];
 }
 
 /**
@@ -1451,21 +1581,23 @@ const CANVAS_IMAGE_CURATION: ReadonlyArray<{
   label: string;
   fallbackTiers: string[];
 }> = [
-  { model: "seedream_5.5", label: "Seedream 5.5", fallbackTiers: ["1.5K", "2K"] },
+  { model: "seedream_5.5", label: "Seedream 5.5", fallbackTiers: ["1.5K", "2K", "3K"] },
   { model: "seedream_5.0_pro", label: "Seedream 5.0 Pro", fallbackTiers: ["1.5K", "2K", "4K"] },
+  { model: "high_aes_general_v50_flash", label: "Seedream 5.0 Flash", fallbackTiers: ["1.5K", "2K", "4K"] },
   { model: "seedream_5.0_lite", label: "Seedream 5.0 Lite", fallbackTiers: ["2K", "4K"] },
   { model: "seedream_4.7", label: "Seedream 4.7", fallbackTiers: ["1K", "2K", "4K"] },
-  { model: "seedream_4.6", label: "Seedream 4.6", fallbackTiers: ["2K", "4K"] },
   { model: "seedream_4.5", label: "Seedream 4.5", fallbackTiers: ["2K", "4K"] },
-  { model: "seedream_4.1", label: "Seedream 4.1", fallbackTiers: ["2K", "4K"] },
-  { model: "seedream_4.0", label: "Seedream 4.0", fallbackTiers: ["2K", "4K"] },
-  { model: "jm_image_model_lib_f", label: "GPT Image 2.5 Flash（高速）", fallbackTiers: ["1K", "2K", "4K"] },
+  { model: "jm_image_model_lib_26_s", label: "GPT Image 2.6 Pro（精细）", fallbackTiers: ["1K", "2K", "4K"] },
+  { model: "jm_image_model_lib_26_f", label: "GPT Image 2.6 Flash（高速）", fallbackTiers: ["1K", "2K", "4K"] },
   { model: "jm_image_model_lib_s", label: "GPT Image 2.5 Pro（精细）", fallbackTiers: ["1K", "2K", "4K"] },
+  { model: "jm_image_model_lib_f", label: "GPT Image 2.5 Flash（高速）", fallbackTiers: ["1K", "2K", "4K"] },
   { model: "jm_image_model_oa_it", label: "GPT Image 2（生成与编辑）", fallbackTiers: ["1K", "2K", "4K"] },
+  { model: "jm_image_model_gg_bp_3", label: "香蕉 3.0（8K 超清）", fallbackTiers: ["1K", "2K", "4K", "8K"] },
   { model: "jm_image_model_gg_bp_21", label: "香蕉 2.1（中文文字强）", fallbackTiers: ["1K", "2K", "4K"] },
   { model: "jm_image_model_gg_bp", label: "香蕉 Pro", fallbackTiers: ["1K", "2K", "4K"] },
+  { model: "jm_image_model_anycook", label: "Anycook 1.0", fallbackTiers: ["2K", "4K"] },
+  { model: "jimeng_smart_image_v1", label: "即梦 ImageMax 1.0", fallbackTiers: ["1K", "2K", "4K"] },
   { model: "jm_image_model_yc_mj82", label: "MJ 8.2", fallbackTiers: ["1K", "2K"] },
-  { model: "high_aes_general_v50_flash", label: "图片 5.0 Flash", fallbackTiers: ["1.5K", "2K"] },
 ];
 
 function buildJimengCanvasCliImageModels(): ImageModelDefinition[] {
@@ -1475,18 +1607,23 @@ function buildJimengCanvasCliImageModels(): ImageModelDefinition[] {
   );
 
   // 策展项在前，目录里多出来的（平台上新、我们还没登记）追加到末尾。
-  const known = new Set(CANVAS_IMAGE_CURATION.map((item) => item.model));
+  // 目录在手时按目录过滤策展项：平台已下线的型号（如 seedream 4.6/4.1/4.0）不再出现。
+  const catalogModels = catalog ? new Set(entries.keys()) : null;
+  const visibleCuration = catalogModels
+    ? CANVAS_IMAGE_CURATION.filter((item) => catalogModels.has(item.model))
+    : CANVAS_IMAGE_CURATION;
+  const known = new Set(visibleCuration.map((item) => item.model));
   const extras: Array<{ model: string; label: string; fallbackTiers: string[] }> = (
     catalog?.image ?? []
   )
     .filter((entry) => !known.has(entry.model) && entry.resolutions.length > 0)
     .map((entry) => ({
       model: entry.model,
-      label: entry.displayName,
+      label: entry.displayName || entry.model,
       fallbackTiers: entry.resolutions,
     }));
 
-  return [...CANVAS_IMAGE_CURATION, ...extras].map(({ model, label, fallbackTiers }) => {
+  return [...visibleCuration, ...extras].map(({ model, label, fallbackTiers }) => {
     const entry = entries.get(model);
     const tiers = entry?.resolutions.length ? entry.resolutions : fallbackTiers;
     const aspectRatios = entry?.aspectRatios.length ? entry.aspectRatios : [...JIMENG_CLI_IMAGE_ASPECT_RATIOS];
@@ -1538,37 +1675,267 @@ function buildJimengCanvasCliImageModels(): ImageModelDefinition[] {
 }
 
 /**
+ * 即梦短剧 CLI（`jimeng-novel`）的图片模型。
+ *
+ * 模型目录未登录时拉不到，先用 skill 文档里确认过的默认模型兜底；登录后由
+ * `jimeng_novel_model_catalog` 同步真实目录（含 `model describe` 的档位/参考上限）。
+ */
+const NOVEL_IMAGE_FALLBACK: ReadonlyArray<{
+  modelId: string;
+  name: string;
+  resolutions: string[];
+  maxImageReferences?: number;
+}> = [
+  {
+    modelId: "gpt_image_2_5_sunburst",
+    name: "智能图片 V2.5 Pro",
+    resolutions: ["1K", "2K", "4K"],
+    maxImageReferences: 16,
+  },
+];
+
+function buildJimengNovelCliImageModels(): ImageModelDefinition[] {
+  const catalog = getJimengNovelCatalog();
+  const entries = catalog?.image?.length
+    ? catalog.image.map((entry) => ({
+        modelId: entry.modelId,
+        name: entry.name,
+        resolutions: entry.resolutions,
+        aspectRatios: entry.aspectRatios,
+        fixedCount: entry.fixedCount ?? null,
+        maxPromptLength: entry.maxPromptLength,
+        maxImageReferences: entry.maxImageReferences ?? entry.maxReferences,
+      }))
+    : NOVEL_IMAGE_FALLBACK.map((entry) => ({
+        ...entry,
+        aspectRatios: [] as string[],
+        fixedCount: null as number | null,
+        maxPromptLength: undefined as number | undefined,
+      }));
+
+  return entries.map((entry) => {
+    const tiers = entry.resolutions.length > 0 ? entry.resolutions : ["2K"];
+    const aspectRatios =
+      entry.aspectRatios.length > 0
+        ? entry.aspectRatios
+        : [...CUSTOM_ASPECT_RATIOS];
+    const fixedCount = entry.fixedCount ?? null;
+    const countUpperBound = fixedCount
+      ? 1
+      : Math.max(1, Math.min(IMAGE_GENERATION_COUNT_MAX, 4));
+    return {
+      id: `${JIMENG_NOVEL_CLI_PROVIDER_ID}/${entry.modelId}`,
+      mediaType: "image" as const,
+      displayName: `即梦短剧 CLI · ${entry.name}`,
+      providerId: JIMENG_NOVEL_CLI_PROVIDER_ID,
+      description: `即梦短剧 CLI · ${entry.name}`,
+      eta: "1min",
+      expectedDurationMs: 180000,
+      defaultAspectRatio: aspectRatios.includes("1:1") ? "1:1" : aspectRatios[0],
+      defaultResolution: tiers.find((tier) => tier.toLowerCase() === "2k") ?? tiers[0],
+      aspectRatios: aspectRatios.map((value) => ({ value, label: value })),
+      resolutions: tiers.map((value) => ({ value, label: value })),
+      ...(fixedCount ? { imagesPerCountUnit: fixedCount } : {}),
+      maxImageCountUnits: countUpperBound,
+      ...(entry.maxPromptLength ? { maxPromptLength: entry.maxPromptLength } : {}),
+      ...(entry.maxImageReferences ? { maxReferenceImages: entry.maxImageReferences } : {}),
+      resolveRequest: ({ referenceImageCount }) => ({
+        requestModel: `${JIMENG_NOVEL_CLI_PROVIDER_ID}/${entry.modelId}`,
+        modeLabel: referenceImageCount > 0 ? "参考生图" : "文生图",
+      }),
+    };
+  });
+}
+
+const NOVEL_VIDEO_FALLBACK: ReadonlyArray<{
+  modelId: string;
+  name: string;
+  durations: number[];
+  resolutions: string[];
+  maxImageReferences?: number;
+  maxVideoReferences?: number;
+}> = [
+  {
+    modelId: "Seedance_2.5",
+    name: "Seedance 2.5",
+    durations: Array.from({ length: 27 }, (_, index) => index + 4),
+    resolutions: ["480p", "720p", "1080p", "4k"],
+    maxImageReferences: 30,
+    maxVideoReferences: 10,
+  },
+  {
+    modelId: "Seedance_2.5_flash",
+    name: "Seedance 2.5 Flash",
+    durations: Array.from({ length: 27 }, (_, index) => index + 4),
+    resolutions: ["480p", "720p"],
+    maxImageReferences: 10,
+    maxVideoReferences: 5,
+  },
+  {
+    modelId: "Seedance_2.0_mini",
+    name: "Seedance 2.0 mini",
+    durations: Array.from({ length: 12 }, (_, index) => index + 4),
+    resolutions: ["480p", "720p"],
+    maxImageReferences: 9,
+    maxVideoReferences: 3,
+  },
+];
+
+function buildJimengNovelCliVideoModels(): VideoModelDefinition[] {
+  const catalog = getJimengNovelCatalog();
+  const entries = catalog?.video?.length
+    ? catalog.video.map((entry) => ({
+        modelId: entry.modelId,
+        name: entry.name,
+        durations: entry.durations,
+        resolutions: entry.resolutions,
+        aspectRatios: entry.aspectRatios,
+        maxImageReferences: entry.maxImageReferences ?? entry.maxReferences,
+        maxVideoReferences: entry.maxVideoReferences,
+        maxAudioReferences: entry.maxAudioReferences,
+      }))
+    : NOVEL_VIDEO_FALLBACK.map((entry) => ({
+        ...entry,
+        aspectRatios: [] as string[],
+        maxAudioReferences: undefined as number | undefined,
+      }));
+
+  return entries.map((entry) => {
+    const durationOptions = entry.durations.length
+      ? entry.durations
+      : Array.from({ length: 12 }, (_, index) => index + 4);
+    const tiers = entry.resolutions.length ? entry.resolutions : ["720p"];
+    const aspectRatios = entry.aspectRatios.length
+      ? CUSTOM_ASPECT_RATIOS.filter((value) => entry.aspectRatios.includes(value))
+      : [...CUSTOM_ASPECT_RATIOS];
+    return {
+      id: `${JIMENG_NOVEL_CLI_PROVIDER_ID}/${entry.modelId}`,
+      mediaType: "video" as const,
+      displayName: `即梦短剧 CLI · ${entry.name}`,
+      providerId: JIMENG_NOVEL_CLI_PROVIDER_ID,
+      profileId: "jimeng-novel",
+      description: `即梦短剧 CLI · ${entry.name}`,
+      expectedDurationMs: 600000,
+      aspectRatios: (aspectRatios.length ? aspectRatios : CUSTOM_ASPECT_RATIOS).map((value) => ({
+        value,
+        label: value,
+      })),
+      defaultAspectRatio: "16:9",
+      durationOptions,
+      defaultDuration: durationOptions.includes(5) ? 5 : durationOptions[0],
+      resolutions: tiers.map((value) => ({ value, label: value.toUpperCase() })),
+      defaultResolution: tiers.includes("720p") ? "720p" : tiers[0],
+      ...(entry.maxImageReferences ? { maxReferenceImages: entry.maxImageReferences } : {}),
+      ...(entry.maxVideoReferences ? { maxReferenceVideos: entry.maxVideoReferences } : {}),
+    };
+  });
+}
+
+function buildJimengNovelCliAudioModels(): AudioModelDefinition[] {
+  const catalog = getJimengNovelCatalog();
+  const entries = catalog?.audio ?? [];
+  return entries.map((entry) => {
+    const kind = entry.audioKind === "music" ? ("music" as const) : ("speech" as const);
+    const isSeedAudio = /seed.?audio|seeda/i.test(`${entry.modelId} ${entry.name}`);
+    const scenarios = isSeedAudio
+      ? [
+          {
+            value: "omni-dubbing" as const,
+            label: "全能配音",
+            needsVoice: false,
+            maxReferenceAudio: entry.maxAudioReferences ?? 3,
+            maxReferenceImages: entry.maxImageReferences ?? 1,
+            maxReferenceVideo: entry.maxVideoReferences ?? 1,
+          },
+          {
+            value: "text-reading" as const,
+            label: "文本朗读",
+            needsVoice: true,
+            maxReferenceAudio: entry.maxAudioReferences ?? 1,
+          },
+        ]
+      : undefined;
+    return {
+      id: `${JIMENG_NOVEL_CLI_PROVIDER_ID}/${entry.modelId}`,
+      mediaType: "audio" as const,
+      displayName: `即梦短剧 CLI · ${entry.name}`,
+      providerId: JIMENG_NOVEL_CLI_PROVIDER_ID,
+      description: `即梦短剧 CLI · ${entry.name}`,
+      audioKind: kind,
+      family: "other" as const,
+      jimengAudio: {
+        model: entry.modelId,
+        mode: kind === "music" ? "music" : "tts",
+        scenarios,
+        supportsVoice: kind === "speech",
+        requiresVoice: false,
+        ...(entry.targetLanguages?.length ? { targetLanguages: entry.targetLanguages } : {}),
+        ...(kind === "music"
+          ? { duration: { min: 30, max: 360, step: 1, default: 30 } }
+          : {}),
+        maxPromptLength: entry.maxPromptLength ?? 3000,
+        vipRequired: entry.vipRequired,
+      },
+      formatOptions: kind === "speech" ? ["mp3", "wav"] : undefined,
+      defaultFormat: kind === "speech" ? "mp3" : undefined,
+      ...(kind === "music"
+        ? {
+            musicProtocol: "generic" as const,
+            musicLengthOptionsMs: [30000, 60000, 120000, 180000, 360000],
+            defaultMusicLengthMs: 30000,
+          }
+        : {}),
+    };
+  });
+}
+
+/**
  * 旧 CLI（`dreamina`）的图片模型。
  *
- * 它没有 `model list`，模型与档位只写在 `dreamina text2image -h` 的说明里，由后端
- * `jimeng_cli_model_catalog` 解析成 `{ version, resolutions }`。这里只保留顺序与中文名，
- * 档位以那条声明为准；解析失败（CLI 未装 / 版本太老）时退回 `resolveJimengCliImageResolutions`。
+ * 它没有 `model list`，型号与档位由后端 `jimeng_cli_model_catalog` 解析 `-h` 并用
+ * 服务端白名单 + 探针补齐后下发（`legacy.image`）。这里只保留顺序与中文名：
+ * - 清单在手时按清单过滤策展项（服务端已下线的 4.6/4.1/4.0 不再出现），
+ *   清单里多出来的型号追加在末尾（`图片 ${version}`）；
+ * - 还没同步到（`legacy == null`）时用内置策展表兜底，档位走
+ *   `resolveJimengCliImageResolutions`。
  */
 function buildJimengCliImageModels(): ImageModelDefinition[] {
   const legacy = getLegacyJimengCatalog();
   const fromCli = new Map((legacy?.image ?? []).map((entry) => [entry.version, entry]));
+  const catalogVersions = legacy ? new Set(fromCli.keys()) : null;
 
   const curated = [
+    { version: "5.5", label: "图片 5.5" },
     { version: "5.0Pro", label: "图片 5.0 Pro" },
     { version: "5.0", label: "图片 5.0" },
-    // `5.0lite` / `4.8` 一直没写进 CLI 的 `-h` 文本（1.4.21 还停在 5.0Pro），
-    // 但服务端早就支持了 —— 型号清单由后端探针补进来，这里提前给出中文名与顺序。
+    { version: "5.0Flash", label: "图片 5.0 Flash" },
     { version: "5.0lite", label: "图片 5.0 Lite" },
     { version: "4.8", label: "图片 4.8" },
     { version: "4.7", label: "图片 4.7" },
-    { version: "4.6", label: "图片 4.6" },
     { version: "4.5", label: "图片 4.5" },
-    { version: "4.1", label: "图片 4.1" },
-    { version: "4.0", label: "图片 4.0" },
+    { version: "Image2.6Pro", label: "图片 2.6 Pro" },
+    { version: "Image2.6Flash", label: "图片 2.6 Flash" },
+    { version: "Image2.5Pro", label: "图片 2.5 Pro" },
+    { version: "Image2.5Flash", label: "图片 2.5 Flash" },
+    { version: "ImageMax1.0", label: "图片 Max 1.0" },
+    { version: "Image2", label: "图片 2" },
+    { version: "N-3.0", label: "图片 N-3.0" },
+    { version: "N-Pro", label: "图片 N-Pro" },
+    { version: "N-2.1", label: "图片 N-2.1" },
+    { version: "Anycook", label: "图片 Anycook" },
+    { version: "aesthetic8.2", label: "图片美学 8.2" },
     { version: "3.1", label: "图片 3.1" },
     { version: "3.0", label: "图片 3.0" },
   ];
-  const known = new Set(curated.map((item) => item.version));
+  const visibleCurated = catalogVersions
+    ? curated.filter((item) => catalogVersions.has(item.version))
+    : curated;
+  const known = new Set(visibleCurated.map((item) => item.version));
   const extras = (legacy?.image ?? [])
     .filter((entry) => !known.has(entry.version) && entry.resolutions.length > 0)
     .map((entry) => ({ version: entry.version, label: `图片 ${entry.version}` }));
 
-  return [...curated, ...extras].map(({ version, label }) => {
+  return [...visibleCurated, ...extras].map(({ version, label }) => {
     const declared = fromCli.get(version)?.resolutions ?? [];
     const tiers = declared.length ? declared : resolveJimengCliImageResolutions(version);
     return {
@@ -1667,12 +2034,16 @@ export function resolveImageModelResolution(
 }
 
 export function getModelProvider(providerId: string): ModelProviderDefinition {
+  if (providerId === CODEX_PROVIDER.id) return CODEX_PROVIDER;
   if (providerId === WAN_CLI_PROVIDER_ID) return wanCliProvider;
   if (providerId === JIMENG_CLI_PROVIDER_ID) {
     return JIMENG_CLI_PROVIDER;
   }
   if (providerId === JIMENG_CANVAS_CLI_PROVIDER_ID) {
     return JIMENG_CANVAS_CLI_PROVIDER;
+  }
+  if (providerId === JIMENG_NOVEL_CLI_PROVIDER_ID) {
+    return JIMENG_NOVEL_CLI_PROVIDER;
   }
   if (providerId === RUNNINGHUB_CLI_PROVIDER_ID) {
     return RUNNINGHUB_CLI_PROVIDER;

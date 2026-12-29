@@ -261,6 +261,13 @@ export interface JimengAudioProfile {
    * 不选音色提交会被平台拒掉。带场景的模型按场景判断（见 `scenarios[].needsVoice`）。
    */
   requiresVoice?: boolean;
+  /**
+   * 配音支持的目标语言（`model describe` 的 `targetLanguages`）。
+   *
+   * Seed Audio 1.5 的 dubbing 任务必须显式传 `target_language`，漏传会被平台以
+   * INVALID_ARGUMENT 拒掉；没有这项的模型不显示语言选择。
+   */
+  targetLanguages?: Array<{ value: string; label: string }>;
   /** music 的时长区间（秒）。 */
   duration?: { min: number; max: number; step: number; default: number };
   /** 提示词长度上限（字），来自 CLI 的 `--prompt` 声明。 */

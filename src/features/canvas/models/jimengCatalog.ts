@@ -87,7 +87,7 @@ export function useJimengCatalogRevision(): number {
  * 它和画布 CLI 的目录分开拉：`dreamina` 可能没装（只有画布 CLI），这时这里失败、
  * 画布 CLI 的目录照样能用。
  */
-async function loadLegacyCatalog(forceRefresh = false): Promise<void> {
+async function loadLegacyCatalogOnce(forceRefresh: boolean): Promise<void> {
   const executable = useSettingsStore.getState().jimengCli.executable?.trim();
   if (!executable) {
     return;
@@ -104,6 +104,43 @@ async function loadLegacyCatalog(forceRefresh = false): Promise<void> {
   } catch {
     // 未安装 / 版本太老解析不出来 —— 都退回内置表。
   }
+}
+
+let legacyInFlight: Promise<void> | null = null;
+let legacyForcedInFlight: Promise<void> | null = null;
+
+/**
+ * 旧 CLI 清单同一时刻只允许一次在途请求。
+ *
+ * 启动时 `bootstrapJimengCatalog()` 会先拉一次（缓存过期就是一次全量探测，几十个进程）；
+ * 如果这时画布 CLI 正好升级完，`refreshJimengCatalog()` 又会强制拉一次 ——
+ * 以前两次并发跑，探测进程翻倍、互相拖慢。现在强制刷新排到在途请求之后，
+ * 而且那次的结果已经写进缓存，第二次只补元信息，很快。
+ */
+function loadLegacyCatalog(forceRefresh = false): Promise<void> {
+  if (forceRefresh) {
+    if (legacyForcedInFlight) {
+      return legacyForcedInFlight;
+    }
+    const waitFor = legacyInFlight ?? Promise.resolve();
+    const forced = waitFor.then(() => loadLegacyCatalogOnce(true));
+    legacyForcedInFlight = forced.finally(() => {
+      legacyForcedInFlight = null;
+    });
+    return legacyForcedInFlight;
+  }
+  // 非强制：已有强制刷新在途/排队时直接复用它（它本身就是一次完整拉取）。
+  if (legacyForcedInFlight) {
+    return legacyForcedInFlight;
+  }
+  if (legacyInFlight) {
+    return legacyInFlight;
+  }
+  const run = loadLegacyCatalogOnce(false);
+  legacyInFlight = run.finally(() => {
+    legacyInFlight = null;
+  });
+  return legacyInFlight;
 }
 
 let inFlight: Promise<void> | null = null;
@@ -155,11 +192,16 @@ export function bootstrapJimengCatalog(): Promise<void> {
     }
   })();
 
-  void loadLegacyCatalog();
-
-  inFlight = loadCatalog(false).finally(() => {
-    inFlight = null;
-  });
+  inFlight = (async () => {
+    try {
+      await loadCatalog(false);
+    } finally {
+      inFlight = null;
+      // 画布目录拉完再启动旧 CLI 的型号同步：旧 CLI 首次同步会同时起多个探针进程，
+      // 和画布的 `model ls` 并行时会把后者拖到超时（整组模型拉空）。
+      void loadLegacyCatalog();
+    }
+  })();
   return inFlight;
 }
 
@@ -171,7 +213,15 @@ export function bootstrapJimengCatalog(): Promise<void> {
  * `loadLegacyCatalog` 吞掉，不影响画布侧的结果。
  */
 export async function refreshJimengCatalog(): Promise<void> {
-  await Promise.all([loadCatalog(true), loadLegacyCatalog(true)]);
+  // 先拉画布目录（3 次很快的 `model ls`），再拉旧 CLI（几十个探针进程，会明显拖慢同时进行的
+  // CLI 调用）—— 两者并行时旧 CLI 的探针风暴曾把画布的视频清单拖到超时，整组视频模型消失。
+  await loadCatalog(true);
+  await loadLegacyCatalog(true);
+}
+
+/** 只强制刷新旧 CLI（`dreamina`）的型号清单：旧 CLI 升级后调用，不重拉画布目录。 */
+export async function refreshLegacyJimengCatalog(): Promise<void> {
+  await loadLegacyCatalog(true);
 }
 
 /**

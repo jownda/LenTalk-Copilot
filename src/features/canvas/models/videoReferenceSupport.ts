@@ -84,7 +84,7 @@ export function resolveVideoReferenceSupport(
 ): VideoReferenceSupport {
   // 即梦画布 CLI 的额度按模型走，协议表里登记不了：目录没同步到就当不支持，
   // 宁可少标一次，也不要在提示里骗用户「视频会被提交」。
-  if (profileId === 'jimeng-canvas') {
+  if (profileId === 'jimeng-canvas' || profileId === 'jimeng-novel') {
     const declared = Math.floor(Number(modelMaxVideos) || 0);
     return declared > 0 ? { supported: true, maxVideos: declared } : UNSUPPORTED;
   }

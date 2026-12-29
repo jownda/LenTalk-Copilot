@@ -81,6 +81,178 @@ async function resolveBridge(forceDiscover = false) {
   return null;
 }
 
+/* ------------------------------------------------------------------ *
+ * 抖音作品页：只取「一条」完整视频（画面和声音在同一份 mp4 里）
+ *
+ * 为什么需要这一段：抖音网页播放器走 DASH，画面轨与声音轨是**两个**独立地址，
+ * 分别喂给 MSE 播放。扩展的页面扫描只能看到这两条残轨，于是入库后素材库里
+ * 多出「只有画面」和「只有声音」两个文件 —— 两个都用不了。
+ * 本机桥（LenTalk v1.2.88 的 POST /assets）一个请求只落一个文件、没有合并能力，
+ * 所以合并必须在**取字节之前**完成：直接拿抖音分享页里的整条无水印直链
+ * （`…/aweme/v1/play/?video_id=…`，本身就是音视频一体的 mp4），只上传这一条。
+ *
+ * 分享页只对**移动端 UA** 返回带数据的 SSR 页：桌面 UA 拿到的是一个 JS 壳。
+ * 2026-12-29 实测（同一作品）：桌面 UA 72914 字节、不含 `_ROUTER_DATA`；
+ * iPhone UA 71516 字节、含 `_ROUTER_DATA` 与 `play_addr`。
+ * MV3 里 fetch 自己带的 User-Agent 会被丢掉（实测返回 6333 字节的另一份壳），
+ * 只有 declarativeNetRequest 的会话规则改 UA 有效 —— 实测这条规则**对扩展
+ * 自己的 fetch 同样生效**（71516 字节、有 `_ROUTER_DATA`）。所以要这条权限。
+ * ------------------------------------------------------------------ */
+
+const DOUYIN_MOBILE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1';
+
+/** 会话规则的固定 id，装规则前先按它删一遍，避免反复叠加。 */
+const DOUYIN_RULE_ID = 7601;
+
+/** 作品解析结果的进程内缓存（service worker 被回收后自然失效，不影响正确性）。 */
+const douyinCache = new Map();
+
+/**
+ * 给 iesdouyin.com 的请求换上移动端 UA。
+ * 失败不抛：拿不到 UA 只是拿不到合并直链，扩展其余功能照旧能用。
+ */
+async function ensureDouyinUserAgentRule() {
+  if (!chrome.declarativeNetRequest) return false;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [DOUYIN_RULE_ID],
+      addRules: [
+        {
+          id: DOUYIN_RULE_ID,
+          priority: 1,
+          action: {
+            type: 'modifyHeaders',
+            requestHeaders: [{ header: 'user-agent', operation: 'set', value: DOUYIN_MOBILE_UA }],
+          },
+          condition: { urlFilter: '||iesdouyin.com', resourceTypes: ['xmlhttprequest'] },
+        },
+      ],
+    });
+    return true;
+  } catch (error) {
+    console.warn('[LenTalk 素材捕手] 抖音 UA 规则设置失败：', error);
+    return false;
+  }
+}
+
+/** 从作品页地址里认作品号：/video/<id>、/note/<id>、?modal_id=<id>、/share/video/<id>。 */
+function extractDouyinAwemeId(url) {
+  const text = String(url || '');
+  const patterns = [/\/video\/(\d{6,})/, /\/note\/(\d{6,})/, /modal_id=(\d{6,})/, /\/share\/video\/(\d{6,})/];
+  for (const pattern of patterns) {
+    const matched = text.match(pattern);
+    if (matched) return matched[1];
+  }
+  return '';
+}
+
+/**
+ * 把页面里的 `_ROUTER_DATA = {…}` 解析成对象。
+ *
+ * 不用正则抠 `{.*}`：这段 JSON 里句子、标题都带中文标点与转义引号，贪婪匹配会截错。
+ * 按花括号配对扫一遍、并跳过字符串内部的括号，才能稳定收尾。
+ */
+function parseRouterData(html) {
+  const text = String(html || '');
+  const anchor = text.indexOf('_ROUTER_DATA');
+  if (anchor < 0) return null;
+  const start = text.indexOf('{', anchor);
+  if (start < 0) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let end = -1;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === '{') depth += 1;
+    else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        end = index;
+        break;
+      }
+    }
+  }
+  if (end < 0) return null;
+  try {
+    return JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+/** `_ROUTER_DATA.loaderData` 里挑出带 videoInfoRes 的那一页。 */
+function pickDouyinItem(router) {
+  const loaderData = router && router.loaderData;
+  if (!loaderData || typeof loaderData !== 'object') return null;
+  for (const value of Object.values(loaderData)) {
+    const list = value && value.videoInfoRes && value.videoInfoRes.item_list;
+    if (Array.isArray(list) && list.length > 0) return list[0];
+  }
+  return null;
+}
+
+/**
+ * 解析作品页 → 一条无水印整段视频。
+ * 返回 null 表示「这个页面没有可合并的视频」（图文作品、或数据没出来）。
+ */
+async function resolveDouyinItem(pageUrl) {
+  const awemeId = extractDouyinAwemeId(pageUrl);
+  if (!awemeId) throw new Error('没能从地址里认出抖音作品号');
+
+  const cached = douyinCache.get(awemeId);
+  if (cached) return cached;
+
+  await ensureDouyinUserAgentRule();
+
+  let response;
+  try {
+    response = await fetch(`https://www.iesdouyin.com/share/video/${awemeId}/`, { cache: 'no-store' });
+  } catch (error) {
+    throw new Error(`抖音分享页取不到：${describeBackgroundFailure(error)}`);
+  }
+  if (!response.ok) throw new Error(`抖音分享页返回 HTTP ${response.status}`);
+
+  const html = await response.text();
+  const item = pickDouyinItem(parseRouterData(html));
+  if (!item) throw new Error('抖音分享页没有返回作品数据（可能要先在浏览器里打开一次这个作品）');
+
+  const images = Array.isArray(item.images) ? item.images : [];
+  const playList = (item.video && item.video.play_addr && item.video.play_addr.url_list) || [];
+  const rawUrl = playList.find((entry) => typeof entry === 'string' && entry) || '';
+  // playwm 是带水印的那条；换成 play 即无水印、且仍是音视频一体的 mp4。
+  const videoUrl = rawUrl.replace('/playwm/', '/play/').replace('playwm', 'play');
+  const coverList =
+    (item.video && item.video.cover && item.video.cover.url_list) ||
+    (item.video && item.video.origin_cover && item.video.origin_cover.url_list) ||
+    [];
+  const durationMs = Number(item.video && item.video.duration) || 0;
+  const author = (item.author && item.author.nickname) || '';
+
+  const info = {
+    awemeId,
+    title: String(item.desc || ''),
+    author,
+    videoUrl: images.length > 0 ? '' : videoUrl,
+    cover: coverList.find((entry) => typeof entry === 'string' && entry) || '',
+    width: Number(item.video && item.video.width) || 0,
+    height: Number(item.video && item.video.height) || 0,
+    durationSeconds: Math.round(durationMs / 1000) || 0,
+    isImagePost: images.length > 0,
+  };
+  douyinCache.set(awemeId, info);
+  return info;
+}
+
 async function loadLibrary(bridge) {
   const response = await fetch(bridgeUrl(bridge.port, '/library'), { cache: 'no-store' });
   if (!response.ok) {
@@ -638,6 +810,30 @@ safeRegister('消息通道', () => {
           return;
         }
         sendResponse({ ok: false, error: (result && result.error) || '取字节失败' });
+      })();
+      return true;
+    }
+
+    /**
+     * 抖音作品页：把「画面轨 + 声音轨」换成一条完整无水印视频。
+     *
+     * 合并只能在取字节之前做（本机桥没有合并能力，见文件上方那段长注释），
+     * 所以由 popup 开扫描时来问一句，拿到直链后自己替换网格里的条目。
+     * 这里只负责解析，不落任何文件。
+     */
+    if (message?.type === 'lentalk:douyin') {
+      (async () => {
+        const pageUrl = typeof message.pageUrl === 'string' ? message.pageUrl : '';
+        if (!pageUrl) {
+          sendResponse({ ok: false, error: '没有页面地址' });
+          return;
+        }
+        try {
+          const info = await resolveDouyinItem(pageUrl);
+          sendResponse({ ok: true, info });
+        } catch (error) {
+          sendResponse({ ok: false, error: String(error?.message ?? error) });
+        }
       })();
       return true;
     }
@@ -1218,9 +1414,13 @@ if (chrome.contextMenus?.onShown) {
 safeRegister('安装/更新钩子', () => {
   chrome.runtime.onInstalled.addListener(() => {
     void buildContextMenus({ force: true });
+    // 抖音 UA 规则是会话级的：装好扩展、浏览器重启后都要补一遍。
+    void ensureDouyinUserAgentRule();
   });
 });
 
 // service worker 每次冷启动都补一次菜单：浏览器重启后菜单不会自己回来。
 void buildContextMenus();
+// 同理，会话级的抖音 UA 规则也会随浏览器重启消失，冷启动时补装。
+void ensureDouyinUserAgentRule();
 

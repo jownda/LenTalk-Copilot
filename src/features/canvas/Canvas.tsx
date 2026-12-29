@@ -9,6 +9,7 @@ import {
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   ReactFlow,
   Background,
@@ -61,6 +62,7 @@ import {
 } from "@/features/canvas/application/uploadBatchPlacement";
 import { prepareNodeImage, prepareNodeImageFromFile } from "@/features/canvas/application/imageData";
 import { isLocalAbsoluteMediaPath, persistVideoLocally } from "@/features/canvas/application/mediaPersistence";
+import { isVideoMediaOutputPath } from "@/features/canvas/application/mediaOutputKind";
 import {
   normalizeMediaPathKey,
   rememberMediaRename,
@@ -1118,6 +1120,7 @@ export function Canvas() {
   const lastContextPasteAtRef = useRef(0);
   const activeGenerationPollNodeIdsRef = useRef(new Set<string>());
   const activeVideoRecoveryNodeIdsRef = useRef(new Set<string>());
+  const activeJimengAudioRecoveryNodeIdsRef = useRef(new Set<string>());
   const recoveryPollerCountRef = useRef(0);
   const recoveryMountedRef = useRef(true);
 
@@ -2135,6 +2138,7 @@ export function Canvas() {
             providerId &&
             !model.startsWith("jimeng-cli/") &&
             !model.startsWith("jimeng-canvas/") &&
+            !model.startsWith("jimeng-novel/") &&
             !model.startsWith("wan-cli/")
           ) {
             const providerApiKey = apiKeys[providerId] ?? "";
@@ -2382,6 +2386,201 @@ export function Canvas() {
       })();
     }
   }, [processingRevision, updateNodeDataTransient]);
+
+  // 即梦短剧音频提交成功后，Rust 会广播 runId/threadId；立即写进结果节点并随项目保存，
+  // 这样即便随后闪退，节点上也有原任务号，重启后只续查不重提。
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{
+      generationToken?: string;
+      runId?: string;
+      threadId?: string;
+      teamId?: string | null;
+    }>("jimeng-novel-audio://submitted", (event) => {
+      const payload = event.payload;
+      if (!payload?.generationToken || !payload.runId || !payload.threadId) return;
+      const node = useCanvasStore.getState().nodes.find((item) => {
+        if (item.type !== CANVAS_NODE_TYPES.audio) return false;
+        const data = item.data as Record<string, unknown>;
+        const request = data.generationRequest as { extraParams?: unknown } | undefined;
+        const extra =
+          request?.extraParams && typeof request.extraParams === "object"
+            ? (request.extraParams as Record<string, unknown>)
+            : undefined;
+        return extra?.jimeng_generation_token === payload.generationToken;
+      });
+      if (!node) return;
+      updateNodeData(node.id, {
+        jimengRunId: payload.runId,
+        jimengThreadId: payload.threadId,
+        ...(payload.teamId ? { jimengTeamId: payload.teamId } : {}),
+      });
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch((error) => {
+        console.warn("[JimengAudioRecovery] failed to listen submit event", error);
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [updateNodeData]);
+
+  // 即梦短剧音频：Rust 侧提交成功后已把 runId/threadId 落盘；应用闪退重启后
+  // 这里只按结果节点里的 generationToken 续查原任务，不重新提交、不重复扣费。
+  useEffect(() => {
+    const pendingJimengAudioNodes = useCanvasStore.getState().nodes.filter((node) => {
+      if (node.type !== CANVAS_NODE_TYPES.audio) return false;
+      const data = node.data as Record<string, unknown>;
+      if (data.isGenerating !== true) return false;
+      if (typeof data.generationJobId === "string" && data.generationJobId.length > 0) return false;
+      // 本次运行会话刚发起的任务由节点自身负责，跳过避免重复提交/查询。
+      if (data.generationClientSessionId === CURRENT_RUNTIME_SESSION_ID) return false;
+      const request = data.generationRequest as
+        | { kind?: unknown; model?: unknown; extraParams?: unknown }
+        | undefined;
+      if (!request || typeof request !== "object" || request.kind !== "audio") return false;
+      const extraParams =
+        request.extraParams && typeof request.extraParams === "object"
+          ? (request.extraParams as Record<string, unknown>)
+          : undefined;
+      const token = extraParams?.jimeng_generation_token;
+      if (typeof token !== "string" || !token.trim()) return false;
+      const model = typeof request.model === "string" ? request.model : "";
+      const providerId =
+        typeof data.generationProviderId === "string"
+          ? data.generationProviderId
+          : (model.split("/")[0] ?? "");
+      return providerId === "jimeng-novel" || model.startsWith("jimeng-novel/");
+    });
+
+    for (const pendingNode of pendingJimengAudioNodes) {
+      if (activeJimengAudioRecoveryNodeIdsRef.current.has(pendingNode.id)) continue;
+      const recoveryData = pendingNode.data as Record<string, unknown>;
+      const initialRequest = recoveryData.generationRequest as
+        | { kind?: unknown; model?: unknown; extraParams?: unknown }
+        | undefined;
+      const initialExtra =
+        initialRequest?.extraParams && typeof initialRequest.extraParams === "object"
+          ? (initialRequest.extraParams as Record<string, unknown>)
+          : undefined;
+      const generationToken =
+        typeof initialExtra?.jimeng_generation_token === "string"
+          ? initialExtra.jimeng_generation_token.trim()
+          : "";
+      if (!generationToken) continue;
+      const modelId = typeof initialRequest?.model === "string" ? initialRequest.model : "";
+      const providerId =
+        typeof recoveryData.generationProviderId === "string"
+          ? recoveryData.generationProviderId
+          : (modelId.split("/")[0] ?? "jimeng-novel");
+      activeJimengAudioRecoveryNodeIdsRef.current.add(pendingNode.id);
+      void (async () => {
+        const startedAt = Date.now();
+        let acquiredSlot = false;
+        try {
+          while (
+            recoveryMountedRef.current &&
+            recoveryPollerCountRef.current >= MAX_RECOVERY_POLLERS
+          ) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+          }
+          if (!recoveryMountedRef.current) return;
+          recoveryPollerCountRef.current += 1;
+          acquiredSlot = true;
+
+          while (
+            recoveryMountedRef.current &&
+            Date.now() - startedAt < MAX_RECOVERY_DURATION_MS
+          ) {
+            const currentNode = useCanvasStore.getState().nodes.find((node) => node.id === pendingNode.id);
+            const currentData = currentNode?.data as Record<string, unknown> | undefined;
+            if (!currentNode || currentData?.isGenerating !== true) return;
+
+            const outcome = await canvasAiGateway.recoverJimengNovelAudio?.(generationToken);
+            if (!outcome) {
+              const message = "当前版本不支持自动续查即梦短剧任务";
+              recordGenerationOutcome({
+                nodeId: pendingNode.id,
+                kind: "audio",
+                providerId,
+                modelId,
+                status: "failed",
+                errorMessage: message,
+              });
+              updateNodeData(pendingNode.id, {
+                isGenerating: false,
+                generationStartedAt: null,
+                generationClientSessionId: null,
+                generationError: message,
+                generationErrorDetails: message,
+              });
+              return;
+            }
+            if (outcome.status === "running") {
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 2000));
+              continue;
+            }
+            if (outcome.status === "succeeded" && outcome.path) {
+              const localPath = outcome.path;
+              const isVideo = isVideoMediaOutputPath(localPath);
+              recordGenerationOutcome({
+                nodeId: pendingNode.id,
+                kind: isVideo ? "video" : "audio",
+                providerId,
+                modelId,
+                status: "succeeded",
+              });
+              updateNodeData(pendingNode.id, {
+                sourcePath: localPath,
+                mediaType: isVideo ? "video" : "audio",
+                generationResultProtected: true,
+                isGenerating: false,
+                generationStartedAt: null,
+                generationJobId: null,
+                generationClientSessionId: null,
+                generationError: null,
+                generationErrorDetails: null,
+                generationRequest: undefined,
+              });
+              return;
+            }
+            const message = outcome.message || "即梦短剧音频续查失败";
+            recordGenerationOutcome({
+              nodeId: pendingNode.id,
+              kind: "audio",
+              providerId,
+              modelId,
+              status: "failed",
+              errorMessage: message,
+            });
+            updateNodeData(pendingNode.id, {
+              isGenerating: false,
+              generationStartedAt: null,
+              generationJobId: null,
+              generationClientSessionId: null,
+              generationError: message,
+              generationErrorDetails: message,
+            });
+            return;
+          }
+        } catch (error) {
+          // 查询链路异常时不把节点判死，保留 isGenerating 以便下次挂载继续续查。
+          console.warn("[JimengAudioRecovery] recovery stopped; keeping pending task", {
+            nodeId: pendingNode.id,
+            error,
+          });
+        } finally {
+          if (acquiredSlot) recoveryPollerCountRef.current = Math.max(0, recoveryPollerCountRef.current - 1);
+          activeJimengAudioRecoveryNodeIdsRef.current.delete(pendingNode.id);
+        }
+      })();
+    }
+  }, [processingRevision, updateNodeData]);
 
   useEffect(() => {
     const element = wrapperRef.current;

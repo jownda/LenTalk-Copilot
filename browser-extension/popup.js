@@ -31,6 +31,8 @@ const state = {
   notice: '',
   /** 当前标签页 id。后台要在**页面上下文**里取字节，必须知道往哪个标签页注入。 */
   tabId: 0,
+  /** 当前标签页地址。抖音页要靠它去解析作品、换一条完整视频。 */
+  pageUrl: '',
 };
 
 const elements = {
@@ -434,12 +436,93 @@ async function scanActiveTab() {
     throw new Error('拿不到当前标签页');
   }
   state.tabId = tab.id;
+  state.pageUrl = typeof tab.url === 'string' ? tab.url : '';
   const injections = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: scanPageMedia,
   });
   const result = injections && injections[0] ? injections[0].result : null;
   return Array.isArray(result) ? result : [];
+}
+
+/* ------------------------------------------------------------------ *
+ * 抖音作品页：把两条残轨换成一条完整视频
+ *
+ * 抖音网页播放器走 DASH，画面轨和声音轨是两个地址分别喂给 MSE，
+ * 页面扫描只能看到这两条残轨 —— 直接入库就会得到「只有画面」和「只有声音」
+ * 两个文件。这里改成：解析作品页拿到**音视频一体**的无水印直链，
+ * 用这一条替换掉所有视频/音频条目，素材库里就只有一条能用的视频。
+ * 解析在本机桥之外做（桥没有合并能力），只上传一条，也不额外产生中转文件。
+ * ------------------------------------------------------------------ */
+
+const DOUYIN_PAGE_HOST = /(^|\.)(douyin\.com|iesdouyin\.com)$/i;
+
+function isDouyinPage(url) {
+  try {
+    return DOUYIN_PAGE_HOST.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** 标题直接当文件名用，Windows 上这些字符不合法，先清一遍。 */
+function safeFileName(text) {
+  return String(text || '')
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 60);
+}
+
+/**
+ * 抖音页的条目替换。返回一句给用户看的说明（空字符串表示这里没什么要说的）。
+ * 解析失败时**不动**原扫描结果 —— 宁可让用户看到两条残轨，也不要什么都不给。
+ */
+async function applyDouyinMerge() {
+  if (!isDouyinPage(state.pageUrl)) return '';
+
+  let response = null;
+  try {
+    response = await chrome.runtime.sendMessage({ type: 'lentalk:douyin', pageUrl: state.pageUrl });
+  } catch (error) {
+    response = { ok: false, error: String(error && error.message ? error.message : error) };
+  }
+
+  if (!response || !response.ok) {
+    const reason = (response && response.error) || '解析失败';
+    return `抖音页没能合成完整视频（${reason}），已按原样列出扫到的媒体`;
+  }
+
+  const info = response.info;
+  if (!info || !info.videoUrl) {
+    return info && info.isImagePost
+      ? '这个抖音作品是图文，已按原样列出图片'
+      : '这个抖音作品没有可下载的视频，已按原样列出扫到的媒体';
+  }
+
+  // 残轨（画面/声音）全部让位给这一条完整视频；图片之类照旧保留。
+  const rest = state.items.filter((item) => item.mediaType !== 'video' && item.mediaType !== 'audio');
+  const name = safeFileName(info.title) || `抖音视频 ${info.awemeId}`;
+  const merged = {
+    url: info.videoUrl,
+    mediaType: 'video',
+    width: info.width || 0,
+    height: info.height || 0,
+    name,
+    fileName: `${name}.mp4`,
+    extension: 'mp4',
+    poster: info.cover || '',
+    hls: false,
+    pageUrl: state.pageUrl,
+    pageTitle: info.title || '',
+    merged: true,
+  };
+  state.items = [merged, ...rest];
+  // 这一条就是要存的东西，默认勾上：抖音页上用户几乎只有一个选择。
+  state.selected = new Set([merged.url]);
+
+  const seconds = info.durationSeconds ? `${info.durationSeconds} 秒` : '';
+  return `抖音页：画面与声音已合成一条无水印视频${seconds ? `（${seconds}）` : ''}，已勾选`;
 }
 
 function renderCategoryOptions(library) {
@@ -1119,11 +1202,13 @@ async function init() {
 
     // 默认一个都不选：扫描只是把可选项摆出来，入库得由用户自己挑。
     state.selected = new Set();
+    // 抖音页例外：残轨已换成一条完整视频，并且在 applyDouyinMerge 里勾上了。
+    const douyinNote = await applyDouyinMerge();
     // 上次筛选的那一类这次可能一个都没有，别让用户对着空网格发愣。
     if (state.filter !== 'all' && (countByType()[state.filter] || 0) === 0) {
       state.filter = 'all';
     }
-    state.notice = scanNotice();
+    state.notice = douyinNote ? `${douyinNote} · ${scanNotice()}` : scanNotice();
     renderGrid();
     updateSummary();
   } finally {

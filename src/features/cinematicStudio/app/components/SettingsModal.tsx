@@ -9,6 +9,7 @@ import type { CopyZh } from "../i18n";
 import {
   clearAISettings,
   DEFAULT_AI_SETTINGS,
+  isRemoteConfigured,
   listLenTalkChatModels,
   loadAISettings,
   resolveLenTalkChatModel,
@@ -36,7 +37,7 @@ export default function SettingsModal({ t, onClose, onSaved }: SettingsModalProp
     options.find((option) => option.providerId === draft.provider) ??
     null;
   const providerName = selected?.providerName ?? "";
-  const remoteActive = Boolean(draft.provider && draft.model && draft.apiKey && draft.baseUrl);
+  const remoteActive = isRemoteConfigured(draft);
 
   const chooseModel = (option: LenTalkChatModelOption) => {
     setTestResult(null);

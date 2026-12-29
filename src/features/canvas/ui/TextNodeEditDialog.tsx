@@ -13,6 +13,7 @@ import {
 import { isTextAnnotationNode, type CanvasNode } from '@/features/canvas/domain/canvasNodes';
 import { useCanvasStore } from '@/stores/canvasStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useChatProviders } from '../application/chatProviders';
 import { useTextAiEditStore } from '@/stores/textAiEditStore';
 import type { AiEditResult } from '../application/textAiEdit';
 
@@ -66,7 +67,7 @@ function renderHighlightedText(text: string, query: string, caseSensitive: boole
 export function TextNodeEditDialog({ mode, node, onClose }: TextNodeEditDialogProps) {
   const { t } = useTranslation();
   const updateNodeData = useCanvasStore((state) => state.updateNodeData);
-  const customApis = useSettingsStore((state) => state.customApis);
+  const customApis = useChatProviders();
   const apiKeys = useSettingsStore((state) => state.apiKeys);
   const cinematicAiSelection = useSettingsStore((state) => state.cinematicAiSelection);
   const textNodeAiSelection = useSettingsStore((state) => state.textNodeAiSelection);

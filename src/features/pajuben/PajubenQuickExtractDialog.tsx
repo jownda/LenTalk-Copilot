@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, CircleAlert, LoaderCircle, Play, RefreshCw, Square } from "lucide-react";
+import { CheckCircle2, CircleAlert, LoaderCircle, Play, RefreshCw, Sparkles, Square } from "lucide-react";
 
 import { UiButton, UiModal } from "@/components/ui/primitives";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -16,11 +16,12 @@ import type { CanvasNode } from "@/features/canvas/domain/canvasNodes";
 import { cancelPajuben, probePajubenEnvironment, runPajuben, type PajubenRunRequest } from "@/commands/pajuben";
 import { probeVideoAudio } from "@/commands/videoEdit";
 import { hasPajubenScript, isQuickRunActive, pajubenScriptEpisodeOf, usePajubenQuickRuns } from "./pajubenQuickRuns";
+import { JimengNovelQuickPanel } from "./JimengNovelQuickPanel";
+import { isJimengNovelQuickRunActive, useJimengNovelQuickRuns } from "./jimengNovelQuickRuns";
 
 import {
   groupPajubenModelOptions,
-  isPajubenAudioInputModel,
-  pickPajubenAudioDefault,
+  pickPajubenDefaultModel,
   resolvePajubenVisionKey,
   usePajubenModelOptions,
 } from "./pajubenModels";
@@ -48,18 +49,11 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
   const { t } = useTranslation();
   const modelOptions = usePajubenModelOptions();
   const modelGroups = useMemo(() => groupPajubenModelOptions(modelOptions), [modelOptions]);
-  // 音频下拉把「能听声的模型」排到每个渠道的最前面，省得用户在几十个模型里翻。
-  const audioModelGroups = useMemo(
-    () => groupPajubenModelOptions(modelOptions, { audioFirst: true }),
-    [modelOptions],
-  );
-  // 视觉模型：新字段优先，回落到拆分前的老字段（工作台仍写 pajubenModelKey）。
+  // 模型选择：新模型（默认 gpt-6.3）同时识别画面与声音，只保留一个模型下拉。
   const storedVisionKey = useSettingsStore((state) => state.pajubenVisionModelKey);
   const legacyVisionKey = useSettingsStore((state) => state.pajubenModelKey);
   const visionKey = resolvePajubenVisionKey(storedVisionKey, legacyVisionKey);
   const setVisionKey = useSettingsStore((state) => state.setPajubenVisionModelKey);
-  const audioKey = useSettingsStore((state) => state.pajubenAudioModelKey) ?? "";
-  const setAudioKey = useSettingsStore((state) => state.setPajubenAudioModelKey);
   const qualityTier = useSettingsStore((state) => state.pajubenQualityTier);
   const setQualityTier = useSettingsStore((state) => state.setPajubenQualityTier);
   // 脏值/缺省由 resolve 兜底；档位同时决定 fps / 清晰度 / 每集帧数上限。
@@ -98,26 +92,26 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
   const failRun = usePajubenQuickRuns((state) => state.fail);
   const clearRun = usePajubenQuickRuns((state) => state.clear);
   const running = isQuickRunActive(run);
+  // 视频节点「扒视频」支持两种引擎：本地模型（原流程）与即梦短剧 CLI（即梦扒剧本）。
+  const [engine, setEngine] = useState<"local" | "jimeng">(() =>
+    isJimengNovelQuickRunActive(useJimengNovelQuickRuns.getState().runs[node.id]) ? "jimeng" : "local",
+  );
+  const jimengRunning = useJimengNovelQuickRuns((state) =>
+    isJimengNovelQuickRunActive(state.runs[node.id]),
+  );
+  const engineSwitchDisabled = running || jimengRunning;
   const percent = run?.percent ?? 0;
   const statusText = run?.statusText ?? "";
   const startedAt = run?.startedAt ?? 0;
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
 
+  /** 选中的本地模型：记住的选择优先；没选过时默认 gpt-6.3（或首个能听声/可用模型）。 */
   const visionOption = useMemo(
-    () => modelOptions.find((option) => option.key === visionKey) ?? null,
+    () =>
+      modelOptions.find((option) => option.key === visionKey) ??
+      pickPajubenDefaultModel(modelOptions),
     [modelOptions, visionKey],
-  );
-  /**
-   * 音频模型：优先用用户选过的；没选过就给一个默认值（同渠道音频模型 →
-   * 全局第一个音频模型）。默认值同样显示在下拉里，不偷偷替换用户的意图。
-   */
-  const audioOption = useMemo(() => {
-    const stored = modelOptions.find((option) => option.key === audioKey) ?? null;
-    return stored ?? pickPajubenAudioDefault(modelOptions, visionOption);
-  }, [audioKey, modelOptions, visionOption]);
-  const audioModelLooksUnsupported = Boolean(
-    audioOption && !isPajubenAudioInputModel(audioOption.model),
   );
 
   /**
@@ -154,11 +148,7 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
     if (!modelOptions.some((option) => option.key === visionKey)) setVisionKey(null);
   }, [modelOptions, setVisionKey, visionKey]);
 
-  useEffect(() => {
-    if (!audioKey) return;
-    if (!modelOptions.some((option) => option.key === audioKey)) setAudioKey(null);
-  }, [audioKey, modelOptions, setAudioKey]);
-
+  
   /**
    * 状态翻转即收尾：
    * - 成功 → 直接关卡片（剧本节点已由后台登记表落好，不需要卡片在场）；
@@ -208,33 +198,15 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
       setNotice(t("pajuben.quickNeedLocal", "这个视频不是本机文件（是网络地址），请先下载到本地再扒"));
       return;
     }
-    // 两个模型各自校验、各自报错：只说「请选择模型」时，用户不知道该补哪一个。
-    // 无声视频没有音频阶段，音频模型可以完全缺省 —— 这条校验只在有音轨时才成立。
+    // 只选一个模型：画面与声音都由同一个模型识别。
     if (!visionOption) {
-      setNotice(t("pajuben.quickNeedVisionModel", "请先选择视觉模型（负责识别场景、人物着装与动作）"));
-      return;
-    }
-    if (audioRequired && !audioOption) {
-      setNotice(
-        t(
-          "pajuben.quickNeedAudioModel",
-          "请先选择音频模型（负责识别台词与音效）。当前渠道里没有能听声的模型，请到「设置 → 密钥」添加 Gemini、Qwen-Omni 等支持音频的模型",
-        ),
-      );
+      setNotice(t("pajuben.quickNeedModel", "请先选择模型（同时识别画面与声音）"));
       return;
     }
     if (!visionOption.apiKey.trim()) {
       setNotice(
-        t("pajuben.quickVisionNoKey", "视觉模型所在的渠道（{{provider}}）没有可用密钥，请先在「设置 → 密钥」里填写", {
+        t("pajuben.quickVisionNoKey", "模型所在的渠道（{{provider}}）没有可用密钥，请先在「设置 → 密钥」里填写", {
           provider: visionOption.providerName,
-        }),
-      );
-      return;
-    }
-    if (audioRequired && audioOption && !audioOption.apiKey.trim()) {
-      setNotice(
-        t("pajuben.quickAudioNoKey", "音频模型所在的渠道（{{provider}}）没有可用密钥，请先在「设置 → 密钥」里填写", {
-          provider: audioOption.providerName,
         }),
       );
       return;
@@ -254,6 +226,14 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
     try {
       setRunStage(node.id, t("pajuben.quickCheckingFfmpeg", "正在检查 FFmpeg…"));
       const environment = await probePajubenEnvironment();
+      // 与全屏工作台保持一致：环境没就绪时直接把可执行的修复办法显示出来，
+      // 不再等后端抛回一句“未找到可用的 Python 解释器”。
+      if (!environment.engineReady || !environment.pythonPath) {
+        throw new Error(
+          environment.message ||
+            t("pajuben.engineMissing", "扒剧本引擎不可用，请重新安装 LenTalk 完整安装包"),
+        );
+      }
       const needsFfmpegInstall = !environment.ffmpegDir;
       if (needsFfmpegInstall) {
         setRunStage(
@@ -290,12 +270,12 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
         outputDir: null,
         roleSheet: null,
         dualVisionModel: visionOption.model,
-        // 没有音轨时不传音频模型：引擎会用视觉模型单跑，传了也不会被调用。
-        dualAudioModel: audioRequired ? (audioOption?.model ?? "") : "",
+        // 同一个模型同时处理画面与声音；无声视频不传音频模型。
+        dualAudioModel: audioRequired ? visionOption.model : "",
         dualVisionBaseUrl: visionOption.baseUrl,
-        dualAudioBaseUrl: audioRequired ? (audioOption?.baseUrl ?? "") : "",
+        dualAudioBaseUrl: audioRequired ? visionOption.baseUrl : "",
         dualVisionApiKey: visionOption.apiKey,
-        dualAudioApiKey: audioRequired ? (audioOption?.apiKey ?? "") : "",
+        dualAudioApiKey: audioRequired ? visionOption.apiKey : "",
         fromEpisode: null,
         toEpisode: null,
         limit: null,
@@ -303,8 +283,8 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
         // 复用（中断后接着跑靠的就是它），置 true 才会真的重新听写、重新拉片。
         overwrite: forceRefresh,
         skipAliasVerify: false,
-        // 固定两步走：画面识别与音频识别各用各的模型，再合并成剧情。
-        forceDualFallback: true,
+        // 单模型同时看画面 + 听声音；模型不支持音频时由引擎自动降级双阶段。
+        forceDualFallback: false,
         disableDualFallback: false,
       };
       // 超时兜底：Rust 侧一旦不回包（例如命令 panic），await 永不 settle，
@@ -325,7 +305,6 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
       failRun(node.id, error instanceof Error ? error.message : String(error));
     }
   }, [
-    audioOption,
     audioRequired,
     bindRunId,
     canExtract,
@@ -363,47 +342,90 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
     <UiModal
       isOpen
       title={
-        alreadyExtracted
-          ? t("pajuben.quickRegenerateTitle", "重新生成剧本")
-          : t("pajuben.quickTitle", "扒视频")
+        engine === "jimeng"
+          ? "即梦扒剧本"
+          : alreadyExtracted
+            ? t("pajuben.quickRegenerateTitle", "重新生成剧本")
+            : t("pajuben.quickTitle", "扒视频")
       }
       onClose={handleRequestClose}
-      widthClassName="w-[520px]"
+      widthClassName={engine === "jimeng" ? "w-[620px]" : "w-[520px]"}
       footer={
-        <>
-          <UiButton type="button" variant="ghost" size="sm" onClick={handleRequestClose}>
-            {t("common.close", "关闭")}
-          </UiButton>
-          {running && (
-            <UiButton type="button" variant="muted" size="sm" onClick={() => void handleCancel()}>
-              <Square className="mr-1.5 h-3.5 w-3.5" />
-              {t("pajuben.stop", "停止")}
+        engine === "jimeng" ? undefined : (
+          <>
+            <UiButton type="button" variant="ghost" size="sm" onClick={handleRequestClose}>
+              {t("common.close", "关闭")}
             </UiButton>
-          )}
-          <UiButton
-            type="button"
-            variant="primary"
-            size="sm"
-            disabled={running || !canExtract}
-            onClick={() => void handleGenerate()}
-          >
-            {running ? (
-              <LoaderCircle className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-            ) : alreadyExtracted ? (
-              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-            ) : (
-              <Play className="mr-1.5 h-3.5 w-3.5" />
+            {running && (
+              <UiButton type="button" variant="muted" size="sm" onClick={() => void handleCancel()}>
+                <Square className="mr-1.5 h-3.5 w-3.5" />
+                {t("pajuben.stop", "停止")}
+              </UiButton>
             )}
-            {running
-              ? t("pajuben.running", "扒取中…")
-              : alreadyExtracted
-                ? t("pajuben.quickRegenerate", "重新生成")
-                : t("pajuben.quickGenerate", "生成")}
-          </UiButton>
-        </>
+            <UiButton
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={running || !canExtract}
+              onClick={() => void handleGenerate()}
+            >
+              {running ? (
+                <LoaderCircle className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              ) : alreadyExtracted ? (
+                <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+              ) : (
+                <Play className="mr-1.5 h-3.5 w-3.5" />
+              )}
+              {running
+                ? t("pajuben.running", "扒取中…")
+                : alreadyExtracted
+                  ? t("pajuben.quickRegenerate", "重新生成")
+                  : t("pajuben.quickGenerate", "生成")}
+            </UiButton>
+          </>
+        )
       }
     >
       <div className="space-y-3">
+        <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-border-dark bg-bg-dark/60 p-1">
+          <button
+            type="button"
+            className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-colors ${
+              engine === "local"
+                ? "bg-accent text-white"
+                : "text-text-muted hover:text-text-dark disabled:cursor-not-allowed disabled:opacity-50"
+            }`}
+            disabled={engineSwitchDisabled}
+            onClick={() => setEngine("local")}
+          >
+            本地模型
+          </button>
+          <button
+            type="button"
+            className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-colors ${
+              engine === "jimeng"
+                ? "bg-accent text-white"
+                : "text-text-muted hover:text-text-dark disabled:cursor-not-allowed disabled:opacity-50"
+            }`}
+            disabled={engineSwitchDisabled}
+            onClick={() => setEngine("jimeng")}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            即梦扒剧本
+          </button>
+        </div>
+
+        {engine === "jimeng" ? (
+          <JimengNovelQuickPanel
+            node={node}
+            videoPath={videoPath}
+            videoName={videoName}
+            episode={episode}
+            canExtract={canExtract}
+            onClose={handleRequestClose}
+          />
+        ) : (
+          <>
         <div className="rounded-lg border border-border-dark bg-bg-dark/60 px-3 py-2">
           <p className="truncate text-xs text-text-dark" title={videoPath}>
             {videoName || t("pajuben.quickNoSource", "这个视频节点还没有视频")}
@@ -426,104 +448,47 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
         </div>
 
         <div>
-          {/* 两个模型同一行：左边看画面，右边听声音，选完再交给引擎合并成剧情。 */}
-          <div className="grid grid-cols-2 gap-2">
-            <div className="min-w-0">
-              <span className="mb-1.5 block text-xs font-medium text-text-muted">
-                {t("pajuben.quickVisionModel", "视觉模型")}
-              </span>
-              <select
-                className={`nodrag nowheel ${FIELD_CLASS}`}
-                value={visionOption?.key ?? ""}
-                onChange={(event) => setVisionKey(event.target.value || null)}
-                onPointerDown={(event) => event.stopPropagation()}
-                onMouseDown={(event) => event.stopPropagation()}
-                disabled={running}
-                title={t("pajuben.quickVisionModel", "视觉模型")}
-              >
+          {/* 单个模型同时识别画面与声音（默认 gpt-6.3），不再拆成视觉/音频两个下拉。 */}
+          <div className="min-w-0">
+            <span className="mb-1.5 block text-xs font-medium text-text-muted">
+              {t("pajuben.quickUnifiedModel", "模型（画面 + 声音）")}
+            </span>
+            <select
+              className={`nodrag nowheel ${FIELD_CLASS}`}
+              value={visionOption?.key ?? ""}
+              onChange={(event) => setVisionKey(event.target.value || null)}
+              onPointerDown={(event) => event.stopPropagation()}
+              onMouseDown={(event) => event.stopPropagation()}
+              disabled={running}
+              title={t("pajuben.quickUnifiedModel", "模型（画面 + 声音）")}
+            >
+              {modelOptions.length === 0 && (
                 <option value="">
-                  {modelOptions.length > 0
-                    ? t("pajuben.quickVisionPlaceholder", "请选择视觉模型")
-                    : t("pajuben.modelEmpty", "尚未配置任何渠道，请先到「设置 → 密钥」添加")}
+                  {t("pajuben.modelEmpty", "尚未配置任何渠道，请先到「设置 → 密钥」添加")}
                 </option>
-                {modelGroups.map((group) => (
-                  <optgroup key={group.providerName} label={group.providerName}>
-                    {group.options.map((option) => (
-                      <option key={option.key} value={option.key}>
-                        {option.model}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-              <p className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
-                {t("pajuben.quickVisionHint", "看画面：场景、人物着装、动作与神态")}
-              </p>
-            </div>
-
-            <div className="min-w-0">
-              <span className="mb-1.5 block text-xs font-medium text-text-muted">
-                {t("pajuben.quickAudioModel", "音频模型")}
-              </span>
-              <select
-                className={`nodrag nowheel ${FIELD_CLASS} ${
-                  audioRequired ? "" : "cursor-not-allowed opacity-50"
-                }`}
-                value={audioOption?.key ?? ""}
-                onChange={(event) => setAudioKey(event.target.value || null)}
-                onPointerDown={(event) => event.stopPropagation()}
-                onMouseDown={(event) => event.stopPropagation()}
-                disabled={running || !audioRequired}
-                title={
-                  audioRequired
-                    ? t("pajuben.quickAudioModel", "音频模型")
-                    : t("pajuben.quickAudioSkipped", "这个视频没有音轨，不会调用音频模型")
-                }
-              >
-                <option value="">
-                  {modelOptions.length > 0
-                    ? t("pajuben.quickAudioPlaceholder", "请选择音频模型")
-                    : t("pajuben.modelEmpty", "尚未配置任何渠道，请先到「设置 → 密钥」添加")}
-                </option>
-                {audioModelGroups.map((group) => (
-                  <optgroup key={group.providerName} label={group.providerName}>
-                    {group.options.map((option) => (
-                      <option key={option.key} value={option.key}>
-                        {isPajubenAudioInputModel(option.model)
-                          ? option.model
-                          : `${option.model} · ${t("pajuben.quickAudioUncertain", "可能不支持音频")}`}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-              <p className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
-                {audioRequired
-                  ? t("pajuben.quickAudioHint", "听声音：台词、旁白与音效")
-                  : t("pajuben.quickAudioSkipped", "这个视频没有音轨，不会调用音频模型")}
-              </p>
-            </div>
-          </div>
-          <p className="mt-2 text-[11px] leading-relaxed text-text-muted">
-            {audioRequired
-              ? t(
-                  "pajuben.quickDualHint",
-                  "画面和声音分开识别，再合并成剧情：视觉模型看场景与动作，音频模型听台词与音效，两个模型可以来自不同渠道。",
-                )
-              : t(
-                  "pajuben.quickNoAudioHint",
-                  "检测到这条视频没有音轨：只用上面的视觉模型拉片，按画面写场景、动作与人物，不编造台词与音效。",
-                )}
-          </p>
-          {audioRequired && audioModelLooksUnsupported && (
-            <p className="mt-1.5 flex items-start gap-1.5 text-[11px] leading-relaxed text-amber-400">
-              <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              {t(
-                "pajuben.quickAudioSuspect",
-                "这个模型看起来不能接收音频，运行后可能直接报错。建议改选 Gemini、Qwen-Omni、GPT-4o-Audio 等能听声的模型。",
               )}
+              {modelGroups.map((group) => (
+                <optgroup key={group.providerName} label={group.providerName}>
+                  {group.options.map((option) => (
+                    <option key={option.key} value={option.key}>
+                      {option.model}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
+              {audioRequired
+                ? t(
+                    "pajuben.quickUnifiedHint",
+                    "同一个模型同时看画面、听台词与音效，再合并成剧情；默认使用 gpt-6.3。",
+                  )
+                : t(
+                    "pajuben.quickNoAudioHint",
+                    "检测到这条视频没有音轨：只用这个模型按画面拉片，按画面写场景、动作与人物，不编造台词与音效。",
+                  )}
             </p>
-          )}
+          </div>
         </div>
 
         <div>
@@ -585,7 +550,7 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
               <span className="mt-1 block text-amber-400">
                 {t(
                   "pajuben.quickForceRefreshWarning",
-                  "会重新跑一遍视觉与音频模型，产生新的调用费用；上次的剧本文件仍会被新结果覆盖。",
+                  "会重新调用模型跑一遍，产生新的调用费用；上次的剧本文件仍会被新结果覆盖。",
                 )}
               </span>
             )}
@@ -623,6 +588,8 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
             <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 flex-1">{notice}</span>
           </p>
+        )}
+          </>
         )}
       </div>
     </UiModal>

@@ -41,6 +41,10 @@ const ENGINE_DIR_NAME: &str = "pajuben";
 const ENGINE_ENTRY: &str = "pajuben.py";
 /// 失败诊断用：保留最后多少行引擎输出。
 const LOG_TAIL_LIMIT: usize = 60;
+const PAJUBEN_ENGINE_MISSING_MESSAGE: &str =
+    "扒剧本引擎缺失：未找到 pajuben 目录。请重新安装 LenTalk 完整安装包（不要只复制 exe）。";
+const PAJUBEN_PYTHON_MISSING_MESSAGE: &str =
+    "未找到随包 Python 运行时（pajuben/runtime/python.exe）。请重新安装 LenTalk 完整安装包，或安装 Python 3.10+ 并加入 PATH 后重试。";
 /// FFmpeg 压缩包的候选下载地址，**按顺序尝试**，第一个成功即返回。
 ///
 /// 官方 GitHub 在国内直连会被重置（所以才需要代理），因此把国内可直连的 GitHub
@@ -250,21 +254,55 @@ struct FinishPayload {
     message: String,
 }
 
-/// 引擎目录：打包后在资源目录，开发时回退到 src-tauri/resources。
-fn engine_dir(app: &AppHandle) -> Option<PathBuf> {
+/// 按优先级列出可能包含 `pajuben/` 的根目录。
+///
+/// 资源目录只跟着当前 exe 走：如果用户把 exe 单独复制到桌面或其他目录启动，
+/// 旁边没有 `pajuben/`，但机器上原来的完整安装目录里其实有随包运行时。
+/// 这里补查常见安装位置，避免因为“换个地方启动 exe”就误报缺少 Python。
+fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+fn pajuben_engine_candidates(app: &AppHandle) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
     if let Ok(dir) = app.path().resource_dir() {
-        let candidate = dir.join(ENGINE_DIR_NAME);
-        if candidate.join(ENGINE_ENTRY).is_file() {
-            return Some(candidate);
-        }
+        push_unique_path(&mut candidates, dir.join(ENGINE_DIR_NAME));
     }
-    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("resources")
-        .join(ENGINE_DIR_NAME);
-    if dev.join(ENGINE_ENTRY).is_file() {
-        return Some(dev);
+    push_unique_path(
+        &mut candidates,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(ENGINE_DIR_NAME),
+    );
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        push_unique_path(&mut candidates, base.join("LenTalk").join(ENGINE_DIR_NAME));
+        push_unique_path(
+            &mut candidates,
+            base.join("Programs").join("LenTalk").join(ENGINE_DIR_NAME),
+        );
     }
-    None
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        push_unique_path(
+            &mut candidates,
+            PathBuf::from(program_files).join("LenTalk").join(ENGINE_DIR_NAME),
+        );
+    }
+    candidates
+}
+
+fn first_engine_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|candidate| candidate.join(ENGINE_ENTRY).is_file())
+        .cloned()
+}
+
+/// 引擎目录：优先当前 exe 的资源目录，其次开发目录与常见完整安装目录。
+fn engine_dir(app: &AppHandle) -> Option<PathBuf> {
+    first_engine_dir(&pajuben_engine_candidates(app))
 }
 
 /// ffmpeg 所在目录：随包/系统版本由 `resolve_ffmpeg_path` 统一裁决（含系统 PATH 回退），
@@ -473,27 +511,77 @@ pub(crate) fn ensure_ffmpeg(app: &AppHandle) -> Result<PathBuf, String> {
     }
 }
 
-/// 随包运行时优先，其次系统 Python。
-fn resolve_python(app: &AppHandle) -> (Option<PathBuf>, bool) {
-    if let Some(engine) = engine_dir(app) {
-        let runtime = engine.join("runtime");
-        let candidates = if cfg!(windows) {
-            vec![runtime.join("python.exe")]
-        } else {
-            vec![runtime.join("bin").join("python3"), runtime.join("python3")]
-        };
-        for candidate in candidates {
-            if candidate.is_file() {
-                return (Some(candidate), true);
+fn bundled_python_in(engine: &Path) -> Option<PathBuf> {
+    let runtime = engine.join("runtime");
+    let candidates = if cfg!(windows) {
+        vec![runtime.join("python.exe")]
+    } else {
+        vec![runtime.join("bin").join("python3"), runtime.join("python3")]
+    };
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn resolve_bundled_python(engines: &[PathBuf]) -> Option<PathBuf> {
+    engines.iter().find_map(|engine| bundled_python_in(engine))
+}
+
+/// 系统 Python 兜底：PATH → Windows 常见安装目录。
+///
+/// Windows 上 `python.exe` 常常没有加进 PATH，但 `%LOCALAPPDATA%\Programs\Python\Python3xx`
+/// 里确实装了一份；只查 PATH 会把这种情况误判成“没有 Python”。
+fn resolve_system_python() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["python", "python3", "py"]
+    } else {
+        &["python3", "python"]
+    };
+    if let Some(found) = find_on_path(names) {
+        return Some(found);
+    }
+
+    #[cfg(windows)]
+    {
+        let mut roots = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            roots.push(PathBuf::from(local).join("Programs").join("Python"));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            roots.push(PathBuf::from(program_files).join("Python"));
+        }
+        let mut candidates = Vec::new();
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                let looks_like_python = dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.to_ascii_lowercase().starts_with("python3"));
+                let exe = dir.join("python.exe");
+                if looks_like_python && exe.is_file() {
+                    candidates.push(exe);
+                }
             }
         }
+        // 目录名带版本号，倒序让较新的 Python 3.12 排在 3.10 前面。
+        candidates.sort_by(|a, b| b.cmp(a));
+        if let Some(found) = candidates.into_iter().next() {
+            return Some(found);
+        }
     }
-    let system = if cfg!(windows) {
-        find_on_path(&["python", "python3"])
-    } else {
-        find_on_path(&["python3", "python"])
-    };
-    (system, false)
+
+    None
+}
+
+/// 随包运行时优先，其次系统 Python。
+fn resolve_python(app: &AppHandle) -> (Option<PathBuf>, bool) {
+    let engines = pajuben_engine_candidates(app);
+    if let Some(path) = resolve_bundled_python(&engines) {
+        return (Some(path), true);
+    }
+    (resolve_system_python(), false)
 }
 
 fn run_python_capture(python: &Path, script: &str) -> Result<String, String> {
@@ -548,8 +636,10 @@ fn probe_environment(app: &AppHandle) -> PajubenEnvironment {
         if python_version.is_some() {
             face_ready = run_python_capture(python_path, FACE_PROBE).is_ok();
         }
+    } else if engine.is_none() {
+        message = PAJUBEN_ENGINE_MISSING_MESSAGE.to_string();
     } else {
-        message = "未找到 Python 解释器".to_string();
+        message = PAJUBEN_PYTHON_MISSING_MESSAGE.to_string();
     }
 
     let engine_ready = python_version.is_some() && engine.is_some();
@@ -557,7 +647,12 @@ fn probe_environment(app: &AppHandle) -> PajubenEnvironment {
         message = "人物识别组件未安装，其余功能不受影响".to_string();
     }
     if !engine_ready && message.is_empty() {
-        message = "扒剧本引擎文件缺失".to_string();
+        message = if engine.is_none() {
+            PAJUBEN_ENGINE_MISSING_MESSAGE
+        } else {
+            PAJUBEN_PYTHON_MISSING_MESSAGE
+        }
+        .to_string();
     }
 
     PajubenEnvironment {
@@ -809,9 +904,10 @@ pub fn pajuben_run(
         }
     }
 
+    let engine =
+        engine_dir(&app).ok_or_else(|| PAJUBEN_ENGINE_MISSING_MESSAGE.to_string())?;
     let (python, _) = resolve_python(&app);
-    let python = python.ok_or_else(|| "未找到可用的 Python 解释器".to_string())?;
-    let engine = engine_dir(&app).ok_or_else(|| "扒剧本引擎文件缺失".to_string())?;
+    let python = python.ok_or_else(|| PAJUBEN_PYTHON_MISSING_MESSAGE.to_string())?;
     // 第一次启动时若缺少 ffmpeg，先自动安装/恢复；成功后继续本次任务，
     // 不再让 Python 引擎把缺失问题抛回给用户。
     let ffmpeg = ensure_ffmpeg(&app)?;
@@ -1122,6 +1218,45 @@ pub fn pajuben_read_script(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_directory_falls_back_to_complete_install_candidate() {
+        let root = std::env::temp_dir().join(format!(
+            "lentalk-pajuben-engine-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let copied_exe_engine = root.join("desktop-copy").join(ENGINE_DIR_NAME);
+        let installed_engine = root.join("LenTalk").join(ENGINE_DIR_NAME);
+        std::fs::create_dir_all(&installed_engine).unwrap();
+        std::fs::write(installed_engine.join(ENGINE_ENTRY), "# fixture").unwrap();
+
+        let candidates = vec![copied_exe_engine, installed_engine.clone()];
+        assert_eq!(first_engine_dir(&candidates), Some(installed_engine));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bundled_python_falls_back_to_candidate_that_has_runtime() {
+        let root = std::env::temp_dir().join(format!(
+            "lentalk-pajuben-runtime-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let engine_without_runtime = root.join("desktop-copy").join(ENGINE_DIR_NAME);
+        let engine_with_runtime = root.join("LenTalk").join(ENGINE_DIR_NAME);
+        std::fs::create_dir_all(&engine_without_runtime).unwrap();
+        let python_relative = if cfg!(windows) {
+            PathBuf::from("runtime").join("python.exe")
+        } else {
+            PathBuf::from("runtime").join("bin").join("python3")
+        };
+        let python_path = engine_with_runtime.join(&python_relative);
+        std::fs::create_dir_all(python_path.parent().unwrap()).unwrap();
+        std::fs::write(&python_path, "fixture").unwrap();
+
+        let candidates = vec![engine_without_runtime, engine_with_runtime];
+        assert_eq!(resolve_bundled_python(&candidates), Some(python_path));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn parses_overall_progress() {

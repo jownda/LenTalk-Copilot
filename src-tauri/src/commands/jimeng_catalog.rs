@@ -27,7 +27,7 @@
 //! 于是价格同步 = 建一批探针节点 → 一次批量报价 → 立刻批量删除。它**有副作用**
 //! （会在用户账号里留下草稿版本号），所以只在用户点「刷新积分价格」时执行，不在启动时跑。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,8 +36,9 @@ use tauri::AppHandle;
 
 use super::jimeng_cli::{
     canvas_cli_args, find_json_number_field, find_json_string_field, parse_canvas_payload,
-    run_canvas_cli_with_timeout, spawn_cli_capture, try_spawn_cli_capture, CANVAS_QUOTE_KEYS,
+    run_canvas_cli_with_timeout, spawn_cli_capture, CANVAS_QUOTE_KEYS,
 };
+use super::jimeng_cli::probe_spawn_cli_capture;
 use crate::database;
 
 const CATALOG_SETTING_KEY: &str = "jimeng_canvas_model_catalog";
@@ -153,8 +154,10 @@ impl ModelCatalog {
             .find(|entry| entry.model == model)
     }
 
-    fn is_empty(&self) -> bool {
-        self.image.is_empty() && self.video.is_empty() && self.audio.is_empty()
+    /// 三类（图片 / 视频 / 音频）都有清单才算完整可用。
+    /// 只要有一类为空就视为损坏缓存（例如某次拉取超时留下空视频列表），下次启动会重新拉。
+    fn is_complete(&self) -> bool {
+        !self.image.is_empty() && !self.video.is_empty() && !self.audio.is_empty()
     }
 }
 
@@ -563,36 +566,60 @@ fn fetch_model_list(executable: &str, kind: &str) -> Result<serde_json::Value, S
     Err(last_error)
 }
 
-fn fetch_catalog(executable: &str) -> Result<ModelCatalog, String> {
+/// 把三类拉取结果和旧缓存合并：拉到非空清单的类目用新值，没拉到的类目沿用旧缓存。
+/// 返回 `(image, video, audio, 成功拉到的类目数)`。
+///
+/// 关键在于**绝不用空列表覆盖旧数据**：以前某一类超时就被写成空数组，而前端
+/// 「目录在手就按目录过滤」会把整组模型（例如全部视频模型）当成已下线，
+/// 界面上就表现为「模型突然变少了」。
+fn merge_fetched_catalog(
+    fetched: [Option<Vec<ModelCatalogEntry>>; 3],
+    cached: Option<&ModelCatalog>,
+) -> (Vec<ModelCatalogEntry>, Vec<ModelCatalogEntry>, Vec<ModelCatalogEntry>, usize) {
+    let mut succeeded = 0usize;
+    let mut resolve = |items: Option<Vec<ModelCatalogEntry>>, cached_items: Vec<ModelCatalogEntry>| {
+        match items {
+            Some(items) if !items.is_empty() => {
+                succeeded += 1;
+                items
+            }
+            _ => cached_items,
+        }
+    };
+    let mut iter = fetched.into_iter();
+    let image = resolve(iter.next().flatten(), cached.map(|c| c.image.clone()).unwrap_or_default());
+    let video = resolve(iter.next().flatten(), cached.map(|c| c.video.clone()).unwrap_or_default());
+    let audio = resolve(iter.next().flatten(), cached.map(|c| c.audio.clone()).unwrap_or_default());
+    (image, video, audio, succeeded)
+}
+
+fn fetch_catalog(executable: &str, cached: Option<&ModelCatalog>) -> Result<ModelCatalog, String> {
     let cli_version = fetch_cli_version(executable);
 
-    let mut image = Vec::new();
-    let mut video = Vec::new();
-    let mut audio = Vec::new();
+    let kinds = ["image", "video", "audio"];
+    let mut fetched: [Option<Vec<ModelCatalogEntry>>; 3] = [None, None, None];
     let mut last_error = String::new();
-
-    for (kind, bucket) in [
-        ("image", &mut image),
-        ("video", &mut video),
-        ("audio", &mut audio),
-    ] {
+    for (index, kind) in kinds.iter().enumerate() {
         match fetch_model_list(executable, kind) {
-            Ok(data) => *bucket = parse_catalog_items(&data),
+            Ok(data) => fetched[index] = Some(parse_catalog_items(&data)),
             Err(error) => last_error = error,
         }
     }
+    // 失败的类目再补一次：`model ls` 单次只要两三秒，失败多半是并发高峰（比如旧 CLI
+    // 正在同步型号）里的偶发超时，等其他类目跑完、负载降下来通常就能成功。
+    for (index, kind) in kinds.iter().enumerate() {
+        if fetched[index].is_none() {
+            if let Ok(data) = fetch_model_list(executable, kind) {
+                fetched[index] = Some(parse_catalog_items(&data));
+            }
+        }
+    }
 
-    let catalog = ModelCatalog {
-        schema_version: CATALOG_SCHEMA_VERSION,
-        cli_version,
-        fetched_at: now_secs(),
-        image,
-        video,
-        audio,
-    };
+    let (image, video, audio, succeeded) = merge_fetched_catalog(fetched, cached);
 
-    // 三类全空 = 这次压根没问到（未登录 / 网络 / CLI 版本太老），不能拿它覆盖旧缓存。
-    if catalog.is_empty() {
+    // 一类都没拉到 = 这次压根没问到（未登录 / 网络 / CLI 版本太老），
+    // 不能拿缓存冒充「刚同步成功」去刷新缓存时间。
+    if succeeded == 0 {
         return Err(if last_error.is_empty() {
             "即梦画布 CLI 未返回任何模型，请确认已登录且 CLI 版本不低于 1.2.0".to_string()
         } else {
@@ -600,7 +627,14 @@ fn fetch_catalog(executable: &str) -> Result<ModelCatalog, String> {
         });
     }
 
-    Ok(catalog)
+    Ok(ModelCatalog {
+        schema_version: CATALOG_SCHEMA_VERSION,
+        cli_version,
+        fetched_at: now_secs(),
+        image,
+        video,
+        audio,
+    })
 }
 
 /// 读取模型目录。
@@ -619,7 +653,7 @@ pub async fn jimeng_canvas_model_catalog(
 
     if !force {
         if let Some(catalog) = &cached {
-            if now_secs() - catalog.fetched_at < CATALOG_TTL_SECS && !catalog.is_empty() {
+            if now_secs() - catalog.fetched_at < CATALOG_TTL_SECS && catalog.is_complete() {
                 return Ok(catalog.clone());
             }
         }
@@ -630,7 +664,10 @@ pub async fn jimeng_canvas_model_catalog(
         return cached.ok_or_else(|| "请先填写即梦画布 CLI 的可执行命令".to_string());
     }
 
-    let fetched = tokio::task::spawn_blocking(move || fetch_catalog(&executable))
+    let cached_for_fetch = cached.clone();
+    let fetched = tokio::task::spawn_blocking(move || {
+        fetch_catalog(&executable, cached_for_fetch.as_ref())
+    })
         .await
         .map_err(|error| format!("即梦画布 CLI 模型清单任务中断: {error}"))?;
 
@@ -1442,12 +1479,74 @@ mod tests {
         assert!(!catalog_supports(&catalog, "unknown_model", None));
     }
 
+    #[test]
+    fn merge_fetched_catalog_keeps_cached_bucket_when_fetch_failed_or_empty() {
+        let entry = |model: &str, media: &str| ModelCatalogEntry {
+            model: model.into(),
+            display_name: model.into(),
+            aliases: vec![],
+            media_type: media.into(),
+            modes: vec![],
+            resolutions: vec![],
+            aspect_ratios: vec![],
+            durations: vec![],
+            max_count: 1,
+            min_count: 1,
+            fixed_count: None,
+            max_references: 0,
+            max_image_references: 0,
+            max_video_references: 0,
+            max_audio_references: 0,
+            min_references: 0,
+            max_prompt_length: 0,
+            supports_first_frame: false,
+            vip_required: false,
+        };
+        let cached = ModelCatalog {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            cli_version: "1.6.0".into(),
+            fetched_at: 0,
+            image: vec![entry("old_img", "image")],
+            video: vec![entry("old_vid", "video")],
+            audio: vec![entry("old_aud", "audio")],
+        };
+
+        // 图片/音频成功、视频失败：视频沿用旧缓存，绝不被写成空数组
+        let (image, video, audio, succeeded) = merge_fetched_catalog(
+            [
+                Some(vec![entry("new_img", "image")]),
+                None,
+                Some(vec![entry("new_aud", "audio")]),
+            ],
+            Some(&cached),
+        );
+        assert_eq!(succeeded, 2);
+        assert_eq!(image[0].model, "new_img");
+        assert_eq!(video[0].model, "old_vid");
+        assert_eq!(audio[0].model, "new_aud");
+
+        // 返回空列表也按失败处理，同样沿用旧缓存；全部失败时 succeeded=0（调用方据此报错，不刷新缓存时间）
+        let (image, video, audio, succeeded) =
+            merge_fetched_catalog([Some(vec![]), None, None], Some(&cached));
+        assert_eq!(succeeded, 0);
+        assert_eq!(image[0].model, "old_img");
+        assert_eq!(video[0].model, "old_vid");
+        assert_eq!(audio[0].model, "old_aud");
+
+        // 没有旧缓存时退化为空桶，只统计真正拿到的类目
+        let (image, video, audio, succeeded) =
+            merge_fetched_catalog([Some(vec![entry("new_img", "image")]), None, None], None);
+        assert_eq!(succeeded, 1);
+        assert_eq!(image.len(), 1);
+        assert!(video.is_empty() && audio.is_empty());
+    }
+
     /// 实机联调：真的问一次 CLI。`cargo test --lib -- --ignored live_`
     /// 需要本机已安装并登录 `dreamina-canvas`；无网络/未登录时跳过即可。
     #[test]
     #[ignore = "需要本机已登录即梦画布 CLI"]
     fn live_fetch_catalog() {
-        let catalog = fetch_catalog("dreamina-canvas").expect("拉取模型目录失败");
+        let catalog = fetch_catalog("dreamina-canvas", None).expect("拉取模型目录失败");
         println!(
             "cli={} 图片={} 视频={} 音频={}",
             catalog.cli_version,
@@ -1540,6 +1639,9 @@ pub struct LegacyCliCatalog {
     /// 抓取时间（秒）。老缓存没有这个字段，读出来是 0 → 视为已过期，重新抓一次。
     #[serde(default)]
     pub fetched_at: i64,
+    /// 能力探测的格式版本（见 {@link LEGACY_PROBE_VERSION}）。老缓存是 0 → 作废重探。
+    #[serde(default)]
+    pub probe_version: u32,
     pub image: Vec<LegacyCliModel>,
     pub video: Vec<LegacyCliModel>,
 }
@@ -1734,9 +1836,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// `version` / `-h` 这类元信息读取的超时，理由同上（曾经用 15 秒，在这台机器上
 /// 每次都被判超时 → 旧 CLI 的型号解析长期静默失败，用户看到的就是「新模型都没有」）。
 const LEGACY_META_TIMEOUT: Duration = Duration::from_secs(60);
-/// 单次刷新最多为多少个「help 里没有、服务端有」的新型号补档位（每个 1~2 次调用）。
-/// 型号一次最多新增两三个，留 6 个余量足够，也避免极端情况让刷新卡住。
-const PROBE_EXTRA_LIMIT: usize = 6;
+/// 旧 CLI 型号同步的**能力缓存版本**。
+///
+/// 早期实现把视频新型号的档位按 CLI 的通用报错文案猜成 `["720p", "1080p", "4k"]`，
+/// 实测那些型号在旧 CLI 通道只放行 720p（传 1080p 会被 CLI 本地拦下）。
+/// 旧缓存里存的是错值，所以把这个版本号 +1 作废它、重探一次；
+/// 版本号一致且条目完整的缓存能力（档位/时长）可以直接复用，刷新就只剩新增型号要探。
+const LEGACY_PROBE_VERSION: u32 = 2;
+/// 型号同步的并发度。旧 CLI 每次进程启动都要联网自检十几秒，二三十个探针串行要跑好几分钟；
+/// 本机实测 6 路并发时一轮 ~35 秒，18 路并发整批 ~80 秒。
+const LEGACY_PROBE_CONCURRENCY: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LegacyMedia {
@@ -1753,8 +1862,16 @@ impl LegacyMedia {
     }
 }
 
+/// 一个型号的能力探针结果。
+#[derive(Debug, Clone, PartialEq)]
+struct LegacyProbeOutcome {
+    resolutions: Vec<String>,
+    min_duration: Option<u32>,
+    max_duration: Option<u32>,
+}
+
 fn run_legacy_probe(executable: &str, arguments: Vec<String>) -> Option<String> {
-    let (_, raw) = try_spawn_cli_capture(executable, &arguments, PROBE_TIMEOUT, &[]).ok()?;
+    let (_, raw) = probe_spawn_cli_capture(executable, &arguments, PROBE_TIMEOUT, &[]).ok()?;
     Some(raw)
 }
 
@@ -1813,28 +1930,52 @@ fn probe_image_resolutions(executable: &str, version: &str) -> Vec<String> {
     resolution_tokens(&raw)
 }
 
-/// 某个视频型号实际支持的档位。CLI 自己会先拦（`video_resolution must be one of ...`），
-/// 拦不住时由服务端回 `video_resolution should be in [...]`，两种都认。
-fn probe_video_resolutions(executable: &str, version: &str) -> Vec<String> {
+/// 视频新型号的能力探针：**一次调用**同时确认「720p 能不能用」与「时长区间」。
+///
+/// 以前用 `--video_resolution=__lentalk_probe__` 去「问档位」，但旧 CLI 在本地就把不认识
+/// 的档位拦掉，回的是全局文案 `video_resolution must be one of 720p, 1080p, 4k` ——
+/// 那是 CLI 的通用规则，不是这个型号真支持的档位（把这些档位全给新型号，选 1080p 必失败）。
+/// 真机实测（dreamina 1.4.21 / 1.4.22）：本地校验只放行
+/// `seedance2.0_vip`（720p/1080p/4k）与 `seedance2.5`（480p/720p/1080p），
+/// 其余型号 —— 也就是 `-h` 里没写的新型号 —— 只放行 720p。
+/// 所以新型号直接传 `--video_resolution=720p --duration=1`：
+/// - 720p 被拒 → 回显 `invalid param:video_resolution_type, ... should be in [1080p]` → 不可用；
+/// - 720p 通过 → 回显 `invalid param:duration, duration should >=4 && <=30` → 顺带拿到时长区间。
+fn probe_video_capabilities(executable: &str, version: &str) -> Option<LegacyProbeOutcome> {
     let arguments = vec![
         "text2video".to_string(),
         "--prompt=__lentalk_probe__".to_string(),
         format!("--model_version={version}"),
-        format!("--video_resolution={PROBE_SENTINEL}"),
-        "--duration=5".to_string(),
+        "--video_resolution=720p".to_string(),
+        "--duration=1".to_string(),
     ];
-    let Some(raw) = run_legacy_probe(executable, arguments) else {
-        return Vec::new();
-    };
-    let tiers = bracketed_list(&raw, "video_resolution should be in [");
-    if !tiers.is_empty() {
-        return tiers;
+    let raw = run_legacy_probe(executable, arguments)?;
+    if let Some((min, max)) = duration_bounds(&raw) {
+        return Some(LegacyProbeOutcome {
+            resolutions: vec!["720p".to_string()],
+            min_duration: Some(min),
+            max_duration: Some(max),
+        });
     }
-    // CLI 侧文案：`video_resolution must be one of 720p, 1080p, 4k`
-    let Some(index) = raw.find("video_resolution must be one of") else {
-        return Vec::new();
-    };
-    resolution_tokens(&raw[index..])
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("video_resolution")
+        || lower.contains("resolution_type")
+        || lower.contains("version should be in")
+        || lower.contains("invalid param:version")
+    {
+        // 档位被拒（例如只支持 1080p、却被旧 CLI 本地只放 720p 的 Kling 4.5 预览），
+        // 或型号已被服务端下线 → 在这个通道用不了。
+        return None;
+    }
+    if lower.contains("duration") {
+        // 档位校验已过，只是时长文案没认出来：保留 720p，时长缺省。
+        return Some(LegacyProbeOutcome {
+            resolutions: vec!["720p".to_string()],
+            min_duration: None,
+            max_duration: None,
+        });
+    }
+    None
 }
 
 /// 从 `duration should >=4 && <=30` / `duration must be between 4 and 30` 里取上下限。
@@ -1859,75 +2000,194 @@ fn duration_bounds(text: &str) -> Option<(u32, u32)> {
     Some((min, max))
 }
 
-/// 某个视频型号的时长区间。故意传 `--duration=1`（低于任何型号的下限）：
-/// 万一服务端没校验，代价也只有 1 秒的积分，而不是 999 秒。
-fn probe_video_duration(executable: &str, version: &str, resolution: &str) -> Option<(u32, u32)> {
-    let arguments = vec![
-        "text2video".to_string(),
-        "--prompt=__lentalk_probe__".to_string(),
-        format!("--model_version={version}"),
-        format!("--video_resolution={resolution}"),
-        "--duration=1".to_string(),
-    ];
-    let raw = run_legacy_probe(executable, arguments)?;
-    duration_bounds(&raw)
+/// 以固定并发度跑一批返回 `Option<T>` 的探针：起 `LEGACY_PROBE_CONCURRENCY` 个线程共享一个
+/// 任务队列（谁先跑完谁领下一个，没有「整批等最慢那个」的栅栏）；单个探针 panic 只算失败，
+/// 不拖垮整次同步。结果按任务原始顺序返回。
+fn run_parallel_probes<T: Send>(
+    tasks: Vec<Box<dyn FnOnce() -> Option<T> + Send + '_>>,
+) -> Vec<Option<T>> {
+    let total = tasks.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let workers = LEGACY_PROBE_CONCURRENCY.min(total);
+    let queue = std::sync::Mutex::new(
+        tasks.into_iter().enumerate().collect::<std::collections::VecDeque<_>>(),
+    );
+    let results: Vec<std::sync::Mutex<Option<T>>> =
+        (0..total).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let next = {
+                    let mut guard = queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.pop_front()
+                };
+                let Some((index, task)) = next else {
+                    break;
+                };
+                let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                    .ok()
+                    .flatten();
+                if let Some(slot) = results.get(index) {
+                    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = value;
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()))
+        .collect()
 }
 
-/// 把 `-h` 解析出来的结果与服务端权威清单合并。
+/// 并发探测一批型号的能力；探测失败/不可用的型号不会出现在结果里。
+fn run_probe_tasks(
+    executable: &str,
+    media: LegacyMedia,
+    versions: &[String],
+) -> HashMap<String, LegacyProbeOutcome> {
+    let tasks: Vec<Box<dyn FnOnce() -> Option<LegacyProbeOutcome> + Send + '_>> = versions
+        .iter()
+        .map(|version| {
+            let version = version.clone();
+            let task: Box<dyn FnOnce() -> Option<LegacyProbeOutcome> + Send + '_> = Box::new(move || {
+                match media {
+                    LegacyMedia::Image => {
+                        let resolutions = probe_image_resolutions(executable, &version);
+                        if resolutions.is_empty() {
+                            None
+                        } else {
+                            Some(LegacyProbeOutcome {
+                                resolutions,
+                                min_duration: None,
+                                max_duration: None,
+                            })
+                        }
+                    }
+                    LegacyMedia::Video => probe_video_capabilities(executable, &version),
+                }
+            });
+            task
+        })
+        .collect();
+    let outcomes = run_parallel_probes(tasks);
+    versions
+        .iter()
+        .cloned()
+        .zip(outcomes)
+        .filter_map(|(version, outcome)| outcome.map(|value| (version, value)))
+        .collect()
+}
+
+/// 上一次缓存里某个型号的能力**还能不能直接复用**：
+/// 图片要有档位；视频要有档位 + 时长区间（旧版本只探到档位没探到时长的那种不要）。
+fn reusable_cached_model<'a>(
+    cached: &'a [LegacyCliModel],
+    version: &str,
+    media: LegacyMedia,
+) -> Option<&'a LegacyCliModel> {
+    cached.iter().find(|item| {
+        item.version == version
+            && !item.resolutions.is_empty()
+            && (media == LegacyMedia::Image
+                || (item.min_duration.is_some() && item.max_duration.is_some()))
+    })
+}
+
+/// 把 `-h` 解析出来的结果、上次缓存的能力、与服务端权威清单合并。
 ///
 /// - 顺序按**服务端**清单 —— 它才是「现在能用什么」的答案；
-/// - 档位/时长优先用 `-h` 已经写清楚的值（零成本），只有 help 里没有的新型号才探针补齐；
-/// - 服务端有、help 没有 → 追加；help 有、服务端没有 → 丢掉（型号已下线）。
-/// - 探测失败（空清单）时原样返回 help 结果，绝不因为一次网络抖动把型号列表清空。
+/// - 档位/时长优先用 `-h` 已经写清楚的值（零成本）；
+/// - `-h` 里没有的新型号：上次探测过（且缓存 `probe_version` 有效）就直接复用，
+///   其余**全部**并发探测补齐 —— 以前每次最多补 6 个（`PROBE_EXTRA_LIMIT`），
+///   服务端一次新增十几个型号时后面的被静默丢掉，表现就是「更新不出来模型」；
+/// - 探测不到可用档位的新型号不放进清单（例如旧 CLI 本地只放行 720p、
+///   而它只支持 1080p 的 Kling 预览），免得用户在下拉里选中后必然报错；
+/// - 探测失败（服务端清单为空）时原样返回 help 结果，绝不因为一次网络抖动把型号列表清空。
 fn merge_legacy_models(
     executable: &str,
     media: LegacyMedia,
-    help_models: Vec<LegacyCliModel>,
+    help_models: &[LegacyCliModel],
+    probed: Vec<String>,
+    cached: &[LegacyCliModel],
 ) -> Vec<LegacyCliModel> {
-    let probed = probe_versions(executable, media);
     if probed.is_empty() {
-        return help_models;
+        return help_models.to_vec();
+    }
+
+    // 第一步：不花进程就能定的先定下来（help 自带 / 缓存复用）。
+    let mut slots: Vec<Option<LegacyCliModel>> = vec![None; probed.len()];
+    let mut pending: Vec<(usize, String)> = Vec::new();
+    for (index, version) in probed.iter().enumerate() {
+        if let Some(existing) = help_models.iter().find(|item| item.version == *version) {
+            let mut model = existing.clone();
+            if model.resolutions.is_empty() {
+                if let Some(hint) = reusable_cached_model(cached, version, media) {
+                    model.resolutions = hint.resolutions.clone();
+                    if media == LegacyMedia::Video {
+                        model.min_duration = model.min_duration.or(hint.min_duration);
+                        model.max_duration = model.max_duration.or(hint.max_duration);
+                    }
+                } else {
+                    pending.push((index, version.clone()));
+                }
+            }
+            slots[index] = Some(model);
+            continue;
+        }
+        if let Some(hint) = reusable_cached_model(cached, version, media) {
+            slots[index] = Some(LegacyCliModel {
+                version: version.clone(),
+                resolutions: hint.resolutions.clone(),
+                min_duration: hint.min_duration,
+                max_duration: hint.max_duration,
+            });
+        } else {
+            pending.push((index, version.clone()));
+        }
+    }
+
+    // 第二步：剩下的并发探测。
+    if !pending.is_empty() {
+        let pending_versions: Vec<String> =
+            pending.iter().map(|(_, version)| version.clone()).collect();
+        let mut outcomes = run_probe_tasks(executable, media, &pending_versions);
+        for (index, version) in pending {
+            match outcomes.remove(&version) {
+                Some(outcome) => {
+                    let mut model =
+                        slots[index].take().unwrap_or_else(|| LegacyCliModel {
+                            version: version.clone(),
+                            resolutions: Vec::new(),
+                            min_duration: None,
+                            max_duration: None,
+                        });
+                    model.resolutions = outcome.resolutions;
+                    if media == LegacyMedia::Video {
+                        model.min_duration = outcome.min_duration;
+                        model.max_duration = outcome.max_duration;
+                    }
+                    slots[index] = Some(model);
+                }
+                None => {
+                    // 探测不到可用档位：help 里原本就有的保留（至少别丢），新型号留空待下面过滤。
+                }
+            }
+        }
     }
 
     let mut merged: Vec<LegacyCliModel> = Vec::with_capacity(probed.len());
-    let mut probed_extras = 0usize;
-    for version in probed {
-        if let Some(existing) = help_models.iter().find(|item| item.version == version) {
-            let mut model = existing.clone();
-            if model.resolutions.is_empty() {
-                model.resolutions = match media {
-                    LegacyMedia::Image => probe_image_resolutions(executable, &version),
-                    LegacyMedia::Video => probe_video_resolutions(executable, &version),
-                };
-            }
-            merged.push(model);
+    for slot in slots {
+        let Some(model) = slot else {
+            continue;
+        };
+        let from_help = help_models.iter().any(|item| item.version == model.version);
+        if !from_help && model.resolutions.is_empty() {
             continue;
         }
-        if probed_extras >= PROBE_EXTRA_LIMIT {
-            continue;
-        }
-        probed_extras += 1;
-        let resolutions = match media {
-            LegacyMedia::Image => probe_image_resolutions(executable, &version),
-            LegacyMedia::Video => probe_video_resolutions(executable, &version),
-        };
-        let (min_duration, max_duration) = if media == LegacyMedia::Video {
-            match resolutions.first() {
-                Some(resolution) => match probe_video_duration(executable, &version, resolution) {
-                    Some((min, max)) => (Some(min), Some(max)),
-                    None => (None, None),
-                },
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-        merged.push(LegacyCliModel {
-            version,
-            resolutions,
-            min_duration,
-            max_duration,
-        });
+        merged.push(model);
     }
 
     // 服务端清单为空才保留的兜底已经在上面 return 掉了；到这里 help 里多出来的型号
@@ -1938,9 +2198,9 @@ fn merge_legacy_models(
 /// 读一次 CLI 版本（`dreamina version` → 纯 JSON）。
 ///
 /// 单独抽出来是因为它单独一次进程启动就要十几秒（CLI 启动时会联网检查更新，
-/// 本机实测无代理 18 秒），所以只在**用户手动刷新**时重新读，自动同步沿用缓存值。
+/// 本机实测无代理 18 秒），所以只在**没有缓存版本号**时才重新读一次。
 fn read_legacy_cli_version(executable: &str) -> String {
-    let Ok((_, raw)) = try_spawn_cli_capture(
+    let Ok((_, raw)) = probe_spawn_cli_capture(
         executable,
         &["version".to_string()],
         LEGACY_META_TIMEOUT,
@@ -1960,17 +2220,16 @@ fn read_legacy_cli_version(executable: &str) -> String {
 }
 
 /// `cli_version_hint` 有值就跳过 `version` 调用 —— 每次调用都是十几秒的进程启动。
+///
+/// `cached` 是上一次的清单（仅当它的 `probe_version` 仍然有效时调用方才会传）：
+/// 里面已有的新型号能力直接复用，只为真正没探过的型号起进程。
 fn fetch_legacy_catalog(
     executable: &str,
     cli_version_hint: Option<&str>,
+    cached: Option<&LegacyCliCatalog>,
 ) -> Result<LegacyCliCatalog, String> {
-    let cli_version = match cli_version_hint {
-        Some(version) if !version.trim().is_empty() => version.trim().to_string(),
-        _ => read_legacy_cli_version(executable),
-    };
-
     let help = |command: &str| -> Result<String, String> {
-        let (success, raw) = try_spawn_cli_capture(
+        let (success, raw) = probe_spawn_cli_capture(
             executable,
             &[command.to_string(), "-h".to_string()],
             LEGACY_META_TIMEOUT,
@@ -1983,23 +2242,61 @@ fn fetch_legacy_catalog(
         Ok(raw)
     };
 
-    // 顺序不能乱：`-h` 先给「已知档位」（零成本），探针再补「help 还没写」的型号。
-    // 两次 merge 共用一个 CLI 进程锁，所以是一次一次跑的；因此下面刻意省掉了
-    // 每次刷新都能省则省的调用（见 `cli_version_hint`）。
+    // 四个只读请求（`-h` ×2、服务端型号白名单 ×2，以及可选的 `version`）互不依赖，并行跑：
+    // 旧 CLI 每次启动都要联网自检十几秒，一个个排队光这一步就得一分多钟。
+    // 它们只在 `-h` / 参数校验阶段活动，不提交任何生成，所以不走全局进程锁。
+    let (cli_version, image_help, video_help, image_probed, video_probed) =
+        std::thread::scope(|scope| {
+            let version_handle = match cli_version_hint {
+                Some(version) if !version.trim().is_empty() => None,
+                _ => Some(scope.spawn(|| read_legacy_cli_version(executable))),
+            };
+            let image_help_handle = scope.spawn(|| help("text2image"));
+            let video_help_handle = scope.spawn(|| help("text2video"));
+            let image_probe_handle = scope.spawn(|| probe_versions(executable, LegacyMedia::Image));
+            let video_probe_handle = scope.spawn(|| probe_versions(executable, LegacyMedia::Video));
+            (
+                match version_handle {
+                    Some(handle) => handle.join().unwrap_or_default(),
+                    None => cli_version_hint.unwrap_or_default().trim().to_string(),
+                },
+                image_help_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("读取 text2image -h 失败".to_string())),
+                video_help_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("读取 text2video -h 失败".to_string())),
+                image_probe_handle.join().unwrap_or_default(),
+                video_probe_handle.join().unwrap_or_default(),
+            )
+        });
+    let image_help = image_help?;
+    let video_help = video_help?;
+
+    let image_help_models = parse_legacy_image_help(&image_help);
+    let video_help_models = parse_legacy_video_help(&video_help);
+    let cached_image: &[LegacyCliModel] = cached.map(|item| item.image.as_slice()).unwrap_or(&[]);
+    let cached_video: &[LegacyCliModel] = cached.map(|item| item.video.as_slice()).unwrap_or(&[]);
+
     let image = merge_legacy_models(
         executable,
         LegacyMedia::Image,
-        parse_legacy_image_help(&help("text2image")?),
+        &image_help_models,
+        image_probed,
+        cached_image,
     );
     let video = merge_legacy_models(
         executable,
         LegacyMedia::Video,
-        parse_legacy_video_help(&help("text2video")?),
+        &video_help_models,
+        video_probed,
+        cached_video,
     );
 
     Ok(LegacyCliCatalog {
         cli_version,
         fetched_at: now_secs(),
+        probe_version: LEGACY_PROBE_VERSION,
         image,
         video,
     })
@@ -2070,8 +2367,15 @@ pub async fn jimeng_cli_model_catalog(
     }
     let force = force_refresh.unwrap_or(false);
     let cached = read_cached_legacy(&app);
-    if !force {
-        if let Some(fresh) = cached.as_ref().filter(|item| now_secs() - item.fetched_at < CATALOG_TTL_SECS) {
+    // 能力格式版本对得上才算「有效缓存」：老缓存里视频新型号档位是错的（见 LEGACY_PROBE_VERSION）。
+    let cache_current = cached
+        .as_ref()
+        .is_some_and(|item| item.probe_version >= LEGACY_PROBE_VERSION);
+    if !force && cache_current {
+        if let Some(fresh) = cached
+            .as_ref()
+            .filter(|item| now_secs() - item.fetched_at < CATALOG_TTL_SECS)
+        {
             return Ok(fresh.clone());
         }
     }
@@ -2082,9 +2386,10 @@ pub async fn jimeng_cli_model_catalog(
     } else {
         cached.as_ref().map(|item| item.cli_version.clone())
     };
+    let cached_for_reuse = if cache_current { cached } else { None };
     let app_for_task = app.clone();
     let result = tokio::task::spawn_blocking(move || {
-        fetch_legacy_catalog(&executable, version_hint.as_deref())
+        fetch_legacy_catalog(&executable, version_hint.as_deref(), cached_for_reuse.as_ref())
     })
     .await
     .map_err(|error| format!("即梦 CLI 模型清单任务中断: {error}"))?;
@@ -2250,8 +2555,128 @@ Supported combinations:
         // 探针失败（`executable` 不存在 → 空清单）时必须原样返回 help 结果,
         // 绝不能因为一次网络抖动把型号列表清空。
         let help = parse_legacy_image_help(IMAGE_HELP);
-        let merged = merge_legacy_models("/nonexistent/lentalk-probe", LegacyMedia::Image, help.clone());
+        let merged = merge_legacy_models(
+            "/nonexistent/lentalk-probe",
+            LegacyMedia::Image,
+            &help,
+            Vec::new(),
+            &[],
+        );
         assert_eq!(merged, help);
+    }
+
+    #[test]
+    fn merge_reuses_cached_capabilities_for_all_server_extras() {
+        // 服务端清单里、help 里没有的型号：能复用缓存能力的**全部**保留（不再有 6 个上限），
+        // help 里有但服务端已下线的（seedance2.0mini 等）丢掉，help 有的档位以 help 为准。
+        let help = parse_legacy_video_help(VIDEO_HELP);
+        let probed: Vec<String> = [
+            "seedance2.0",
+            "seedance2.5",
+            "seedance2.6",
+            "seedance2.6_flash",
+            "wan3.0",
+            "dreamina_kling_45_preview",
+        ]
+        .iter()
+        .map(|version| version.to_string())
+        .collect();
+        let cached = vec![
+            LegacyCliModel {
+                version: "seedance2.6".into(),
+                resolutions: vec!["720p".into()],
+                min_duration: Some(4),
+                max_duration: Some(30),
+            },
+            LegacyCliModel {
+                version: "seedance2.6_flash".into(),
+                resolutions: vec!["720p".into()],
+                min_duration: Some(4),
+                max_duration: Some(30),
+            },
+            LegacyCliModel {
+                version: "wan3.0".into(),
+                resolutions: vec!["720p".into()],
+                min_duration: Some(4),
+                max_duration: Some(15),
+            },
+            // 档位/时长不全的缓存不算完整能力 → 不复用（这里探测进程不存在，因此被丢弃）
+            LegacyCliModel {
+                version: "dreamina_kling_45_preview".into(),
+                resolutions: vec!["720p".into()],
+                min_duration: None,
+                max_duration: None,
+            },
+        ];
+        let merged = merge_legacy_models(
+            "/nonexistent/lentalk-probe",
+            LegacyMedia::Video,
+            &help,
+            probed,
+            &cached,
+        );
+        let versions: Vec<&str> = merged.iter().map(|model| model.version.as_str()).collect();
+        assert_eq!(
+            versions,
+            vec![
+                "seedance2.0",
+                "seedance2.5",
+                "seedance2.6",
+                "seedance2.6_flash",
+                "wan3.0"
+            ]
+        );
+        let seedance25 = merged.iter().find(|model| model.version == "seedance2.5").unwrap();
+        assert_eq!(seedance25.resolutions, vec!["480p", "720p", "1080p"]);
+        assert_eq!(seedance25.max_duration, Some(30));
+        let wan = merged.iter().find(|model| model.version == "wan3.0").unwrap();
+        assert_eq!(wan.resolutions, vec!["720p"]);
+        assert_eq!(wan.min_duration, Some(4));
+        assert_eq!(wan.max_duration, Some(15));
+        // 旧 CLI 本地只放行 720p、而它只支持 1080p → 不可用，不进清单
+        assert!(!versions.contains(&"dreamina_kling_45_preview"));
+    }
+
+    #[test]
+    fn merge_keeps_image_extras_from_cache_in_server_order() {
+        let help = parse_legacy_image_help(IMAGE_HELP);
+        let probed: Vec<String> = ["3.0", "5.0Pro", "5.5", "Anycook", "Image2.6Pro", "UnknownX"]
+            .iter()
+            .map(|version| version.to_string())
+            .collect();
+        let cached = vec![
+            LegacyCliModel {
+                version: "5.5".into(),
+                resolutions: vec!["1.5k".into(), "2k".into()],
+                min_duration: None,
+                max_duration: None,
+            },
+            LegacyCliModel {
+                version: "Anycook".into(),
+                resolutions: vec!["2k".into(), "4k".into()],
+                min_duration: None,
+                max_duration: None,
+            },
+            LegacyCliModel {
+                version: "Image2.6Pro".into(),
+                resolutions: vec!["1k".into(), "2k".into(), "4k".into()],
+                min_duration: None,
+                max_duration: None,
+            },
+        ];
+        let merged = merge_legacy_models(
+            "/nonexistent/lentalk-probe",
+            LegacyMedia::Image,
+            &help,
+            probed,
+            &cached,
+        );
+        let versions: Vec<&str> = merged.iter().map(|model| model.version.as_str()).collect();
+        assert_eq!(versions, vec!["3.0", "5.0Pro", "5.5", "Anycook", "Image2.6Pro"]);
+        let pro_old = merged.iter().find(|model| model.version == "5.0Pro").unwrap();
+        assert_eq!(pro_old.resolutions, vec!["1.5k", "2k", "4k"]);
+        let anycook = merged.iter().find(|model| model.version == "Anycook").unwrap();
+        assert_eq!(anycook.resolutions, vec!["2k", "4k"]);
     }
 
     /// 真机自检：`-h` 文本落后于服务端时, 合并结果必须把新型号补进来。
@@ -2259,24 +2684,52 @@ Supported combinations:
     #[test]
     #[ignore = "需要本机已登录即梦 CLI（探测请求不扣积分）"]
     fn live_legacy_catalog_includes_server_only_models() {
-        let catalog = fetch_legacy_catalog("dreamina", None).expect("读取旧 CLI 清单");
+        let catalog = fetch_legacy_catalog("dreamina", None, None).expect("读取旧 CLI 清单");
+        assert_eq!(catalog.probe_version, LEGACY_PROBE_VERSION);
         let versions: Vec<&str> = catalog.image.iter().map(|m| m.version.as_str()).collect();
-        assert!(versions.contains(&"5.0lite"), "图片型号缺 5.0lite: {versions:?}");
-        assert!(versions.contains(&"4.8"), "图片型号缺 4.8: {versions:?}");
+        for expected in ["4.8", "5.0lite", "Anycook", "Image2.6Pro", "ImageMax1.0", "N-3.0"] {
+            assert!(versions.contains(&expected), "图片型号缺 {expected}: {versions:?}");
+        }
+        // 服务端已下线的旧型号不该再出现在清单里
+        for retired in ["4.0", "4.1", "4.6"] {
+            assert!(!versions.contains(&retired), "已下线的图片型号仍在: {retired}");
+        }
         let lite = catalog.image.iter().find(|m| m.version == "5.0lite").unwrap();
         assert_eq!(lite.resolutions, vec!["2k", "4k"]);
+        let pro = catalog.image.iter().find(|m| m.version == "Image2.6Pro").unwrap();
+        assert_eq!(pro.resolutions, vec!["1k", "2k", "4k"]);
+        let anycook = catalog.image.iter().find(|m| m.version == "Anycook").unwrap();
+        assert_eq!(anycook.resolutions, vec!["2k", "4k"]);
 
         let video: Vec<&str> = catalog.video.iter().map(|m| m.version.as_str()).collect();
-        assert!(
-            video.contains(&"seedance2.5_flash"),
-            "视频型号缺 seedance2.5_flash: {video:?}"
-        );
-        let flash = catalog
-            .video
-            .iter()
-            .find(|m| m.version == "seedance2.5_flash")
-            .unwrap();
-        assert_eq!(flash.resolutions, vec!["720p", "1080p", "4k"]);
+        for expected in ["seedance2.5_flash", "seedance2.6", "seedance2.6_flash", "wan3.0", "happyhorse_1.0"] {
+            assert!(video.contains(&expected), "视频型号缺 {expected}: {video:?}");
+        }
+        // 只支持 1080p、却被旧 CLI 本地只放行 720p 的型号在旧 CLI 通道不可用 → 不进清单
+        assert!(!video.contains(&"dreamina_kling_45_preview"));
+        // 没被 help 单独声明的型号只放行 720p（以前错写成 720p/1080p/4k）
+        for model in &catalog.video {
+            if model.version != "seedance2.5" && model.version != "seedance2.0_vip" {
+                assert_eq!(
+                    model.resolutions,
+                    vec!["720p"],
+                    "{} 的档位应为仅 720p",
+                    model.version
+                );
+                assert!(
+                    model.min_duration.is_some() && model.max_duration.is_some(),
+                    "{} 缺时长区间",
+                    model.version
+                );
+            }
+        }
+        let flash = catalog.video.iter().find(|m| m.version == "seedance2.5_flash").unwrap();
+        assert_eq!(flash.resolutions, vec!["720p"]);
+        assert_eq!(flash.min_duration, Some(4));
         assert_eq!(flash.max_duration, Some(30));
+        let seedance26 = catalog.video.iter().find(|m| m.version == "seedance2.6").unwrap();
+        assert_eq!(seedance26.resolutions, vec!["720p"]);
+        assert_eq!(seedance26.min_duration, Some(4));
+        assert_eq!(seedance26.max_duration, Some(30));
     }
 }

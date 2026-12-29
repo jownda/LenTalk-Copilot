@@ -3,7 +3,8 @@ import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { UiButton, UiSelect, UiTextArea } from "@/components/ui/primitives";
 import { useCanvasStore } from "@/stores/canvasStore";
-import { buildCustomProviderId, useSettingsStore } from "@/stores/settingsStore";
+import { useChatProviders } from '@/features/canvas/application/chatProviders';
+import { buildCustomProviderId } from "@/stores/settingsStore";
 import { useProjectStore } from "@/stores/projectStore";
 import type { HypitStudioNodeData } from "../domain/canvasNodes";
 import type { ReplicationElement } from "../domain/hypitReplication";
@@ -33,7 +34,7 @@ export function HypitReplicationPanel({ id, data }: { id: string; data: HypitStu
   const { t } = useTranslation();
   const nodes = useCanvasStore((s) => s.nodes);
   const edges = useCanvasStore((s) => s.edges);
-  const apis = useSettingsStore((s) => s.customApis);
+  const apis = useChatProviders();
   const catalogRevision = useJimengCatalogRevision();
   const update = (patch: Partial<HypitStudioNodeData>) => useCanvasStore.getState().updateNodeData(id, patch);
   const videos = useMemo(() => resolver.collectInputVideos(id, nodes, edges), [id, nodes, edges]);

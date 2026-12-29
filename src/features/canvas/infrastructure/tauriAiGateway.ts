@@ -24,10 +24,24 @@ import {
 import { createCompactImageDataUrl, imageUrlToDataUrl, persistImageLocally } from "@/features/canvas/application/imageData";
 import { throwIfVideoSubmissionCanceled, isVideoGenerationCanceledMessage } from "@/features/canvas/application/videoGenerationCancel";
 import { useSettingsStore } from "@/stores/settingsStore";
+import { CODEX_IMAGE } from "@/features/canvas/models/codex";
 import { useJimengCanvasCliStore } from "@/stores/jimengCanvasCliStore";
 import { generateJimengCanvasAudio, generateJimengCanvasVideo } from "@/commands/jimengCanvasCli";
+import {
+  generateJimengNovelAudio,
+  generateJimengNovelVideo,
+  recoverJimengNovelAudio,
+} from "@/commands/jimengNovelCli";
+import { useJimengNovelCliStore } from "@/stores/jimengNovelCliStore";
+import { buildJimengNovelAudioParameters } from "@/features/canvas/infrastructure/jimengNovelAudioParameters";
 import { ensureJimengCanvasProject } from "@/features/canvas/application/jimengCanvasProject";
-import { isApiKeylessProvider, JIMENG_CANVAS_CLI_PROVIDER_ID, JIMENG_CLI_PROVIDER_ID, resolveVideoModelProfile } from "@/features/canvas/models";
+import {
+  isApiKeylessProvider,
+  JIMENG_CANVAS_CLI_PROVIDER_ID,
+  JIMENG_CLI_PROVIDER_ID,
+  JIMENG_NOVEL_CLI_PROVIDER_ID,
+  resolveVideoModelProfile,
+} from "@/features/canvas/models";
 import { getVideoModel } from "@/features/canvas/models";
 import { getAudioModel } from "@/features/canvas/models";
 import { RHTV_CANVAS_PROVIDER_ID, RUNNINGHUB_CLI_PROVIDER_ID } from "@/features/canvas/models";
@@ -56,6 +70,7 @@ function rhtvCustomParams(extraParams?: Record<string, unknown>): string[] {
 }
 import { toVideoGenerationRequest } from "@/features/canvas/application/videoGeneration";
 import { persistAudioLocally, persistVideoLocally } from "@/features/canvas/application/mediaPersistence";
+import { isVideoMediaOutputPath } from "@/features/canvas/application/mediaOutputKind";
 import { isRjmVideoApiBaseUrl } from "@/commands/videoApi";
 import { isZhenjianProvider } from "@/commands/zhenjianApi";
 import { isZzdhProvider } from "@/commands/zzdhApi";
@@ -124,6 +139,7 @@ export function needsCompatibilityVideoWorker(payload: GenerateVideoPayload): bo
     // 即梦画布 CLI 也是本地命令: 不进这个判定就会被打包成 OpenAI 兼容异步任务投给 Rust,
     // 直接得到「视频生成仅支持自定义平台(custom:*)模型」—— 本地 CLI 分支根本没机会执行。
     payload.model.startsWith("jimeng-canvas/") ||
+    payload.model.startsWith(`${JIMENG_NOVEL_CLI_PROVIDER_ID}/`) ||
     (payload.model.startsWith(`${RUNNINGHUB_CLI_PROVIDER_ID}/`) && !usesRunningHubCliDirectApi(payload.model))
   );
 }
@@ -828,7 +844,7 @@ export const tauriAiGateway: AiGateway = {
     const isMidjourney = isMidjourneyImageModel(payload.model);
 
     return await generateImage({
-      prompt: localizeReferenceTokens(withAspectRatioRequirement(payload.prompt, payload.aspectRatio), payload.model),
+      prompt: localizeReferenceTokens(payload.model === CODEX_IMAGE ? payload.prompt : withAspectRatioRequirement(payload.prompt, payload.aspectRatio), payload.model),
       negative_prompt: payload.negativePrompt,
       model: payload.model,
       size: payload.size,
@@ -862,9 +878,10 @@ export const tauriAiGateway: AiGateway = {
     // 这里按整个 provider 前缀判断: 普通图片(`image-*`)与超清(`upscale`)都算。
     const isJimengCliImage =
       payload.model.startsWith(`${JIMENG_CLI_PROVIDER_ID}/`) ||
-      payload.model.startsWith(`${JIMENG_CANVAS_CLI_PROVIDER_ID}/`);
+      payload.model.startsWith(`${JIMENG_CANVAS_CLI_PROVIDER_ID}/`) ||
+      payload.model.startsWith(`${JIMENG_NOVEL_CLI_PROVIDER_ID}/`);
     const prompt = localizeReferenceTokens(
-      isJimengCliImage ? payload.prompt : withAspectRatioRequirement(payload.prompt, payload.aspectRatio),
+      isJimengCliImage || payload.model === CODEX_IMAGE ? payload.prompt : withAspectRatioRequirement(payload.prompt, payload.aspectRatio),
       payload.model,
     );
     return await submitGenerateImageJob({
@@ -1163,6 +1180,34 @@ export const tauriAiGateway: AiGateway = {
         }),
       );
     }
+    if (payload.model.startsWith(`${JIMENG_NOVEL_CLI_PROVIDER_ID}/`)) {
+      const model = payload.model.slice(`${JIMENG_NOVEL_CLI_PROVIDER_ID}/`.length);
+      const referenceImages = (payload.referenceImages ?? [])
+        .map((item) => item.trim())
+        .filter(Boolean);
+      const referenceVideos =
+        payload.imageMode === "first-last"
+          ? []
+          : ((payload.extraParams?.reference_videos as string[] | undefined) ?? [])
+              .map((item) => item.trim())
+              .filter(Boolean);
+      const referenceAudio = (payload.referenceAudio ?? [])
+        .map((item) => item.trim())
+        .filter(Boolean);
+      return await persistVideoLocally(
+        await generateJimengNovelVideo({
+          executable: useJimengNovelCliStore.getState().executable,
+          prompt: payload.prompt,
+          model,
+          duration: payload.duration,
+          aspectRatio: payload.aspectRatio,
+          resolution: payload.videoResolution,
+          referenceImages: referenceImages.length ? referenceImages : undefined,
+          referenceVideos: referenceVideos.length ? referenceVideos : undefined,
+          referenceAudio: referenceAudio.length ? referenceAudio : undefined,
+        }),
+      );
+    }
     if (payload.model.startsWith(`${RUNNINGHUB_CLI_PROVIDER_ID}/`)) {
       const canonicalEndpoint = payload.model.slice(`${RUNNINGHUB_CLI_PROVIDER_ID}/`.length);
       const sources = await normalizeUrlsForCli(payload.referenceImages, "image");
@@ -1403,6 +1448,53 @@ export const tauriAiGateway: AiGateway = {
    *   - 其余平台        → OpenAI 兼容 /v1/audio/speech
    */
   generateAudio: async (payload: GenerateAudioPayload) => {
+    if (payload.model.startsWith(`${JIMENG_NOVEL_CLI_PROVIDER_ID}/`)) {
+      const model = payload.model.slice(`${JIMENG_NOVEL_CLI_PROVIDER_ID}/`.length);
+      const profile = getAudioModel(payload.model)?.jimengAudio;
+      const referenceAudio = payload.referenceAudio?.trim();
+      const referenceAudioList = Array.from(
+        new Set([
+          ...(payload.referenceAudios ?? []).map((item) => item.trim()).filter(Boolean),
+          ...(referenceAudio ? [referenceAudio] : []),
+        ]),
+      );
+      const referenceImages = Array.from(
+        new Set((payload.referenceImages ?? []).map((item) => item.trim()).filter(Boolean)),
+      );
+      const referenceVideos = Array.from(
+        new Set((payload.referenceVideos ?? []).map((item) => item.trim()).filter(Boolean)),
+      );
+      const scenarioRaw = payload.extraParams?.jimeng_scenario;
+      // `--parameters` 只在 SeedAudio 1.5 这类声明了 task_type 能力的档案上使用；
+      // 「全能配音」是多参考普通生成，必须走 reference，不能误映射成 dubbing
+      // （dubbing 是原片翻译配音链路，会直接拒掉参考音色+文案的请求）。
+      const parameters = buildJimengNovelAudioParameters(
+        scenarioRaw,
+        Boolean(profile?.targetLanguages?.length),
+      );
+      const voiceId =
+        profile?.supportsVoice && payload.voice?.trim() ? payload.voice.trim() : undefined;
+      const generationToken =
+        typeof payload.extraParams?.jimeng_generation_token === "string"
+          ? payload.extraParams.jimeng_generation_token
+          : undefined;
+      const generatedAudioPath = await generateJimengNovelAudio({
+        executable: useJimengNovelCliStore.getState().executable,
+        prompt: payload.prompt,
+        model,
+        referenceAudio: referenceAudioList.length ? referenceAudioList : undefined,
+        referenceImages: referenceImages.length ? referenceImages : undefined,
+        referenceVideos: referenceVideos.length ? referenceVideos : undefined,
+        speaker: voiceId,
+        parameters,
+        generationToken,
+      });
+      return [
+        isVideoMediaOutputPath(generatedAudioPath)
+          ? await persistVideoLocally(generatedAudioPath)
+          : await persistAudioLocally(generatedAudioPath),
+      ];
+    }
     if (payload.model.startsWith(`${JIMENG_CANVAS_CLI_PROVIDER_ID}/`)) {
       const model = payload.model.slice(`${JIMENG_CANVAS_CLI_PROVIDER_ID}/`.length);
       /**
@@ -1415,7 +1507,18 @@ export const tauriAiGateway: AiGateway = {
        */
       const profile = getAudioModel(payload.model)?.jimengAudio;
       const isMusic = profile ? profile.mode === "music" : model === "seed_music_1.0";
-      const referenceAudio = payload.referenceAudio?.trim() ? [payload.referenceAudio.trim()] : undefined;
+      const referenceAudio = payload.referenceAudio?.trim();
+      const upstreamAudios = (payload.referenceAudios ?? []).map((item) => item.trim()).filter(Boolean);
+      // 上游 @ 引用的参考音频 + 声音克隆样音合并去重（即梦 `--ref` 按资源去重）。
+      const referenceAudioList = Array.from(
+        new Set([...upstreamAudios, ...(referenceAudio ? [referenceAudio] : [])]),
+      );
+      const referenceImages = Array.from(
+        new Set((payload.referenceImages ?? []).map((item) => item.trim()).filter(Boolean)),
+      );
+      const referenceVideos = Array.from(
+        new Set((payload.referenceVideos ?? []).map((item) => item.trim()).filter(Boolean)),
+      );
       // 场景：节点把它放在 extraParams 里（不进 GenerateAudioPayload 的类型，
       // 免得所有平台都被迫认识一个只有即梦用的字段）。
       const scenarioRaw = payload.extraParams?.jimeng_scenario;
@@ -1437,19 +1540,26 @@ export const tauriAiGateway: AiGateway = {
         : undefined;
       const canvasExecutable = useJimengCanvasCliStore.getState().executable;
       const canvasProjectId = await ensureJimengCanvasProject(canvasExecutable);
-      return [await persistAudioLocally(
-        await generateJimengCanvasAudio({
-          executable: canvasExecutable,
-          projectId: canvasProjectId,
-          prompt: payload.prompt,
-          model,
-          mode: isMusic ? "music" : "tts",
-          duration,
-          referenceAudio,
-          scenario,
-          voiceId,
-        }),
-      )];
+      const generatedAudioPath = await generateJimengCanvasAudio({
+        executable: canvasExecutable,
+        projectId: canvasProjectId,
+        prompt: payload.prompt,
+        model,
+        mode: isMusic ? "music" : "tts",
+        duration,
+        referenceAudio: referenceAudioList.length ? referenceAudioList : undefined,
+        referenceImages: referenceImages.length ? referenceImages : undefined,
+        referenceVideos: referenceVideos.length ? referenceVideos : undefined,
+        scenario,
+        voiceId,
+      });
+      // Seed Audio 1.5 带视频参考时，平台返回的是「原画面 + 新配音」的 mp4 成片，
+      // 不能按音频落盘到 audio 目录；按实际扩展名分流到视频/音频目录。
+      return [
+        isVideoMediaOutputPath(generatedAudioPath)
+          ? await persistVideoLocally(generatedAudioPath)
+          : await persistAudioLocally(generatedAudioPath),
+      ];
     }
     if (payload.model.startsWith(`${RUNNINGHUB_CLI_PROVIDER_ID}/`)) {
       const endpoint = payload.model.slice(`${RUNNINGHUB_CLI_PROVIDER_ID}/`.length);
@@ -1516,6 +1626,21 @@ export const tauriAiGateway: AiGateway = {
       suno_second_clip_id: payload.suno?.secondClipId,
       extra_params: injected.extraParams,
     });
+  },
+  recoverJimengNovelAudio: async (generationToken: string) => {
+    const result = await recoverJimengNovelAudio(generationToken);
+    if (result.status === "succeeded" && result.path) {
+      return {
+        status: "succeeded" as const,
+        path: isVideoMediaOutputPath(result.path)
+          ? await persistVideoLocally(result.path)
+          : await persistAudioLocally(result.path),
+      };
+    }
+    return {
+      status: result.status,
+      message: result.message ?? undefined,
+    };
   },
   /**
    * 创建音色资产(音色克隆 / 音色设计)。

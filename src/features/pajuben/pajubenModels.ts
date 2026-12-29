@@ -35,10 +35,24 @@ export function isPajubenAudioInputModel(model: string): boolean {
     /(?:^|[-_/.])gpt[-_]?4o[-_]?(?:audio|realtime)(?:[-_.]|\d|$)/.test(value) ||
     // 名字里自带能力的语音/全模态模型：step-audio、mimo-audio、kimi-audio、
     // glm-4-voice、gpt-4o-mini-audio 之类，统一按 -audio/-omni/-voice/-realtime 收口。
+    /(?:^|[-_/.])(?:gpt[-_]?6[.-]?3)(?:[-_/.]|\d|$)/.test(value) ||
     /(?:^|[-_/.])(?:step|mimo|kimi|glm|doubao)[-_.]?(?:audio|omni|voice|realtime)(?:[-_/.]|\d|$)/.test(
       value,
     ) ||
     /[-_.](?:audio|omni|voice)(?:[-_.]|$)/.test(value)
+  );
+}
+
+/**
+ * 合并后的单模型默认值：优先新出的全模态模型（当前默认 gpt-6.3），
+ * 其次任何能听声的模型，最后退回列表第一项。
+ */
+export function pickPajubenDefaultModel(options: PajubenModelOption[]): PajubenModelOption | null {
+  return (
+    options.find((option) => /(?:^|[-_/.])(?:gpt[-_]?6[.-]?3)(?:[-_/.]|\d|$)/i.test(option.model.trim())) ??
+    options.find((option) => isPajubenAudioInputModel(option.model)) ??
+    options[0] ??
+    null
   );
 }
 

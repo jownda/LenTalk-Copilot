@@ -12,7 +12,7 @@ import {
   jimengAutoVideoUnitCredits,
   useJimengCatalogStore,
 } from "./jimengCatalog";
-import { getImageModel, getVideoModel, listImageModels, listVideoModels } from "./registry";
+import { getImageModel, getVideoModel, listAudioModels, listImageModels, listVideoModels } from "./registry";
 
 function entry(partial: Partial<JimengCatalogEntry> & { model: string }): JimengCatalogEntry {
   return {
@@ -93,17 +93,31 @@ describe("即梦画布 CLI 模型目录合并", () => {
 
   it("目录里有、策展表没有的模型追加到末尾", () => {
     __setJimengCatalogForTest(
-      catalog([entry({ model: "jimeng_smart_image_v1", displayName: "即梦 ImageMax 1.0", resolutions: ["1K", "2K", "4K"] })])
+      catalog([
+        entry({ model: "seedream_5.5", resolutions: ["1.5K", "2K", "3K"] }),
+        entry({ model: "brand_new_model", displayName: "全新图片模型", resolutions: ["1K", "2K"] }),
+      ])
     );
 
     const models = listImageModels();
-    const added = models.find((item) => item.id === "jimeng-canvas/jimeng_smart_image_v1");
+    const added = models.find((item) => item.id === "jimeng-canvas/brand_new_model");
     expect(added).toBeDefined();
-    expect(added!.displayName).toContain("即梦 ImageMax 1.0");
-    expect(added!.resolutions).toHaveLength(3);
+    expect(added!.displayName).toContain("全新图片模型");
+    expect(added!.resolutions).toHaveLength(2);
     // 追加项必须排在所有策展项之后
-    const lastCuratedIndex = models.findIndex((item) => item.id === "jimeng-canvas/high_aes_general_v50_flash");
+    const lastCuratedIndex = models.findIndex((item) => item.id === "jimeng-canvas/seedream_5.5");
     expect(models.indexOf(added!)).toBeGreaterThan(lastCuratedIndex);
+  });
+
+  it("目录在手时策展表里已下线的型号（seedream 4.6/4.1/4.0）被过滤掉", () => {
+    __setJimengCatalogForTest(
+      catalog([entry({ model: "seedream_5.5", resolutions: ["1.5K", "2K", "3K"] })])
+    );
+
+    const ids = listImageModels()
+      .filter((item) => item.providerId === "jimeng-canvas")
+      .map((item) => item.id);
+    expect(ids).toEqual(["jimeng-canvas/seedream_5.5"]);
   });
 
   it("视频目录：时长区间与参考图上限来自清单", () => {
@@ -131,8 +145,29 @@ describe("即梦画布 CLI 模型目录合并", () => {
   it("目录不可用时不崩，仍返回内置策展模型", () => {
     __setJimengCatalogForTest(null);
     const model = getImageModel("jimeng-canvas/seedream_5.5");
-    expect(model.resolutions.map((option) => option.value)).toEqual(["1.5K", "2K"]);
+    // 兜底档位与 1.6.0 目录实测一致（1.5K / 2K / 3K）
+    expect(model.resolutions.map((option) => option.value)).toEqual(["1.5K", "2K", "3K"]);
     expect(listVideoModels().some((item) => item.id === "jimeng-canvas/seedance_2.5_draft")).toBe(true);
+  });
+
+  it("音频目录新下发的纯 TTS 模型自动补录到音频列表", () => {
+    __setJimengCatalogForTest({
+      ...catalog([]),
+      audio: [
+        entry({
+          model: "brand_new_tts",
+          displayName: "全新语音模型",
+          mediaType: "audio",
+          modes: ["tts"],
+          resolutions: [],
+          maxPromptLength: 1500,
+        }),
+      ],
+    });
+    const model = listAudioModels().find((item) => item.id === "jimeng-canvas/brand_new_tts");
+    expect(model?.displayName).toContain("全新语音模型");
+    expect(model?.jimengAudio?.requiresVoice).toBe(true);
+    expect(model?.jimengAudio?.maxPromptLength).toBe(1500);
   });
 
   it("自动报价优先于人工价目表", () => {
@@ -200,6 +235,51 @@ describe("旧 CLI 型号清单合并", () => {
   it("清单为空（CLI 没装 / 解析失败）时回退内置策展表", () => {
     useJimengCatalogStore.setState({ legacy: null });
     expect(listImageModels().some((item) => item.id === "jimeng-cli/image-5.0lite")).toBe(true);
+    expect(listImageModels().some((item) => item.id === "jimeng-cli/image-5.5")).toBe(true);
     expect(listVideoModels().some((item) => item.id === "jimeng-cli/seedance2.5_flash")).toBe(true);
+    expect(listVideoModels().some((item) => item.id === "jimeng-cli/seedance2.6")).toBe(true);
+  });
+
+  it("清单在手时按清单过滤：已下线的策展型号消失，服务端新型号进列表且档位以清单为准", () => {
+    setLegacy(
+      [
+        { version: "5.5", resolutions: ["1.5k", "2k"], minDuration: null, maxDuration: null },
+        { version: "Image2.6Pro", resolutions: ["1k", "2k", "4k"], minDuration: null, maxDuration: null },
+        { version: "mystery_image", resolutions: ["2k", "4k"], minDuration: null, maxDuration: null },
+      ],
+      [
+        { version: "seedance2.6", resolutions: ["720p"], minDuration: 4, maxDuration: 30 },
+        { version: "seedance2.5_flash", resolutions: ["720p"], minDuration: 4, maxDuration: 30 },
+        { version: "wan3.0", resolutions: ["720p"], minDuration: 4, maxDuration: 15 },
+        { version: "brand_new_video", resolutions: ["720p"], minDuration: 5, maxDuration: 8 },
+      ]
+    );
+
+    const imageIds = listImageModels()
+      .filter((item) => item.providerId === "jimeng-cli")
+      .map((item) => item.id);
+    expect(imageIds).toEqual([
+      "jimeng-cli/image-5.5",
+      "jimeng-cli/image-Image2.6Pro",
+      "jimeng-cli/image-mystery_image",
+    ]);
+    // 已下线的 4.6/4.1/4.0 不在清单里 → 不再出现
+    expect(imageIds).not.toContain("jimeng-cli/image-4.6");
+
+    const videoIds = listVideoModels()
+      .filter((item) => item.providerId === "jimeng-cli")
+      .map((item) => item.id);
+    expect(videoIds).toEqual([
+      "jimeng-cli/seedance2.6",
+      "jimeng-cli/seedance2.5_flash",
+      "jimeng-cli/wan3.0",
+      "jimeng-cli/brand_new_video",
+    ]);
+    const flash = getVideoModel("jimeng-cli/seedance2.5_flash");
+    expect(flash?.resolutions?.map((option) => option.value)).toEqual(["720p"]);
+    expect(flash?.durationOptions?.[0]).toBe(4);
+    expect(flash?.durationOptions?.[flash.durationOptions.length - 1]).toBe(30);
+    const novel = getVideoModel("jimeng-cli/brand_new_video");
+    expect(novel?.durationOptions).toEqual([5, 6, 7, 8]);
   });
 });

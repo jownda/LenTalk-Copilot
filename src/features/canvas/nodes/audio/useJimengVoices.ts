@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 
 import { listJimengCanvasVoices, type JimengVoice } from "@/commands/jimengCanvasCli";
+import { listJimengNovelVoices } from "@/commands/jimengNovelCli";
+import { JIMENG_NOVEL_CLI_PROVIDER_ID } from "@/features/canvas/models";
 import { useJimengCanvasCliStore } from "@/stores/jimengCanvasCliStore";
+import { useJimengNovelCliStore } from "@/stores/jimengNovelCliStore";
 
 /**
  * 音色名册的进程内缓存。
@@ -14,20 +17,29 @@ import { useJimengCanvasCliStore } from "@/stores/jimengCanvasCliStore";
 const voiceCache = new Map<string, JimengVoice[]>();
 const voiceInFlight = new Map<string, Promise<JimengVoice[]>>();
 
-function loadVoices(executable: string, model: string): Promise<JimengVoice[]> {
-  const cached = voiceCache.get(model);
+function loadVoices(
+  providerId: string,
+  executable: string,
+  model: string,
+): Promise<JimengVoice[]> {
+  const cacheKey = `${providerId}:${model}`;
+  const cached = voiceCache.get(cacheKey);
   if (cached) return Promise.resolve(cached);
-  const running = voiceInFlight.get(model);
+  const running = voiceInFlight.get(cacheKey);
   if (running) return running;
-  const task = listJimengCanvasVoices(executable, model)
-    .then((catalog) => {
-      voiceCache.set(model, catalog.items);
-      return catalog.items;
+  const task = (
+    providerId === JIMENG_NOVEL_CLI_PROVIDER_ID
+      ? listJimengNovelVoices(executable)
+      : listJimengCanvasVoices(executable, model).then((catalog) => catalog.items)
+  )
+    .then((items) => {
+      voiceCache.set(cacheKey, items);
+      return items;
     })
     .finally(() => {
-      voiceInFlight.delete(model);
+      voiceInFlight.delete(cacheKey);
     });
-  voiceInFlight.set(model, task);
+  voiceInFlight.set(cacheKey, task);
   return task;
 }
 
@@ -37,15 +49,20 @@ function loadVoices(executable: string, model: string): Promise<JimengVoice[]> {
  * `enabled=false` 时完全不发请求 —— 全能配音这类不需要音色的场景，
  * 不该为了一个用不上的下拉去打一次网络。
  */
-export function useJimengVoices(model: string, enabled: boolean) {
-  const executable = useJimengCanvasCliStore((state) => state.executable);
-  const [voices, setVoices] = useState<JimengVoice[]>(() => voiceCache.get(model) ?? []);
+export function useJimengVoices(model: string, enabled: boolean, providerId?: string) {
+  const canvasExecutable = useJimengCanvasCliStore((state) => state.executable);
+  const novelExecutable = useJimengNovelCliStore((state) => state.executable);
+  const resolvedProvider = providerId || "jimeng-canvas";
+  const executable =
+    resolvedProvider === JIMENG_NOVEL_CLI_PROVIDER_ID ? novelExecutable : canvasExecutable;
+  const cacheKey = `${resolvedProvider}:${model}`;
+  const [voices, setVoices] = useState<JimengVoice[]>(() => voiceCache.get(cacheKey) ?? []);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!enabled || !model || !executable.trim()) return;
-    const cached = voiceCache.get(model);
+    const cached = voiceCache.get(cacheKey);
     if (cached) {
       setVoices(cached);
       return;
@@ -53,7 +70,7 @@ export function useJimengVoices(model: string, enabled: boolean) {
     let canceled = false;
     setLoading(true);
     setError(null);
-    loadVoices(executable.trim(), model)
+    loadVoices(resolvedProvider, executable.trim(), model)
       .then((items) => {
         if (!canceled) setVoices(items);
       })
@@ -66,7 +83,7 @@ export function useJimengVoices(model: string, enabled: boolean) {
     return () => {
       canceled = true;
     };
-  }, [enabled, executable, model]);
+  }, [cacheKey, enabled, executable, model, resolvedProvider]);
 
   return { voices, loading, error };
 }

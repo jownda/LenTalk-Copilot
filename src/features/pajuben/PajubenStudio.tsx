@@ -9,7 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { BookOpen, CircleAlert, Clapperboard, FolderOpen, LoaderCircle, Play, ScanFace, Square, X } from "lucide-react";
+import { BookOpen, CircleAlert, Clapperboard, FolderOpen, LoaderCircle, Play, ScanFace, Sparkles, Square, X } from "lucide-react";
 
 import { UI_CONTENT_OVERLAY_INSET_CLASS, UI_PAJUBEN_LAYER_Z, UI_PAJUBEN_OVERLAY_LAYER_Z } from "@/components/ui/motion";
 import { OverlayLayerProvider } from "@/components/ui/overlayLayer";
@@ -28,10 +28,11 @@ import {
 import { NovelDownloader } from "@/features/novel/NovelDownloader";
 import { useSettingsStore } from "@/stores/settingsStore";
 
+import { JimengNovelPajubenTab } from "./JimengNovelPajubenTab";
+
 import {
-  findPajubenAudioFallbackModel,
   groupPajubenModelOptions,
-  isPajubenAudioInputModel,
+  pickPajubenDefaultModel,
   usePajubenModelOptions,
 } from "./pajubenModels";
 import { describeEpisodeGuess } from "./pajubenEpisode";
@@ -88,8 +89,8 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
   const modelOptions = usePajubenModelOptions();
   const modelGroups = useMemo(() => groupPajubenModelOptions(modelOptions), [modelOptions]);
 
-  /** 工作台下的两个页面：扒剧本（短剧 → 剧本）/ 下载小说（番茄下载器）。 */
-  const [tab, setTab] = useState<"script" | "novel">("script");
+  /** 工作台下的三个页面：扒剧本（短剧 → 剧本）/ 即梦扒剧本（即梦短剧 CLI）/ 下载小说（番茄下载器）。 */
+  const [tab, setTab] = useState<"script" | "jimeng" | "novel">("script");
 
   const [environment, setEnvironment] = useState<PajubenEnvironment | null>(null);
   const [probing, setProbing] = useState(true);
@@ -131,17 +132,14 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
   const logSeqRef = useRef(0);
   const activeRunRef = useRef<string | null>(null);
 
+  // 单个模型同时识别画面与声音；没选过时默认 gpt-6.3。
   const selectedOption = useMemo(
-    () => modelOptions.find((option) => option.key === modelKey) ?? null,
+    () =>
+      modelOptions.find((option) => option.key === modelKey) ??
+      (modelKey ? null : pickPajubenDefaultModel(modelOptions)),
     [modelKey, modelOptions],
   );
-  const audioFallbackOption = useMemo(
-    () => findPajubenAudioFallbackModel(modelOptions, selectedOption),
-    [modelOptions, selectedOption],
-  );
-  const selectedModelAcceptsAudio = Boolean(selectedOption && isPajubenAudioInputModel(selectedOption.model));
-  const shouldSendAudio = sendAudio && (selectedModelAcceptsAudio || Boolean(audioFallbackOption));
-  const shouldUseDualAudio = shouldSendAudio && Boolean(audioFallbackOption) && !selectedModelAcceptsAudio;
+  const shouldSendAudio = sendAudio;
   const faceAvailable = environment?.faceReady ?? false;
 
   /**
@@ -425,9 +423,9 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
         limit: batch ? toNumber(limit) : null,
         overwrite,
         skipAliasVerify,
-        dualAudioModel: audioFallbackOption?.model ?? null,
+        dualAudioModel: shouldSendAudio ? selectedOption.model : null,
         dualVisionModel: selectedOption.model,
-        forceDualFallback: shouldUseDualAudio,
+        forceDualFallback: false,
         disableDualFallback: !shouldSendAudio,
       });
       activeRunRef.current = id;
@@ -453,9 +451,7 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
     resolution,
     roleSheet,
     running,
-    audioFallbackOption,
     shouldSendAudio,
-    shouldUseDualAudio,
     selectedOption,
     sendAudio,
     skipAliasVerify,
@@ -493,7 +489,11 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
           <div className="flex items-baseline gap-3">
             <h1 className="text-lg font-medium text-text-dark">{t("pajuben.title", "PAJUBEN / 扒剧本")}</h1>
             <span className="text-[11px] font-medium uppercase tracking-wider text-accent">
-              {tab === "novel" ? t("novel.subtitle", "NOVEL DOWNLOADER") : t("pajuben.subtitle", "AI SCRIPT CONTROL")}
+              {tab === "novel"
+                ? t("novel.subtitle", "NOVEL DOWNLOADER")
+                : tab === "jimeng"
+                  ? "JIMENG-NOVEL SCRIPT"
+                  : t("pajuben.subtitle", "AI SCRIPT CONTROL")}
             </span>
           </div>
           <div className="flex items-center gap-3">
@@ -504,10 +504,11 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
-        {/* 两个页面：原本的扒剧本 + 新增的下载小说。 */}
+        {/* 三个页面：原本的扒剧本 + 新增的即梦扒剧本 + 下载小说。 */}
         <nav className="flex items-center gap-1" role="tablist">
           {[
             { id: "script" as const, label: t("pajuben.tabScript", "扒剧本"), icon: Clapperboard },
+            { id: "jimeng" as const, label: t("pajuben.tabJimeng", "即梦扒剧本"), icon: Sparkles },
             { id: "novel" as const, label: t("pajuben.tabNovel", "下载小说"), icon: BookOpen },
           ].map((item) => {
             const Icon = item.icon;
@@ -639,7 +640,7 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
               <span className={LABEL_CLASS}>{t("pajuben.model", "模型")}</span>
               <select
                 className={`${FIELD_CLASS} mt-1`}
-                value={modelKey}
+                value={selectedOption?.key ?? ""}
                 onChange={(event) => setModelKey(event.target.value)}
               >
                 <option value="">
@@ -895,6 +896,11 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
             )}
           </div>
         </section>
+      </div>
+
+      {/* 即梦扒剧本页签：和原扒剧本共用工作台外壳，切页签保留各自的输入与结果。 */}
+      <div className={tab === "jimeng" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+        <JimengNovelPajubenTab />
       </div>
 
       {/* 工作台自身在 UI_PAJUBEN_LAYER_Z 层，内部浮层必须抬到它之上，

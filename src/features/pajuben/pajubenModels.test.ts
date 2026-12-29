@@ -9,6 +9,7 @@ import {
   groupPajubenModelOptions,
   isPajubenAudioInputModel,
   pickPajubenAudioDefault,
+  pickPajubenDefaultModel,
   resolvePajubenVisionKey,
 } from "./pajubenModels";
 
@@ -222,12 +223,40 @@ describe("pajuben dual-model selection", () => {
   });
 
   it("认得出更多语音/全模态模型名", () => {
-    for (const model of ["step-audio-2", "mimo-audio-7b", "kimi-audio", "glm-4-voice", "gpt-4o-mini-audio"]) {
+    for (const model of ["step-audio-2", "mimo-audio-7b", "kimi-audio", "glm-4-voice", "gpt-4o-mini-audio", "gpt-6.3-astra"]) {
       expect(isPajubenAudioInputModel(model), model).toBe(true);
     }
     for (const model of ["gpt-6-astra", "claude-5-sonnet", "deepseek-v4"]) {
       expect(isPajubenAudioInputModel(model), model).toBe(false);
     }
+  });
+
+  it("单模型默认优先 gpt-6.3，其次是能听声的模型，最后退回第一项", () => {
+    const options = collectPajubenModelOptions(
+      [
+        customApi({
+          id: "a",
+          name: "渠道A",
+          apiKey: "sk-a",
+          chatModels: ["claude-5-sonnet", "gpt-6.3-astra", "gemini-3-pro"],
+        }),
+      ],
+      {},
+    );
+    expect(pickPajubenDefaultModel(options)?.model).toBe("gpt-6.3-astra");
+
+    const withoutGpt63 = collectPajubenModelOptions(
+      [customApi({ id: "b", name: "渠道B", apiKey: "sk-b", chatModels: ["claude-5-sonnet", "gemini-3-pro"] })],
+      {},
+    );
+    expect(pickPajubenDefaultModel(withoutGpt63)?.model).toBe("gemini-3-pro");
+
+    const plain = collectPajubenModelOptions(
+      [customApi({ id: "c", name: "渠道C", apiKey: "sk-c", chatModels: ["claude-5-sonnet"] })],
+      {},
+    );
+    expect(pickPajubenDefaultModel(plain)?.model).toBe("claude-5-sonnet");
+    expect(pickPajubenDefaultModel([])).toBeNull();
   });
 });
 

@@ -1104,17 +1104,28 @@ describe("listAudioModels: 创作面板归属", () => {
 describe("即梦 CLI 图片模型", () => {
   const jimengModels = () => listImageModels().filter((model) => model.providerId === JIMENG_CLI_PROVIDER_ID);
 
-  it("在图片列表里注册 11 个版本, 且属于无密钥平台", () => {
+  it("在图片列表里注册 21 个服务端在售版本（含 5.5 / 5.0 Flash / Image2.6 / N 系），且属于无密钥平台", () => {
+    // 清单未同步时回退内置策展表：对齐 1.4.22 服务端白名单（已下线的 4.6/4.1/4.0 不再列）。
     expect(jimengModels().map((model) => model.id)).toEqual([
+      "jimeng-cli/image-5.5",
       "jimeng-cli/image-5.0Pro",
       "jimeng-cli/image-5.0",
+      "jimeng-cli/image-5.0Flash",
       "jimeng-cli/image-5.0lite",
       "jimeng-cli/image-4.8",
       "jimeng-cli/image-4.7",
-      "jimeng-cli/image-4.6",
       "jimeng-cli/image-4.5",
-      "jimeng-cli/image-4.1",
-      "jimeng-cli/image-4.0",
+      "jimeng-cli/image-Image2.6Pro",
+      "jimeng-cli/image-Image2.6Flash",
+      "jimeng-cli/image-Image2.5Pro",
+      "jimeng-cli/image-Image2.5Flash",
+      "jimeng-cli/image-ImageMax1.0",
+      "jimeng-cli/image-Image2",
+      "jimeng-cli/image-N-3.0",
+      "jimeng-cli/image-N-Pro",
+      "jimeng-cli/image-N-2.1",
+      "jimeng-cli/image-Anycook",
+      "jimeng-cli/image-aesthetic8.2",
       "jimeng-cli/image-3.1",
       "jimeng-cli/image-3.0",
     ]);
@@ -1123,7 +1134,7 @@ describe("即梦 CLI 图片模型", () => {
     expect(isApiKeylessProvider("openai")).toBe(false);
   });
 
-  it("档位与 CLI 校验一致: 3.x 只有 1K/2K, 4.x~5.0 是 2K/4K, 5.0Pro 多一档 1.5K", () => {
+  it("档位与 CLI 校验一致: 3.x 只有 1K/2K, 5.5/5.0Flash 是 1.5K/2K, 5.0Pro 三档, N-3.0 到 8K", () => {
     const tiersOf = (version: string) =>
       jimengModels()
         .find((model) => model.id === `jimeng-cli/image-${version}`)!
@@ -1131,14 +1142,22 @@ describe("即梦 CLI 图片模型", () => {
 
     expect(tiersOf("3.0")).toEqual(["1K", "2K"]);
     expect(tiersOf("3.1")).toEqual(["1K", "2K"]);
-    expect(tiersOf("4.0")).toEqual(["2K", "4K"]);
     expect(tiersOf("4.5")).toEqual(["2K", "4K"]);
     expect(tiersOf("4.7")).toEqual(["2K", "4K"]);
-    // 服务端专项加进列表的两个型号（`-h` 里还没有）
+    // 服务端专项加进列表的型号（`-h` 里还没有）
     expect(tiersOf("4.8")).toEqual(["2K", "4K"]);
     expect(tiersOf("5.0lite")).toEqual(["2K", "4K"]);
     expect(tiersOf("5.0")).toEqual(["2K", "4K"]);
     expect(tiersOf("5.0Pro")).toEqual(["1.5K", "2K", "4K"]);
+    expect(tiersOf("5.5")).toEqual(["1.5K", "2K"]);
+    expect(tiersOf("5.0Flash")).toEqual(["1.5K", "2K"]);
+    expect(tiersOf("Anycook")).toEqual(["2K", "4K"]);
+    expect(tiersOf("aesthetic8.2")).toEqual(["1K", "2K"]);
+    expect(tiersOf("Image2.5Flash")).toEqual(["1K", "2K", "4K"]);
+    expect(tiersOf("Image2.6Pro")).toEqual(["1K", "2K", "4K"]);
+    expect(tiersOf("ImageMax1.0")).toEqual(["1K", "2K", "4K"]);
+    expect(tiersOf("N-Pro")).toEqual(["1K", "2K", "4K"]);
+    expect(tiersOf("N-3.0")).toEqual(["1K", "2K", "4K", "8K"]);
   });
 
   it("5.0lite 复用 5.0 的价目, 4.8 无实测价, 不显示积分", () => {
@@ -1344,10 +1363,14 @@ describe("即梦积分价目(两个 CLI 共用一张表)", () => {
     expect(price("jimeng-cli/seedance2.0fast_vip", "720p", { duration: 4 })).toBe("24 积分/次");
   });
 
-  it("即梦 CLI 图片同样按档位计价, 未实测的 3.x 不出价", () => {
-    expect(price("jimeng-cli/image-4.0", "2K")).toBe("1 积分/次");
+  it("即梦 CLI 图片同样按档位计价, 未实测的 3.x / Image 系不出价", () => {
+    expect(price("jimeng-cli/image-5.5", "1.5K")).toBe("4 积分/次");
+    expect(price("jimeng-cli/image-5.5", "2K")).toBe("6 积分/次");
+    expect(price("jimeng-cli/image-5.0Flash", "1.5K")).toBe("3 积分/次");
     expect(price("jimeng-cli/image-5.0", "4K")).toBe("4 积分/次");
     expect(price("jimeng-cli/image-3.0", "2K")).toBeUndefined();
+    // 新同步进来的未定价型号（Image2.6 Pro 等）不显示积分
+    expect(price("jimeng-cli/image-Image2.6Pro", "2K")).toBeUndefined();
   });
 });
 
@@ -1416,13 +1439,69 @@ describe("即梦 CLI（旧 dreamina）视频模型", () => {
     expect(models.length).toBeGreaterThan(0);
     expect(models.every((model) => model.profileId === "jimeng-cli")).toBe(true);
   });
+
+  it("旧 CLI 只放行 720p 的型号不能给 1080p/4k 档位（seedance2.5_flash / seedance2.6 / wan3.0 等）", () => {
+    const tiersOf = (version: string) =>
+      listVideoModels()
+        .find((model) => model.id === `jimeng-cli/${version}`)!
+        .resolutions!.map((option) => option.value);
+    // 只有 seedance2.5 与 seedance2.0_vip 在旧 CLI 本地校验里能用高档位
+    expect(tiersOf("seedance2.5")).toEqual(["480p", "720p", "1080p"]);
+    expect(tiersOf("seedance2.0_vip")).toEqual(["720p", "1080p", "4k"]);
+    for (const version of [
+      "seedance2.5_flash",
+      "seedance2.6",
+      "seedance2.6_flash",
+      "wan3.0",
+      "wan_3.0_prime",
+      "happyhorse1.1",
+      "happyhorse_1.0",
+      "dreamina_vidu_q2",
+      "dreamina_dreamvideo",
+      "3.0_fast",
+    ]) {
+      expect(tiersOf(version), version).toEqual(["720p"]);
+    }
+    const seedance26 = listVideoModels().find((model) => model.id === "jimeng-cli/seedance2.6")!;
+    expect(seedance26.durationOptions?.[0]).toBe(4);
+    expect(seedance26.durationOptions?.[seedance26.durationOptions.length - 1]).toBe(30);
+    const fast30 = listVideoModels().find((model) => model.id === "jimeng-cli/3.0_fast")!;
+    expect(fast30.durationOptions).toEqual([5, 6, 7, 8, 9, 10]);
+  });
+
+  it("服务端白名单里的视频新型号都在列表里（seedance2.6 / wan3.0 / happyhorse / vidu 等）", () => {
+    const ids = listVideoModels()
+      .filter((model) => model.providerId === JIMENG_CLI_PROVIDER_ID)
+      .map((model) => model.id);
+    for (const version of [
+      "seedance2.6",
+      "seedance2.6_flash",
+      "seedance2.5_flash",
+      "wan3.0",
+      "wan_3.0_prime",
+      "happyhorse_1.0",
+      "happyhorse1.1",
+      "dreamina_vidu_q2",
+      "dreamina_vidu_q3",
+      "dreamina_pixverse_7",
+      "dreamina_happywan",
+      "dreamina_happywan_prime",
+      "dreamina_yling_video_4",
+      "dreamina_dreamvideo",
+      "seedance1.0fast",
+      "3.0_fast",
+      "3.0fast",
+    ]) {
+      expect(ids, version).toContain(`jimeng-cli/${version}`);
+    }
+  });
 });
 
 describe("即梦画布 CLI 音频模型", () => {
   const jimengAudio = () =>
     listAudioModels().filter((model) => model.providerId === JIMENG_CANVAS_CLI_PROVIDER_ID);
 
-  it("接入了平台音频生成页的 6 个模型 + 2 个 2.6 版本 + Seed Audio 1.5", () => {
+  it("接入了平台音频生成页的 6 个模型 + 2 个 2.6 版本 + Seed Audio 1.5 + 音频模型 Labs V3/V4", () => {
     const ids = jimengAudio().map((model) => model.jimengAudio?.model);
     for (const expected of [
       "legacy_tts",
@@ -1435,6 +1514,9 @@ describe("即梦画布 CLI 音频模型", () => {
       "minimax_speech_2.8_turbo",
       "minimax_speech_2.6_hd",
       "minimax_speech_2.6_turbo",
+      // 1.6.0 的 `model ls --type=audio` 新下发的两个 TTS 模型
+      "speech_v_v3",
+      "speech_v_v4",
     ]) {
       expect(ids).toContain(expected);
     }
@@ -1461,11 +1543,22 @@ describe("即梦画布 CLI 音频模型", () => {
   });
 
   it("纯 TTS 模型的音色是必填（1.5.0 起 --voice-id required）", () => {
-    for (const model of ["legacy_tts", "seedtts3", "minimax_speech_2.8_hd", "minimax_speech_2.8_turbo"]) {
+    for (const model of [
+      "legacy_tts",
+      "seedtts3",
+      "minimax_speech_2.8_hd",
+      "minimax_speech_2.8_turbo",
+      "speech_v_v3",
+      "speech_v_v4",
+    ]) {
       const entry = jimengAudio().find((item) => item.jimengAudio?.model === model);
       expect(entry?.jimengAudio?.supportsVoice, model).toBe(true);
       expect(entry?.jimengAudio?.requiresVoice, model).toBe(true);
     }
+    const v3 = jimengAudio().find((item) => item.jimengAudio?.model === "speech_v_v3");
+    expect(v3?.jimengAudio?.maxPromptLength).toBe(2000);
+    const v4 = jimengAudio().find((item) => item.jimengAudio?.model === "speech_v_v4");
+    expect(v4?.jimengAudio?.maxPromptLength).toBe(10000);
   });
 
   it("Seed Audio 1.5：全能配音收 6 段音频 + 1 段视频，且不要求会员", () => {

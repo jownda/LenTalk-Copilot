@@ -5,6 +5,8 @@
  * 里已添加的 Chat 模型。本模块只记录「选了哪个模型」，
  * baseUrl / apiKey 始终来自 LenTalk 的同一份配置，避免两处重复填写。
  */
+import { getChatProviders } from "@/features/canvas/application/chatProviders";
+import { CODEX_PROVIDER } from "@/features/canvas/models/codex";
 import { useSettingsStore, normalizeCinematicReasoningEffort, type CinematicAiSelection, type CinematicReasoningEffort } from "@/stores/settingsStore";
 
 export type ReasoningEffort = CinematicReasoningEffort;
@@ -39,7 +41,7 @@ export interface LenTalkChatModelOption {
 /** 从 LenTalk 设置中列出所有可用的 Chat 模型（customApis[].chatModels） */
 export function listLenTalkChatModels(): LenTalkChatModelOption[] {
   const options: LenTalkChatModelOption[] = [];
-  for (const api of useSettingsStore.getState().customApis) {
+  for (const api of getChatProviders()) {
     for (const model of api.chatModels ?? []) {
       if (!model.trim()) continue;
       options.push({ providerId: api.id, providerName: api.name, model });
@@ -58,8 +60,10 @@ function resolveSettings(selection: CinematicAiSelection): AISettings {
     options.find((option) => option.providerId === selection.provider && option.model === selection.model) ??
     options.find((option) => option.providerId === selection.provider) ??
     options[0];
-  if (!preferred) return { ...DEFAULT_AI_SETTINGS };
-  const api = useSettingsStore.getState().customApis.find((item) => item.id === preferred.providerId);
+  if (!preferred || (selection.provider === CODEX_PROVIDER.id && preferred.providerId !== selection.provider)) {
+    return { ...DEFAULT_AI_SETTINGS };
+  }
+  const api = getChatProviders().find((item) => item.id === preferred.providerId);
   if (!api) return { ...DEFAULT_AI_SETTINGS };
   return {
     provider: api.id,
@@ -96,6 +100,7 @@ export function clearAISettings(): void {
 
 /** 是否已选中 LenTalk 中一个可用的 Chat 模型（含 Key） */
 export function isRemoteConfigured(settings = loadAISettings()): boolean {
+  if (settings.provider === CODEX_PROVIDER.id) return !!settings.model.trim();
   return Boolean(
     settings.provider &&
     settings.apiKey.trim().length > 0 &&

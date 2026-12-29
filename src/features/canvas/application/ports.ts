@@ -200,6 +200,12 @@ export interface GenerateAudioPayload {
   voice?: string;
   /** 声音克隆参考样音：本地持久化路径或 URL。 */
   referenceAudio?: string;
+  /** 参考图片（即梦 Seed Audio 等支持图片参考的链路；本地路径 / asset URL / http(s)）。 */
+  referenceImages?: string[];
+  /** 参考视频（即梦 Seed Audio 1.5 全能配音支持 1 段）。 */
+  referenceVideos?: string[];
+  /** 上游参考音频列表（与 `referenceAudio` 单样音分开：此处是 @ 引用的多段参考素材）。 */
+  referenceAudios?: string[];
   /** IndexTTS2/RH 工作流第二段语气参考样音。 */
   indexTtsSecondReferenceAudio?: string;
   /** 情绪控制。 */
@@ -385,6 +391,15 @@ export interface AiGateway {
    * 调用方按数组处理，不要假设只有第一个。
    */
   generateAudio: (payload: GenerateAudioPayload) => Promise<string[]>;
+  /**
+   * 按结果节点保存的生成标识续查即梦短剧音频任务（只查原任务，不重新提交）。
+   * 返回 `succeeded` 时 `path` 已落到本地。
+   */
+  recoverJimengNovelAudio?: (generationToken: string) => Promise<{
+    status: "running" | "succeeded" | "failed";
+    path?: string;
+    message?: string;
+  }>;
   /** 创建音色资产(音色克隆 / 音色设计)。产出 voice_id, 不是音频。 */
   generateAudioAsset: (payload: GenerateAudioAssetPayload) => Promise<GenerateAudioAssetResultPayload>;
   /** 按主题生成歌词文本(知鸟 Suno `operation=lyrics`)。产出文本, 不是音频。 */
