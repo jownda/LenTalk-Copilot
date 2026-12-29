@@ -1,0 +1,15 @@
+{
+  "name": "@hypit/len-talk-provider",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "hypit": {
+    "activation": "./index.js"
+  },
+  "dependencies": {
+    "@hypit/hypit": "^0.3.8",
+    "@hypit/generation": "^0.1.0",
+    "@hypit/seedance": "^0.2.0",
+    "@hypit/happywan": "^0.1.0"
+  }
+}
