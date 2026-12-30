@@ -36,6 +36,7 @@ import {
   usePajubenModelOptions,
 } from "./pajubenModels";
 import { describeEpisodeGuess } from "./pajubenEpisode";
+import { makePajubenRunId } from "./pajubenQuickRuns";
 import {
   DEFAULT_PAJUBEN_QUALITY_TIER,
   resolvePajubenQualityPreset,
@@ -286,15 +287,15 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     const pending = Promise.all([
       onPajubenLog((payload) => {
-        if (activeRunRef.current && payload.runId !== activeRunRef.current) return;
+        if (!activeRunRef.current || payload.runId !== activeRunRef.current) return;
         appendLog(payload.line, payload.isError);
       }),
       onPajubenProgress((payload) => {
-        if (activeRunRef.current && payload.runId !== activeRunRef.current) return;
+        if (!activeRunRef.current || payload.runId !== activeRunRef.current) return;
         handleProgress(payload);
       }),
       onPajubenFinish((payload) => {
-        if (activeRunRef.current && payload.runId !== activeRunRef.current) return;
+        if (!activeRunRef.current || payload.runId !== activeRunRef.current) return;
         handleFinish();
         if (payload.success) {
           appendLog(payload.message, false);
@@ -398,6 +399,10 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
     setEpisodes({});
     setOverall({ done: 0, total: 0 });
     setRunning(true);
+    // 预分配 runId 并立即设为当前工作台任务：画布上其它视频节点的并发扒取事件
+    // 会因 runId 不匹配被忽略，不会混进工作台日志。
+    const runId = makePajubenRunId();
+    activeRunRef.current = runId;
 
     try {
       const id = await runPajuben({
@@ -427,10 +432,12 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
         dualVisionModel: selectedOption.model,
         forceDualFallback: false,
         disableDualFallback: !shouldSendAudio,
-      });
+      }, runId);
       activeRunRef.current = id;
       setRunId(id);
     } catch (error) {
+      activeRunRef.current = null;
+      setRunId(null);
       setRunning(false);
       setNotice({ kind: "error", text: error instanceof Error ? error.message : String(error) });
     }
@@ -463,7 +470,8 @@ export function PajubenStudio({ onClose }: { onClose: () => void }) {
 
   const handleStop = useCallback(async () => {
     try {
-      await cancelPajuben();
+      // 只停工作台当前这一单，不误伤画布上正在同时扒取的其它视频。
+      await cancelPajuben(activeRunRef.current);
     } catch (error) {
       setNotice({ kind: "error", text: error instanceof Error ? error.message : String(error) });
     }

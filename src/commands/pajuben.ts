@@ -117,16 +117,24 @@ export async function probePajubenEnvironment(): Promise<PajubenEnvironment> {
   return invoke<PajubenEnvironment>("pajuben_probe");
 }
 
-/** 启动一次扒取；返回本次运行的 runId。 */
-export async function runPajuben(request: PajubenRunRequest): Promise<string> {
+/**
+ * 启动一次扒取；返回本次运行的 runId。
+ *
+ * 画布上多个视频节点可同时扒取，因此可以把前端预先生成的 `runId` 传进来，
+ * 让事件监听在 invoke 返回前就能把日志/进度准确路由到对应节点。
+ */
+export async function runPajuben(
+  request: PajubenRunRequest,
+  runId?: string | null,
+): Promise<string> {
   ensureDesktop();
-  return invoke<string>("pajuben_run", { request });
+  return invoke<string>("pajuben_run", { request, runId: runId ?? null });
 }
 
-/** 取消正在运行的扒取（连同 ffmpeg / curl 子进程一起回收）。 */
-export async function cancelPajuben(): Promise<void> {
+/** 取消指定任务的扒取（连同 ffmpeg / curl 子进程一起回收）；不传 runId 时取消全部。 */
+export async function cancelPajuben(runId?: string | null): Promise<void> {
   ensureDesktop();
-  await invoke("pajuben_cancel");
+  await invoke("pajuben_cancel", { runId: runId ?? null });
 }
 
 /** 计算默认输出目录：视频同目录下的「剧本」文件夹。 */

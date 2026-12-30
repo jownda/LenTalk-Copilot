@@ -25,7 +25,7 @@ export type QuickRunStatus = 'preparing' | 'running' | 'succeeded' | 'failed';
 
 export interface PajubenQuickRun {
   nodeId: string;
-  /** 引擎回包后的任务号；`null` 表示还在起手阶段。 */
+  /** 任务号。画布快速模式会在启动前预分配，事件始终能按 runId 精确路由。 */
   runId: string | null;
   status: QuickRunStatus;
   percent: number;
@@ -34,12 +34,21 @@ export interface PajubenQuickRun {
   /** 失败原因或提示语；成功时为 null。 */
   notice: string | null;
   videoPath: string;
+  /** 显式输出目录；null = 沿用视频同目录的「剧本」文件夹。 */
+  outputDir: string | null;
   episode: number;
 }
 
 interface QuickRunStore {
   runs: Record<string, PajubenQuickRun>;
-  start: (input: { nodeId: string; videoPath: string; episode: number; statusText: string }) => void;
+  start: (input: {
+    nodeId: string;
+    videoPath: string;
+    episode: number;
+    statusText: string;
+    runId?: string | null;
+    outputDir?: string | null;
+  }) => void;
   setStage: (nodeId: string, statusText: string) => void;
   bindRunId: (nodeId: string, runId: string) => void;
   patchProgress: (nodeId: string, patch: { percent?: number; statusText?: string }) => void;
@@ -48,22 +57,31 @@ interface QuickRunStore {
   clear: (nodeId: string) => void;
 }
 
+/** 预分配 runId：让并发启动时的事件在 invoke 返回前也能归属到正确节点。 */
+export function makePajubenRunId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `pajuben-${crypto.randomUUID()}`;
+  }
+  return `pajuben-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export const usePajubenQuickRuns = create<QuickRunStore>((set, get) => ({
   runs: {},
-  start: ({ nodeId, videoPath, episode, statusText }) => {
+  start: ({ nodeId, videoPath, episode, statusText, runId, outputDir }) => {
     ensureWatchers();
     set((state) => ({
       runs: {
         ...state.runs,
         [nodeId]: {
           nodeId,
-          runId: null,
+          runId: runId ?? null,
           status: 'preparing',
           percent: 0,
           statusText,
           startedAt: Date.now(),
           notice: null,
           videoPath,
+          outputDir: outputDir ?? null,
           episode,
         },
       },
@@ -77,8 +95,17 @@ export const usePajubenQuickRuns = create<QuickRunStore>((set, get) => ({
   bindRunId: (nodeId, runId) => {
     const run = get().runs[nodeId];
     if (!run) return;
+    // 事件可能已经把这个任务推进到 running / 成功 / 失败：只补 runId，绝不回退状态。
+    if (run.status === 'succeeded' || run.status === 'failed') return;
     set((state) => ({
-      runs: { ...state.runs, [nodeId]: { ...run, runId, status: 'running' } },
+      runs: {
+        ...state.runs,
+        [nodeId]: {
+          ...run,
+          runId: run.runId ?? runId,
+          status: run.status === 'preparing' ? 'running' : run.status,
+        },
+      },
     }));
   },
   patchProgress: (nodeId, patch) => {
@@ -138,18 +165,17 @@ function nodeIdForRun(runId: string): string | null {
 }
 
 /**
- * 起手阶段的 runId 归谁：只在「还没有 runId」的记录里找。
+ * 起手阶段的 runId 归谁：只在「还没有 runId」的记录里找，且必须唯一。
  *
- * 引擎在解释器/密钥/路径这类问题上会**先 finish 再回包**，这时事件里没有 runId，
- * 只能认领当前唯一一条起手中的记录；多条同时在起手的情况实际不会发生（起手是
- * 用户点击触发的，且卡片一次只发起一单）。
+ * 画布快速模式已经会预分配 runId，正常不会走到这里；保留唯一待认领兜底，
+ * 多条同时起手时宁可先不认领，也不能把 A 的结果记到 B 节点上。
  */
 function claimPendingRunId(): string | null {
   const runs = usePajubenQuickRuns.getState().runs;
   const pending = Object.values(runs)
     .filter((run) => run.runId === null && isQuickRunActive(run))
     .sort((a, b) => b.startedAt - a.startedAt);
-  return pending[0]?.nodeId ?? null;
+  return pending.length === 1 ? pending[0].nodeId : null;
 }
 
 /**
@@ -166,7 +192,11 @@ export async function finishRun(nodeId: string, success: boolean, message: strin
     return;
   }
   try {
-    const script = await readPajubenScript({ target: run.videoPath, episode: run.episode });
+    const script = await readPajubenScript({
+      target: run.videoPath,
+      outputDir: run.outputDir,
+      episode: run.episode,
+    });
     if (isAudioInputRejected(script)) {
       store.fail(
         nodeId,

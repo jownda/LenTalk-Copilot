@@ -10,11 +10,12 @@
 //! ffmpeg 优先复用随包或系统版本；Windows 缺失时首次使用按需下载到应用数据目录。
 //! 引擎按裸名调用 `ffmpeg`/`ffprobe`，所以要把其目录前置进子进程的 PATH。
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -129,22 +130,104 @@ fn failure_detail(lines: &[String]) -> String {
     }
 }
 
-/// 正在运行的子进程句柄。`Mutex` 让「读取等待」与「取消」串行化：
-/// 读线程 `wait()` 和取消线程 `kill()` 都需要 &mut。
+/// 单个扒取任务的子进程句柄与取消标记。
+///
+/// `Mutex` 让「读取等待」与「取消」串行化：读线程 `wait()` 和取消线程 `kill()`
+/// 都需要 &mut。每个任务各持一份，画布上多个视频节点可以同时扒取、互不阻塞。
 #[derive(Default)]
-pub struct PajubenState {
-    child: Arc<Mutex<Option<Child>>>,
+struct ActivePajubenRun {
+    child: Mutex<Option<Child>>,
     /// 本次运行是否被用户点了「停止」。
     ///
     /// 不能只靠退出码判断：Python 引擎报错退出和被取消在 Windows 上都是退出码 1，
     /// 只按退出码判会把「音频模型不支持音频」这种真错误显示成「已取消」，
     /// 用户拿不到任何原因。
-    cancelled: Arc<AtomicBool>,
+    cancelled: AtomicBool,
+}
+
+/// 正在运行的子进程表，按 runId 隔离。
+#[derive(Default)]
+pub struct PajubenState {
+    runs: Arc<Mutex<HashMap<String, Arc<ActivePajubenRun>>>>,
 }
 
 impl PajubenState {
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<Child>>, String> {
-        self.child.lock().map_err(|_| "扒剧本进程状态异常".to_string())
+    fn lock_runs(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<String, Arc<ActivePajubenRun>>>, String> {
+        self.runs
+            .lock()
+            .map_err(|_| "扒剧本进程状态异常".to_string())
+    }
+
+    /// 先占住任务号再 spawn，避免并发启动时两个任务共用同一个运行槽。
+    fn reserve_run(
+        &self,
+        preferred_run_id: Option<&str>,
+    ) -> Result<(String, Arc<ActivePajubenRun>), String> {
+        let mut runs = self.lock_runs()?;
+        let run_id = preferred_run_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("pajuben-{}", uuid::Uuid::new_v4()));
+        if runs.contains_key(&run_id) {
+            return Err("任务号重复，请重试".to_string());
+        }
+        let handle = Arc::new(ActivePajubenRun::default());
+        runs.insert(run_id.clone(), Arc::clone(&handle));
+        Ok((run_id, handle))
+    }
+
+    fn remove_run(&self, run_id: &str) {
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.remove(run_id);
+        }
+    }
+
+    /// 取消指定任务；`run_id` 为空时取消当前全部任务（兼容工作台旧入口）。
+    fn cancel_runs(&self, run_id: Option<&str>) -> Result<(), String> {
+        let handles: Vec<Arc<ActivePajubenRun>> = {
+            let runs = self.lock_runs()?;
+            match run_id.map(str::trim).filter(|id| !id.is_empty()) {
+                Some(id) => runs.get(id).cloned().into_iter().collect(),
+                None => runs.values().cloned().collect(),
+            }
+        };
+        for handle in handles {
+            handle.cancelled.store(true, Ordering::SeqCst);
+            let pid = {
+                let mut guard = handle
+                    .child
+                    .lock()
+                    .map_err(|_| "扒剧本进程状态异常".to_string())?;
+                match guard.as_mut() {
+                    Some(child) => {
+                        let pid = child.id();
+                        let _ = child.kill();
+                        Some(pid)
+                    }
+                    None => None,
+                }
+            };
+            if let Some(pid) = pid {
+                kill_process_tree(pid);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn active_run_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .runs
+            .lock()
+            .expect("运行表锁不应损坏")
+            .keys()
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
     }
 }
 
@@ -461,12 +544,22 @@ fn download_windows_ffmpeg(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+fn ffmpeg_install_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// 首次点击「开始扒剧本」时确保 ffmpeg 已就绪。
 ///
 /// Windows 正常由安装包附带二进制；macOS 的历史安装包未随包时，自动通过 Homebrew
 /// 补装，避免 Python 引擎启动后才要求用户手动执行 `brew install ffmpeg`。
 /// 视频编辑同样复用：随包缺失时会走到这里补齐，而不是直接失败。
+///
+/// 多个视频节点同时启动时串行检查/安装，避免并发下载写坏同一个 ffmpeg 文件。
 pub(crate) fn ensure_ffmpeg(app: &AppHandle) -> Result<PathBuf, String> {
+    let _guard = ffmpeg_install_lock()
+        .lock()
+        .map_err(|_| "FFmpeg 安装状态异常".to_string())?;
     if let Some(dir) = ffmpeg_dir(app) {
         return Ok(dir);
     }
@@ -886,6 +979,7 @@ pub fn pajuben_run(
     app: AppHandle,
     state: State<'_, PajubenState>,
     request: PajubenRunRequest,
+    run_id: Option<String>,
 ) -> Result<String, String> {
     if request.api_key.trim().is_empty() {
         return Err("请先选择渠道并填写 API 密钥".to_string());
@@ -895,13 +989,6 @@ pub fn pajuben_run(
     }
     if !Path::new(request.target.trim()).exists() {
         return Err(format!("路径不存在：{}", request.target.trim()));
-    }
-
-    {
-        let guard = state.lock()?;
-        if guard.is_some() {
-            return Err("已有扒剧本任务正在运行".to_string());
-        }
     }
 
     let engine =
@@ -917,7 +1004,9 @@ pub fn pajuben_run(
     let output_path = output_dir_for(&request.target, request.output_dir.as_deref())
         .map(|path| path.to_string_lossy().to_string());
 
-    let run_id = format!("pajuben-{}", uuid::Uuid::new_v4());
+    // 每个任务独立登记一个运行槽：画布上的多个视频节点可以同时扒取。
+    // 前端预分配任务号时优先沿用，方便它在 invoke 返回前就能按 runId 路由事件。
+    let (run_id, active_run) = state.reserve_run(run_id.as_deref())?;
     let arguments = build_arguments(&engine, &request);
 
     let mut command = Command::new(&python);
@@ -984,19 +1073,31 @@ pub fn pajuben_run(
         command.process_group(0);
     }
 
-    // 新一次运行先把上一次的「已取消」标记清掉，否则一次取消会让后续每次
-    // 失败都显示成「已取消」。
-    state.cancelled.store(false, Ordering::SeqCst);
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "启动扒剧本引擎失败：{error}（解释器 {}）",
-            python.to_string_lossy()
-        )
-    })?;
+    // 新任务使用独立的 ActivePajubenRun（取消标记默认 false），不会互相污染。
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            state.remove_run(&run_id);
+            return Err(format!(
+                "启动扒剧本引擎失败：{error}（解释器 {}）",
+                python.to_string_lossy()
+            ));
+        }
+    };
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    *state.lock()? = Some(child);
+    {
+        let mut slot = match active_run.child.lock() {
+            Ok(slot) => slot,
+            Err(_) => {
+                let _ = child.kill();
+                state.remove_run(&run_id);
+                return Err("扒剧本进程状态异常".to_string());
+            }
+        };
+        *slot = Some(child);
+    }
 
     // stdout / stderr 是两个不同的具体类型，统一成 trait object 后才能放进同一批读取线程。
     let readers: Vec<(Box<dyn std::io::Read + Send>, bool)> = vec![
@@ -1065,17 +1166,20 @@ pub fn pajuben_run(
 
     let app_handle = app.clone();
     let run = run_id.clone();
-    let child_slot = state.child.clone();
-    let cancelled_flag = state.cancelled.clone();
+    let active_run = Arc::clone(&active_run);
+    let runs_registry = state.runs.clone();
     let log_tail = log_tail.clone();
     std::thread::spawn(move || {
         for handle in handles {
             let _ = handle.join();
         }
         let status = {
-            let mut guard = match child_slot.lock() {
+            let mut guard = match active_run.child.lock() {
                 Ok(guard) => guard,
                 Err(_) => {
+                    if let Ok(mut runs) = runs_registry.lock() {
+                        runs.remove(&run);
+                    }
                     let _ = app_handle.emit(
                         FINISH_EVENT,
                         FinishPayload {
@@ -1094,14 +1198,15 @@ pub fn pajuben_run(
                 None => None,
             }
         };
-        if let Ok(mut guard) = child_slot.lock() {
-            *guard = None;
+        // 本任务已结束：只从表里移除自己的 runId，其它并发任务继续运行。
+        if let Ok(mut runs) = runs_registry.lock() {
+            runs.remove(&run);
         }
         let code = status.as_ref().and_then(|value| value.code());
         let success = status.as_ref().map(|value| value.success()).unwrap_or(false);
         // 只有「用户点了停止」或「被信号杀掉（code 为 None）」才算取消；
         // 其它非零退出码一律当失败，让引擎的报错原文能带到界面上。
-        let was_cancelled = cancelled_flag.load(Ordering::SeqCst);
+        let was_cancelled = active_run.cancelled.load(Ordering::SeqCst);
         let cancelled = !success && (was_cancelled || code.is_none());
         let _ = app_handle.emit(
             FINISH_EVENT,
@@ -1139,23 +1244,14 @@ pub fn pajuben_run(
 }
 
 /// 取消正在运行的任务，连同它派生的 ffmpeg / curl 子进程一起回收。
+///
+/// 传入 `run_id` 时只停对应节点的那一个任务；不传时停掉全部（工作台旧入口）。
 #[tauri::command]
-pub fn pajuben_cancel(state: State<'_, PajubenState>) -> Result<(), String> {
-    let pid = {
-        let mut guard = state.lock()?;
-        match guard.as_mut() {
-            Some(child) => {
-                // 先立旗再 kill：finish 线程靠它区分「用户停止」与「引擎报错」。
-                state.cancelled.store(true, Ordering::SeqCst);
-                let pid = child.id();
-                let _ = child.kill();
-                pid
-            }
-            None => return Ok(()),
-        }
-    };
-    kill_process_tree(pid);
-    Ok(())
+pub fn pajuben_cancel(
+    state: State<'_, PajubenState>,
+    run_id: Option<String>,
+) -> Result<(), String> {
+    state.cancel_runs(run_id.as_deref())
 }
 
 /// 引擎输出目录：显式指定优先；留空则是视频同目录下的「剧本」文件夹，
@@ -1218,6 +1314,32 @@ pub fn pajuben_read_script(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_keeps_multiple_runs_independent() {
+        let state = PajubenState::default();
+        let (first_id, first) = state
+            .reserve_run(Some("pajuben-test-first"))
+            .expect("第一个任务应能登记");
+        let (second_id, second) = state.reserve_run(None).expect("第二个任务应能同时登记");
+        assert_eq!(first_id, "pajuben-test-first");
+        assert_ne!(first_id, second_id);
+        assert!(second_id.starts_with("pajuben-"));
+        let active = state.active_run_ids();
+        assert_eq!(active.len(), 2);
+        assert!(active.contains(&first_id));
+        assert!(active.contains(&second_id));
+        // 同一个任务号不能被并发占用。
+        assert!(state.reserve_run(Some(&first_id)).is_err());
+
+        // 取消一个任务只标记它自己，另一个任务不受影响。
+        state.cancel_runs(Some(&first_id)).expect("应能取消指定任务");
+        assert!(first.cancelled.load(Ordering::SeqCst));
+        assert!(!second.cancelled.load(Ordering::SeqCst));
+
+        state.remove_run(&first_id);
+        assert_eq!(state.active_run_ids(), vec![second_id]);
+    }
 
     #[test]
     fn engine_directory_falls_back_to_complete_install_candidate() {

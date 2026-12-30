@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const watcherHandlers = vi.hoisted(() => ({
+  log: null as ((payload: unknown) => void) | null,
+  progress: null as ((payload: unknown) => void) | null,
+  finish: null as ((payload: unknown) => void) | null,
+}));
+
 const addNode = vi.fn(() => "script-node-1");
 const addEdge = vi.fn();
 const updateNodeData = vi.fn();
@@ -15,9 +21,18 @@ const readPajubenScript = vi.fn(async () => "# 第1集\n\n△【00:01】中景�
 
 vi.mock("@/commands/pajuben", () => ({
   readPajubenScript: (...args: unknown[]) => readPajubenScript(...(args as [])),
-  onPajubenLog: vi.fn(),
-  onPajubenProgress: vi.fn(),
-  onPajubenFinish: vi.fn(),
+  onPajubenLog: vi.fn(async (handler: (payload: unknown) => void) => {
+    watcherHandlers.log = handler;
+    return () => {};
+  }),
+  onPajubenProgress: vi.fn(async (handler: (payload: unknown) => void) => {
+    watcherHandlers.progress = handler;
+    return () => {};
+  }),
+  onPajubenFinish: vi.fn(async (handler: (payload: unknown) => void) => {
+    watcherHandlers.finish = handler;
+    return () => {};
+  }),
 }));
 
 vi.mock("@/i18n", () => ({
@@ -28,6 +43,7 @@ import {
   finishRun,
   hasPajubenScript,
   isQuickRunActive,
+  makePajubenRunId,
   pajubenScriptEpisodeOf,
   usePajubenQuickRuns,
 } from "./pajubenQuickRuns";
@@ -108,5 +124,110 @@ describe("finishRun", () => {
     const stored = usePajubenQuickRuns.getState().runs["video-2"];
     expect(stored.status).toBe("failed");
     expect(stored.notice).toBe("网络中断");
+  });
+
+  it("多个视频节点可同时运行，完成一个不影响另一个", async () => {
+    const store = usePajubenQuickRuns.getState();
+    store.start({
+      nodeId: "video-a",
+      runId: "pajuben-a",
+      videoPath: "D:/素材/a.mp4",
+      outputDir: "D:/素材/剧本/a",
+      episode: 1,
+      statusText: "准备中…",
+    });
+    store.start({
+      nodeId: "video-b",
+      runId: "pajuben-b",
+      videoPath: "D:/素材/b.mp4",
+      outputDir: "D:/素材/剧本/b",
+      episode: 1,
+      statusText: "准备中…",
+    });
+
+    expect(isQuickRunActive(usePajubenQuickRuns.getState().runs["video-a"])).toBe(true);
+    expect(isQuickRunActive(usePajubenQuickRuns.getState().runs["video-b"])).toBe(true);
+
+    await finishRun("video-a", true, "");
+
+    expect(readPajubenScript).toHaveBeenCalledWith({
+      target: "D:/素材/a.mp4",
+      outputDir: "D:/素材/剧本/a",
+      episode: 1,
+    });
+    expect(addEdge).toHaveBeenCalledWith("video-a", "script-node-1");
+    expect(usePajubenQuickRuns.getState().runs["video-a"].status).toBe("succeeded");
+    expect(isQuickRunActive(usePajubenQuickRuns.getState().runs["video-b"])).toBe(true);
+  });
+
+  it("预分配 runId 后绑定不会把已完成状态改回运行中", () => {
+    const store = usePajubenQuickRuns.getState();
+    const runId = makePajubenRunId();
+    store.start({
+      nodeId: "video-c",
+      runId,
+      videoPath: "D:/素材/c.mp4",
+      episode: 1,
+      statusText: "准备中…",
+    });
+    expect(usePajubenQuickRuns.getState().runs["video-c"].runId).toBe(runId);
+
+    store.bindRunId("video-c", runId);
+    expect(usePajubenQuickRuns.getState().runs["video-c"].status).toBe("running");
+
+    usePajubenQuickRuns.setState((state) => ({
+      runs: { ...state.runs, "video-c": { ...state.runs["video-c"], status: "succeeded" } },
+    }));
+    store.bindRunId("video-c", runId);
+    expect(usePajubenQuickRuns.getState().runs["video-c"].status).toBe("succeeded");
+  });
+
+  it("并发任务按 runId 路由进度与完成事件，不会串到其它节点", async () => {
+    const store = usePajubenQuickRuns.getState();
+    store.start({
+      nodeId: "video-x",
+      runId: "pajuben-x",
+      videoPath: "D:/素材/x.mp4",
+      episode: 1,
+      statusText: "准备中…",
+    });
+    store.start({
+      nodeId: "video-y",
+      runId: "pajuben-y",
+      videoPath: "D:/素材/y.mp4",
+      outputDir: "D:/素材/剧本/y",
+      episode: 1,
+      statusText: "准备中…",
+    });
+    store.bindRunId("video-y", "pajuben-y");
+    store.bindRunId("video-x", "pajuben-x");
+
+    watcherHandlers.progress?.({
+      runId: "pajuben-y",
+      kind: "episode",
+      episode: 1,
+      done: null,
+      total: null,
+      percent: 42,
+      text: "识别中",
+    });
+
+    expect(usePajubenQuickRuns.getState().runs["video-y"].percent).toBe(42);
+    expect(usePajubenQuickRuns.getState().runs["video-y"].status).toBe("running");
+    expect(usePajubenQuickRuns.getState().runs["video-x"].percent).toBe(0);
+
+    watcherHandlers.finish?.({
+      runId: "pajuben-y",
+      success: true,
+      cancelled: false,
+      code: 0,
+      message: "",
+    });
+
+    await vi.waitFor(() => {
+      expect(usePajubenQuickRuns.getState().runs["video-y"].status).toBe("succeeded");
+    });
+    expect(addEdge).toHaveBeenCalledWith("video-y", "script-node-1");
+    expect(isQuickRunActive(usePajubenQuickRuns.getState().runs["video-x"])).toBe(true);
   });
 });

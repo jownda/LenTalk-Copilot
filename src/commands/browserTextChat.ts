@@ -5,8 +5,11 @@ const TEXT_TIMEOUT_MS = 15 * 60 * 1000;
 /** Browser fallback keeps its deadline active through body consumption too.
  * Desktop text chat uses the native SSE transport instead of browser CORS.
  */
-export async function browserTextChat(url: string, apiKey: string, body: unknown): Promise<string> {
+export async function browserTextChat(url: string, apiKey: string, body: unknown, externalSignal?: AbortSignal): Promise<string> {
   const controller = new AbortController();
+  const abortFromExternal = () => controller.abort();
+  if (externalSignal?.aborted) controller.abort();
+  else externalSignal?.addEventListener("abort", abortFromExternal, { once: true });
   const timer = setTimeout(() => controller.abort(), TEXT_TIMEOUT_MS);
   let requestId = "-";
   try {
@@ -44,5 +47,6 @@ export async function browserTextChat(url: string, apiKey: string, body: unknown
     throw new Error(`${message}；request_id=${requestId}`);
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", abortFromExternal);
   }
 }

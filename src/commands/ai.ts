@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { CODEX_CHAT, CODEX_IMAGE } from "@/features/canvas/models/codex";
 import { codexChat, codexImage } from "./codexCli";
 import { browserTextChat } from "@/commands/browserTextChat";
@@ -5922,17 +5923,69 @@ export interface ChatCompletionMessage {
   content: string | ChatCompletionContentPart[];
 }
 
+export interface ChatCompletionProgress {
+  chars: number;
+  elapsedMs: number;
+}
+
+export interface ChatCompletionOptions {
+  onProgress?: (progress: ChatCompletionProgress) => void;
+  /** 取消生成：中止等待并通知 Rust 侧丢弃流式连接。 */
+  signal?: AbortSignal;
+}
+
+function chatAbortError(): Error {
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  return error;
+}
+
 /** 调用自定义平台(OpenAI 兼容)的纯文本 Chat Completion，用于提示词增强。 */
 export async function chatCompletion(
   baseUrl: string,
   apiKey: string,
   model: string,
   messages: ChatCompletionMessage[],
+  options?: ChatCompletionOptions,
 ): Promise<string> {
   if (baseUrl === CODEX_CHAT) return codexChat(model, messages);
+  if (options?.signal?.aborted) throw chatAbortError();
   if (shouldUseWebviewProviderRequests()) {
     const base = normalizeBaseUrl(baseUrl).replace(/\/v1$/, "");
-    return browserTextChat(`${base}/v1/chat/completions`, apiKey, { model, messages, temperature: 0.4 });
+    return browserTextChat(`${base}/v1/chat/completions`, apiKey, { model, messages, temperature: 0.4 }, options?.signal);
+  }
+  if (options?.onProgress || options?.signal) {
+    const requestId = `chat-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    const handleAbort = () => {
+      cancelled = true;
+      void invoke("cancel_chat_completion", { requestId }).catch(() => {});
+    };
+    try {
+      if (options.onProgress) {
+        unlisten = await listen<{ requestId?: string; chars?: number; elapsedMs?: number }>("text-chat-progress", (event) => {
+          const payload = event.payload;
+          if (payload?.requestId !== requestId || typeof payload.chars !== "number") return;
+          options.onProgress?.({
+            chars: payload.chars,
+            elapsedMs: typeof payload.elapsedMs === "number" ? payload.elapsedMs : 0,
+          });
+        });
+      }
+      if (options.signal?.aborted) {
+        handleAbort();
+        throw chatAbortError();
+      }
+      options.signal?.addEventListener("abort", handleAbort, { once: true });
+      return await invoke<string>("chat_completion_with_progress", { requestId, baseUrl, apiKey, model, messages });
+    } catch (error) {
+      if (cancelled || options.signal?.aborted) throw chatAbortError();
+      throw error;
+    } finally {
+      options.signal?.removeEventListener("abort", handleAbort);
+      unlisten?.();
+    }
   }
   return await invoke<string>("chat_completion", { baseUrl, apiKey, model, messages });
 }

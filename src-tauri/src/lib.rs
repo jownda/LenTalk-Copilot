@@ -489,6 +489,8 @@ pub fn run() {
             wan_cli::wan_cli_credits,
             balance::query_provider_balance,
             ai_commands::chat_completion,
+            ai_commands::chat_completion_with_progress,
+            ai_commands::cancel_chat_completion,
             ai_commands::list_models,
             project_state::list_project_summaries,
             project_state::get_project_record,

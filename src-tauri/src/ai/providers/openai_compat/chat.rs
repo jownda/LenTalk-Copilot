@@ -18,6 +18,23 @@ pub(super) async fn complete(
     model: &str,
     messages: &[(String, Value)],
 ) -> Result<String, AIError> {
+    complete_with_progress(base_url, api_key, model, messages, |_, _| {}, || false).await
+}
+
+/// 与 `complete` 相同，但会在流式正文增长时节流回报（已生成字符数, 已等待毫秒数），
+/// 并在 `is_cancelled` 返回 true 时中止等待、丢弃连接。
+pub(super) async fn complete_with_progress<F, C>(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[(String, Value)],
+    on_progress: F,
+    is_cancelled: C,
+) -> Result<String, AIError>
+where
+    F: FnMut(usize, u64),
+    C: FnMut() -> bool,
+{
     // Keep system/environment proxies. Non-streaming gateways can remain silent
     // during reasoning, so use a bounded total timeout rather than a read timeout.
     let client = reqwest::Client::builder()
@@ -25,9 +42,10 @@ pub(super) async fn complete(
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(TIMEOUT_SECONDS))
         .build()?;
-    complete_with_client(&client, base_url, api_key, model, messages).await
+    complete_with_client_progress(&client, base_url, api_key, model, messages, on_progress, is_cancelled).await
 }
 
+#[cfg(test)]
 async fn complete_with_client(
     client: &reqwest::Client,
     base_url: &str,
@@ -35,6 +53,25 @@ async fn complete_with_client(
     model: &str,
     messages: &[(String, Value)],
 ) -> Result<String, AIError> {
+    complete_with_client_progress(client, base_url, api_key, model, messages, |_, _| {}, || false).await
+}
+
+async fn complete_with_client_progress<F, C>(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[(String, Value)],
+    mut on_progress: F,
+    mut is_cancelled: C,
+) -> Result<String, AIError>
+where
+    F: FnMut(usize, u64),
+    C: FnMut() -> bool,
+{
+    if is_cancelled() {
+        return Err(AIError::TaskFailed("文本请求已取消".into()));
+    }
     let base = base_url.trim().trim_end_matches('/').trim_end_matches("/v1").trim_end_matches('/');
     let endpoint = format!("{base}/v1/chat/completions");
     let messages: Vec<Value> = messages.iter()
@@ -42,14 +79,23 @@ async fn complete_with_client(
     let mut body = json!({ "model": model, "messages": messages, "temperature": 0.4, "stream": true });
     for attempt in 0..2 {
         let started = Instant::now();
-        let response = client.post(&endpoint).bearer_auth(api_key)
-            .header("Accept-Encoding", "identity").json(&body).send().await
-            .map_err(|error| AIError::NetworkMessage(format!(
+        let request = client.post(&endpoint).bearer_auth(api_key)
+            .header("Accept-Encoding", "identity").json(&body);
+        let response = tokio::select! {
+            biased;
+            _ = wait_until_cancelled(&mut is_cancelled) => {
+                return Err(AIError::TaskFailed("文本请求已取消".into()));
+            }
+            result = request.send() => result.map_err(|error| AIError::NetworkMessage(format!(
                 "文本请求未完成（已等待 {} 秒，总上限 {} 秒）：{}。未自动重发；是否受理或计费需向平台核对。",
                 started.elapsed().as_secs(), TIMEOUT_SECONDS, transport_cause(&error)
-            )))?;
+            )))?,
+        };
         let status = response.status();
-        let result = read_response(response, started).await;
+        let result = read_response(response, started, &mut on_progress, &mut is_cancelled).await;
+        if is_cancelled() {
+            return Err(AIError::TaskFailed("文本请求已取消".into()));
+        }
         // Only a definite parameter rejection permits the compatibility fallback.
         // Timeouts, truncated bodies and HTTP 5xx must never replay a request.
         if attempt == 0 && matches!(status.as_u16(), 400 | 422) {
@@ -83,7 +129,28 @@ fn transport_cause(error: &reqwest::Error) -> String {
     causes.join(" | ")
 }
 
-async fn read_response(response: reqwest::Response, started: Instant) -> Result<String, AIError> {
+async fn wait_until_cancelled<C>(is_cancelled: &mut C)
+where
+    C: FnMut() -> bool,
+{
+    loop {
+        if is_cancelled() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn read_response<F, C>(
+    response: reqwest::Response,
+    started: Instant,
+    on_progress: &mut F,
+    is_cancelled: &mut C,
+) -> Result<String, AIError>
+where
+    F: FnMut(usize, u64),
+    C: FnMut() -> bool,
+{
     let status = response.status();
     let header = |key| response.headers().get(key).and_then(|v| v.to_str().ok()).unwrap_or("-").to_owned();
     let request_id = header("x-request-id");
@@ -92,7 +159,17 @@ async fn read_response(response: reqwest::Response, started: Instant) -> Result<
     let mut stream = response.bytes_stream();
     let mut received = 0;
     let mut interruption = None;
-    while let Some(chunk) = stream.next().await {
+    let mut reported_chars = 0usize;
+    let mut last_emit: Option<Instant> = None;
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = wait_until_cancelled(is_cancelled) => {
+                return Err(AIError::TaskFailed("文本请求已取消".into()));
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = next_chunk else { break; };
         let bytes = match chunk {
             Ok(bytes) => bytes,
             Err(error) => { interruption = Some(transport_cause(&error)); break; }
@@ -105,7 +182,15 @@ async fn read_response(response: reqwest::Response, started: Instant) -> Result<
         if let Err(message) = parser.push(&bytes) {
             return Err(chat_error(message, status, &request_id, &content_type, received, started));
         }
+        if parser.char_count > reported_chars && last_emit.map_or(true, |at| at.elapsed() >= Duration::from_millis(250)) {
+            reported_chars = parser.char_count;
+            last_emit = Some(Instant::now());
+            on_progress(reported_chars, started.elapsed().as_millis() as u64);
+        }
         if status.is_success() && parser.completed { break; }
+    }
+    if parser.char_count > reported_chars {
+        on_progress(parser.char_count, started.elapsed().as_millis() as u64);
     }
     // A fully framed SSE result or complete JSON document survives a broken
     // HTTP terminator. Partial text must never reach the editable node.
@@ -133,6 +218,7 @@ struct ChatBody {
     sse: bool,
     completed: bool,
     text: String,
+    char_count: usize,
 }
 
 impl ChatBody {
@@ -168,7 +254,9 @@ impl ChatBody {
         let value: Value = serde_json::from_str(&data).map_err(|_| "模型流式事件不是完整 JSON".to_string())?;
         check_error(&value)?;
         if let Some(choice) = first_choice(&value) {
-            self.text.push_str(&content(choice));
+            let delta = content(choice);
+            self.char_count += delta.chars().count();
+            self.text.push_str(&delta);
             if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
                 check_finish(reason)?;
                 self.completed = true;
@@ -191,6 +279,7 @@ impl ChatBody {
         let choice = first_choice(&value).ok_or_else(|| "文本响应缺少 choices[0]".to_string())?;
         if let Some(reason) = choice["finish_reason"].as_str() { check_finish(reason)?; }
         self.text = content(choice);
+        self.char_count = self.text.chars().count();
         nonempty(self.text)
     }
 }

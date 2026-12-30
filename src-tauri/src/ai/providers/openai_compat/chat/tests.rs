@@ -64,11 +64,23 @@ async fn fixture(response: String, hold_open: bool) -> (String, tokio::task::Joi
 }
 
 async fn read_fixture(response: String, hold_open: bool) -> Result<String, AIError> {
+    read_fixture_with_progress(response, hold_open, &mut |_, _| {}).await
+}
+
+async fn read_fixture_with_progress<F>(
+    response: String,
+    hold_open: bool,
+    on_progress: &mut F,
+) -> Result<String, AIError>
+where
+    F: FnMut(usize, u64),
+{
     let (endpoint, handle) = fixture(response, hold_open).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut never_cancel = || false;
     let result = tokio::time::timeout(Duration::from_secs(1), async {
         let response = client.get(endpoint).send().await.unwrap();
-        read_response(response, Instant::now()).await
+        read_response(response, Instant::now(), on_progress, &mut never_cancel).await
     }).await.expect("must stop on protocol completion without waiting for socket close");
     handle.abort();
     result
@@ -78,6 +90,31 @@ async fn read_fixture(response: String, hold_open: bool) -> Result<String, AIErr
 async fn stops_on_finish_reason_while_http_socket_is_open() {
     let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"edited\"},\"finish_reason\":\"stop\"}]}\n\n";
     assert_eq!(read_fixture(response.into(), true).await.unwrap(), "edited");
+}
+
+#[tokio::test]
+async fn reports_streamed_character_progress() {
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"修改\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"✓\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let mut progress: Vec<usize> = Vec::new();
+    let result = read_fixture_with_progress(response.into(), true, &mut |chars, _| progress.push(chars)).await.unwrap();
+    assert_eq!(result, "修改✓");
+    assert!(!progress.is_empty());
+    assert_eq!(*progress.last().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn cancellation_aborts_even_while_waiting_for_silent_server() {
+    let (endpoint, handle) = fixture(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".to_string(),
+        true,
+    ).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), async {
+        let response = client.get(endpoint).send().await.unwrap();
+        read_response(response, Instant::now(), &mut |_, _| {}, &mut || true).await
+    }).await.expect("must abort promptly when cancelled");
+    handle.abort();
+    assert!(result.unwrap_err().to_string().contains("已取消"));
 }
 
 #[tokio::test]

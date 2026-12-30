@@ -8,14 +8,35 @@ import i18n from "@/i18n";
  * 弹窗只是它的一个视图。放在这里，store 与弹窗都不必各自维护一份提示词。
  */
 
-export interface AiEditResult {
-  text: string;
+export interface AiEditSummary {
   assessment: string;
   issues: string[];
   changes: string[];
 }
 
+export interface AiEditResult extends AiEditSummary {
+  text: string;
+}
+
+export interface AiEditHistoryTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+/** 历史对话里真正发给模型的最小信息：用户当时的要求 + AI 当时的修改摘要。 */
+export interface AiEditHistoryEntry {
+  role: "user" | "assistant";
+  content?: string;
+  status?: "pending" | "done" | "error";
+  summary?: AiEditSummary | null;
+}
+
 export const AI_EDIT_SYSTEM_PROMPT = `你是影视编剧和分镜连续性审校助手。你需要根据用户的自然语言要求修改一段文本，并对修改后的整段文本做逻辑审校。
+
+这是一项多轮连续修改任务：
+- 对话历史中的 user 是用户之前每一轮提出的修改要求，assistant 是当时返回的修改摘要。
+- 当前用户消息里会给出「当前底稿」：第一轮是原始文本，后续轮次是上一版修改稿。请始终以当前底稿为唯一修改基础，后续轮次不要退回原始文本；除非用户明确要求撤回或改回，否则延续之前已确认的修改方向。
+- 需要回应「刚才」「上一版」「再简洁一点」这类上下文指代。
 
 审校必须检查：
 1. 事件顺序、因果关系、时间线和人物身份是否前后一致。
@@ -66,7 +87,8 @@ export function parseAiEditResult(raw: string): AiEditResult {
 export function buildAiUserPrompt(
   text: string,
   instruction: string,
-  preserveMarkdown: boolean
+  preserveMarkdown: boolean,
+  isFollowUp = false
 ): string {
   return [
     "请修改下面的文本。",
@@ -75,9 +97,41 @@ export function buildAiUserPrompt(
       ? "请保留原有 Markdown 标记和段落结构。"
       : "可以根据语义调整段落结构，但不要添加无关内容。",
     "",
-    "原文：",
+    isFollowUp
+      ? "当前底稿（上一版修改稿，请在此基础上继续修改，不要退回原稿）："
+      : "当前底稿（原始文本，请在此基础上修改）：",
     text,
   ].join("\n");
+}
+
+export function formatAiEditSummaryForHistory(summary: AiEditSummary): string {
+  const parts: string[] = [];
+  if (summary.assessment.trim()) parts.push(`审校：${summary.assessment.trim()}`);
+  if (summary.changes.length > 0) parts.push(`修改摘要：${summary.changes.join("；")}`);
+  if (summary.issues.length > 0) parts.push(`仍需留意：${summary.issues.join("；")}`);
+  return parts.join("\n") || "已按该要求修改文本。";
+}
+
+/**
+ * 把界面上的完整消息列表压成模型需要的上下文：
+ * 只带已完成的轮次，且只带修改摘要——完整正文由最新文本承担，避免多轮反复携带整篇剧本。
+ */
+export function buildAiEditHistory(entries: readonly AiEditHistoryEntry[]): AiEditHistoryTurn[] {
+  const history: AiEditHistoryTurn[] = [];
+  for (const entry of entries) {
+    if (entry.role === "user") {
+      const content = (entry.content ?? "").trim();
+      if (content) history.push({ role: "user", content });
+      continue;
+    }
+    if (entry.status === "done" && entry.summary) {
+      history.push({
+        role: "assistant",
+        content: formatAiEditSummaryForHistory(entry.summary),
+      });
+    }
+  }
+  return history;
 }
 
 export interface RunTextAiEditParams {
@@ -88,6 +142,12 @@ export interface RunTextAiEditParams {
   instruction: string;
   preserveMarkdown: boolean;
   emptyResultMessage: string;
+  /** 之前的修改轮次，用于多轮连续修改；不含本轮。 */
+  history?: AiEditHistoryTurn[];
+  /** 模型流式生成时回报已输出字符数与已等待毫秒数，用于界面显示实时进度。 */
+  onProgress?: (progress: { chars: number; elapsedMs: number }) => void;
+  /** 取消本次生成。 */
+  signal?: AbortSignal;
 }
 
 /**
@@ -95,10 +155,12 @@ export interface RunTextAiEditParams {
  * 这样弹窗卸载也不会打断请求。
  */
 export async function runTextAiEdit(params: RunTextAiEditParams): Promise<AiEditResult> {
+  const history = params.history ?? [];
   const raw = await chatCompletion(params.baseUrl, params.apiKey, params.model, [
     { role: "system", content: AI_EDIT_SYSTEM_PROMPT },
-    { role: "user", content: buildAiUserPrompt(params.text, params.instruction, params.preserveMarkdown) },
-  ]);
+    ...history,
+    { role: "user", content: buildAiUserPrompt(params.text, params.instruction, params.preserveMarkdown, history.length > 0) },
+  ], params.onProgress || params.signal ? { onProgress: params.onProgress, signal: params.signal } : undefined);
   const result = parseAiEditResult(raw);
   if (!result.text.trim()) {
     throw new Error(params.emptyResultMessage);

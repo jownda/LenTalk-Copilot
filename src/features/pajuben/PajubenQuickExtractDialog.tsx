@@ -15,7 +15,7 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import type { CanvasNode } from "@/features/canvas/domain/canvasNodes";
 import { cancelPajuben, probePajubenEnvironment, runPajuben, type PajubenRunRequest } from "@/commands/pajuben";
 import { probeVideoAudio } from "@/commands/videoEdit";
-import { hasPajubenScript, isQuickRunActive, pajubenScriptEpisodeOf, usePajubenQuickRuns } from "./pajubenQuickRuns";
+import { hasPajubenScript, isQuickRunActive, makePajubenRunId, pajubenScriptEpisodeOf, usePajubenQuickRuns } from "./pajubenQuickRuns";
 import { JimengNovelQuickPanel } from "./JimengNovelQuickPanel";
 import { isJimengNovelQuickRunActive, useJimengNovelQuickRuns } from "./jimengNovelQuickRuns";
 
@@ -25,7 +25,7 @@ import {
   resolvePajubenVisionKey,
   usePajubenModelOptions,
 } from "./pajubenModels";
-import { guessEpisodeFromVideoName } from "./pajubenEpisode";
+import { describeEpisodeGuess, quickExtractOutputDir } from "./pajubenEpisode";
 import { isLocalVideoPath } from "./pajubenLocalPath";
 import {
   PAJUBEN_QUALITY_TIERS,
@@ -64,7 +64,14 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
       ? ((node.data as { sourcePath: string }).sourcePath ?? "").trim()
       : "";
   const canExtract = isLocalVideoPath(videoPath);
-  const episode = useMemo(() => guessEpisodeFromVideoName(videoPath), [videoPath]);
+  const episodeGuess = useMemo(() => describeEpisodeGuess(videoPath), [videoPath]);
+  const episode = episodeGuess.episode;
+  // 哈希/uuid 命名的视频集号都兜底成 1：同时扒多条时按视频名分目录，
+  // 避免并发写同一个 第1集.txt 导致后面的结果覆盖前面的、读回错稿。
+  const outputDir = useMemo(
+    () => quickExtractOutputDir(videoPath, episodeGuess.recognized),
+    [episodeGuess.recognized, videoPath],
+  );
   const videoName = videoPath.split(/[\\/]/).pop() ?? videoPath;
   /**
    * 这个节点以前扒过没有。扒过 → 本次是「重新生成」：引擎必须先作废这一集的
@@ -214,10 +221,14 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
     setNotice(null);
     setElapsedSeconds(0);
     startedHereRef.current = true;
+    // 先预分配 runId，日志/进度/完成事件在 invoke 返回前也能准确归属到本节点。
+    const runId = makePajubenRunId();
     // 登记「这一单」：卡片此后随时可以关，进度与收尾都在登记表里推进。
     startRun({
       nodeId: node.id,
+      runId,
       videoPath,
+      outputDir,
       episode,
       statusText: forceRefresh
         ? t("pajuben.quickRegeneratePreparing", "正在清空上次的听写与画面结果，准备重新扒取…")
@@ -247,6 +258,8 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
       } else {
         setRunStage(node.id, t("pajuben.quickPreparing", "正在准备视频和模型请求…"));
       }
+      // 用户可能在环境探测/安装 FFmpeg 期间点了停止：这一单已从登记表移除，不再启动。
+      if (usePajubenQuickRuns.getState().runs[node.id]?.runId !== runId) return;
       const spawnRequest: PajubenRunRequest = {
         target: videoPath,
         batch: false,
@@ -267,7 +280,7 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
         audio: audioRequired,
         animeMode: false,
         faceEnabled: environment.faceReady,
-        outputDir: null,
+        outputDir,
         roleSheet: null,
         dualVisionModel: visionOption.model,
         // 同一个模型同时处理画面与声音；无声视频不传音频模型。
@@ -290,7 +303,7 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
       // 超时兜底：Rust 侧一旦不回包（例如命令 panic），await 永不 settle，
       // 界面就会永久停在「扒取中…」且按钮一直禁用。
       const id = await Promise.race([
-        runPajuben(spawnRequest),
+        runPajuben(spawnRequest, runId),
         new Promise<never>((_, reject) =>
           setTimeout(
             () => reject(new Error(t("pajuben.quickSpawnTimeout", "启动扒取超时，请重试"))),
@@ -298,8 +311,13 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
           ),
         ),
       ]);
-      // 绑定任务号。若 finish 已经先到（引擎起手就失败），登记表会自己认领这条记录，
-      // 这里绑定后状态会被收尾逻辑覆盖，不会卡在「扒取中…」。
+      // 若用户在 invoke 返回前就点了停止，这里补一刀，避免留下没人接收的孤儿任务。
+      const currentRun = usePajubenQuickRuns.getState().runs[node.id];
+      if (!currentRun || currentRun.runId !== runId) {
+        void cancelPajuben(id);
+        return;
+      }
+      // 绑定任务号；事件按预分配的 runId 路由，先到的进度/完成状态不会被回退。
       bindRunId(node.id, id);
     } catch (error) {
       failRun(node.id, error instanceof Error ? error.message : String(error));
@@ -312,6 +330,7 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
     failRun,
     forceRefresh,
     node.id,
+    outputDir,
     qualityPreset,
     running,
     setRunStage,
@@ -321,14 +340,16 @@ export function PajubenQuickExtractDialog({ node, onClose }: PajubenQuickExtract
     visionOption,
   ]);
 
+  const activeRunId = run?.runId ?? null;
   const handleCancel = useCallback(async () => {
     try {
-      await cancelPajuben();
+      // 只停当前节点这一单，画布上其它正在扒的视频不受影响。
+      await cancelPajuben(activeRunId);
       clearRun(node.id);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : String(error));
     }
-  }, [clearRun, node.id]);
+  }, [activeRunId, clearRun, node.id]);
 
   /**
    * 关窗不再拦住运行：这一单跑在模块级登记表里，关掉卡片只是收起界面，

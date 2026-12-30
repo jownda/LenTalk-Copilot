@@ -1043,6 +1043,22 @@ transfer-encoding={}；request_id={}。本次请求平台已受理，这类断�
         chat::complete(base_url, api_key, model, messages).await
     }
 
+    /// 纯文本 Chat Completion，流式接收时回报已生成的字符数与已等待毫秒数。
+    pub async fn chat_completion_with_progress<F, C>(
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        messages: &[(String, serde_json::Value)],
+        on_progress: F,
+        is_cancelled: C,
+    ) -> Result<String, AIError>
+    where
+        F: FnMut(usize, u64),
+        C: FnMut() -> bool,
+    {
+        chat::complete_with_progress(base_url, api_key, model, messages, on_progress, is_cancelled).await
+    }
+
     /// 仅检查 Base URL 是否可达(不依赖 API Key,供「验证链接」使用)
     pub async fn check_url_reachable(base_url: &str) -> Result<u16, AIError> {
         let client = Self::build_short_timeout_client();

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, Pencil, Plus, Replace, Search, Sparkles, Trash2, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, ArrowRight, Bot, Check, CheckCircle2, Loader2, Pencil, Plus, Redo2, Replace, RotateCcw, Search, Send, Sparkles, Square, Trash2, Undo2, Zap } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { UiButton, UiCheckbox, UiInput, UiModal, UiSelect, UiTextArea } from '@/components/ui';
+import { UiButton, UiCheckbox, UiInput, UiModal, UiSelect } from '@/components/ui';
 import { replaceAllText, replaceTextAt, resolveTextMatchIndexes } from '../application/textNodeEditing';
 import {
   appendQuickPhrase,
@@ -15,7 +15,6 @@ import { useCanvasStore } from '@/stores/canvasStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useChatProviders } from '../application/chatProviders';
 import { useTextAiEditStore } from '@/stores/textAiEditStore';
-import type { AiEditResult } from '../application/textAiEdit';
 
 type TextNodeEditDialogMode = 'ai' | 'find';
 
@@ -83,21 +82,40 @@ export function TextNodeEditDialog({ mode, node, onClose }: TextNodeEditDialogPr
   const [quickPanelPosition, setQuickPanelPosition] = useState<{ left: number; top: number } | null>(null);
   const [preserveMarkdown, setPreserveMarkdown] = useState(true);
   const [selectedModelKey, setSelectedModelKey] = useState('');
-  // 任务状态放在 store 里, 弹窗只是它的视图 —— 关窗后请求继续跑, 重开能接着看。
-  const aiTask = useTextAiEditStore((state) =>
-    state.task && state.task.nodeId === node.id ? state.task : null,
-  );
+  // 会话状态放在 store 里, 弹窗只是它的视图 —— 关窗后请求继续跑、对话记忆也保留。
+  const session = useTextAiEditStore((state) => state.sessions[node.id] ?? null);
   const startTextAiEdit = useTextAiEditStore((state) => state.start);
   const applyTextAiEdit = useTextAiEditStore((state) => state.apply);
-  const aiResult: AiEditResult | null = aiTask?.result ?? null;
-  const isGenerating = aiTask?.status === 'running';
-  const [error, setError] = useState<string | null>(null);
+  const undoTextAiEdit = useTextAiEditStore((state) => state.undo);
+  const redoTextAiEdit = useTextAiEditStore((state) => state.redo);
+  const cancelTextAiEdit = useTextAiEditStore((state) => state.cancel);
+  const clearTextAiEdit = useTextAiEditStore((state) => state.clear);
+  const aiResult = session?.result ?? null;
+  const isGenerating = session?.status === 'running';
+  const [clockMs, setClockMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isGenerating) return;
+    setClockMs(Date.now());
+    const timer = window.setInterval(() => setClockMs(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [isGenerating]);
+  const elapsedSeconds = isGenerating && session?.startedAt
+    ? Math.max(0, Math.floor((clockMs - session.startedAt) / 1000))
+    : 0;
+  const progressChars = session?.progress?.chars ?? 0;
+  const progressDetail = isGenerating
+    ? `${t('textNodeEdit.elapsedSeconds', { seconds: elapsedSeconds })}${progressChars > 0 ? ` · ${t('textNodeEdit.streamedChars', { chars: progressChars })}` : ''}`
+    : '';
+  const messages = session?.messages ?? [];
+  const canUndo = !isGenerating && (session?.past.length ?? 0) > 0;
+  const canRedo = !isGenerating && (session?.future.length ?? 0) > 0;
   const [query, setQuery] = useState('');
   const [replacement, setReplacement] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const [replaceNotice, setReplaceNotice] = useState<string | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const initializedNodeIdRef = useRef<string | null>(null);
 
   const text = isTextAnnotationNode(node) ? node.data.content : '';
@@ -120,12 +138,13 @@ export function TextNodeEditDialog({ mode, node, onClose }: TextNodeEditDialogPr
     if (!isNewNode && selectedModelKey) return;
     if (isNewNode) {
       initializedNodeIdRef.current = node.id;
-      setError(null);
       setInstruction('');
       setQuery('');
       setReplacement('');
       setReplaceNotice(null);
       setActiveMatchIndex(0);
+      setQuickPanelOpen(false);
+      setQuickEditing(false);
     }
     const rememberedKey = `${textNodeAiSelection.provider}:${textNodeAiSelection.model}`;
     const globalKey = `${cinematicAiSelection.provider}:${cinematicAiSelection.model}`;
@@ -154,6 +173,13 @@ export function TextNodeEditDialog({ mode, node, onClose }: TextNodeEditDialogPr
     if (!previewRef.current || mode !== 'find') return;
     previewRef.current.querySelector<HTMLElement>('[data-active="true"]')?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }, [activeMatchIndex, mode, query]);
+
+  // 新消息、生成完成/失败时，对话区自动滚到底部（和 AI Agent 面板一致）。
+  useEffect(() => {
+    if (mode !== 'ai') return;
+    const element = chatScrollRef.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [messages.length, mode, session?.status]);
 
   /** 点一条句式 → 追加到输入框末尾，并收起面板（选完即走，不挡视线）。 */
   const applyQuickPhrase = (phrase: string) => {
@@ -255,22 +281,53 @@ export function TextNodeEditDialog({ mode, node, onClose }: TextNodeEditDialogPr
     return () => document.removeEventListener('mousedown', handlePointerDown, true);
   }, [quickPanelOpen]);
 
-  const handleGenerate = async () => {
-    if (!instruction.trim() || !selectedModel) return;
-    setError(null);
+  const handleSend = async () => {
+    const trimmed = instruction.trim();
+    if (!trimmed || !selectedModel || isGenerating) return;
     setTextNodeAiSelection({ provider: selectedModel.providerId, model: selectedModel.model });
-    // 请求交给 store 跑: 这个 await 只等「本地记录写完」, 结果由 aiTask 订阅呈现,
-    // 所以中途关掉弹窗也不会中断生成。
+    // 先清空输入框，让对话手感像聊天；请求交给 store，关掉弹窗也不会中断。
+    setInstruction('');
     void startTextAiEdit({
       nodeId: node.id,
       text,
-      instruction,
+      instruction: trimmed,
       preserveMarkdown,
       baseUrl: selectedModel.baseUrl,
       apiKey: selectedModel.apiKey,
       model: selectedModel.model,
       modelLabel: `${selectedModel.providerName} · ${selectedModel.model}`,
     });
+  };
+
+  // 快捷键：弹窗打开且焦点不在输入框时，Ctrl/Cmd+Z 撤销本轮修改，Ctrl/Cmd+Shift+Z 或 Ctrl/Cmd+Y 重做。
+  // 用捕获阶段拦截，避免同时触发画布的全局撤销；输入框内仍保留浏览器原生的文字撤销。
+  useEffect(() => {
+    if (mode !== 'ai') return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      const tagName = target?.tagName;
+      if (tagName === 'INPUT' || tagName === 'TEXTAREA' || target?.isContentEditable) return;
+      const key = event.key.toLowerCase();
+      const isUndo = key === 'z' && !event.shiftKey;
+      const isRedo = (key === 'z' && event.shiftKey) || (key === 'y' && !event.shiftKey);
+      if (!isUndo && !isRedo) return;
+      // 弹窗打开时由对话修改自己接管撤销/重做，避免误撤画布背后别的节点操作。
+      event.preventDefault();
+      event.stopPropagation();
+      if (isGenerating) return;
+      if (isUndo) undoTextAiEdit(node.id);
+      else redoTextAiEdit(node.id);
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [isGenerating, mode, node.id, redoTextAiEdit, undoTextAiEdit]);
+
+  const handleNewConversation = () => {
+    if (isGenerating) return;
+    clearTextAiEdit(node.id);
+    setInstruction('');
+    closeQuickPanel();
   };
 
   const replaceAll = () => {
@@ -308,12 +365,12 @@ export function TextNodeEditDialog({ mode, node, onClose }: TextNodeEditDialogPr
       isOpen={Boolean(mode)}
       title={title}
       onClose={onClose}
-      widthClassName={mode === 'ai' ? 'w-[min(760px,calc(100vw-32px))]' : 'w-[min(680px,calc(100vw-32px))]'}
+      widthClassName={mode === 'ai' ? 'w-[min(1180px,calc(100vw-32px))]' : 'w-[min(680px,calc(100vw-32px))]'}
       footer={
         mode === 'ai' ? (
           <>
-            <UiButton variant="ghost" size="sm" onClick={onClose}>{t('common.cancel')}</UiButton>
-            {aiResult ? <UiButton variant="primary" size="sm" onClick={() => { applyTextAiEdit(node.id); onClose(); }}>{t('textNodeEdit.applyResult')}</UiButton> : null}
+            <UiButton variant="ghost" size="sm" onClick={onClose}>{t('common.close')}</UiButton>
+            {aiResult ? <UiButton variant="primary" size="sm" disabled={isGenerating} onClick={() => { applyTextAiEdit(node.id); onClose(); }}>{t('textNodeEdit.applyResult')}</UiButton> : null}
           </>
         ) : (
           <UiButton variant="ghost" size="sm" onClick={onClose}>{t('common.close')}</UiButton>
@@ -321,66 +378,259 @@ export function TextNodeEditDialog({ mode, node, onClose }: TextNodeEditDialogPr
       }
     >
       {mode === 'ai' ? (
-        <div className="space-y-3">
-          <div className="grid gap-3 md:grid-cols-[1fr_230px]">
-            <label className="space-y-1.5">
-              <span className="block text-xs text-text-muted">{t('textNodeEdit.instruction')}</span>
-              <div className="relative">
-                <UiTextArea value={instruction} onChange={(event) => setInstruction(event.target.value)} placeholder={t('textNodeEdit.instructionPlaceholder')} className="h-24 pr-11" />
-                {/* 快捷句式：常用修改要求一键追加，句式由用户自己维护 */}
-                <button ref={quickButtonRef} type="button" aria-label={t('textNodeEdit.quickPhrases')} title={t('textNodeEdit.quickPhrases')} onClick={() => (quickPanelOpen ? closeQuickPanel() : setQuickPanelOpen(true))} className={`absolute bottom-2 right-2 inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${quickPanelOpen ? 'border-accent/60 bg-accent/20 text-accent' : 'border-white/15 text-text-muted hover:bg-bg-dark hover:text-text-dark'}`}>
-                  <Zap className="h-3.5 w-3.5" />
-                </button>
-                {quickPanelOpen && typeof document !== 'undefined' && createPortal(
-                  <div
-                    ref={quickPanelRef}
-                    style={{
-                      left: quickPanelPosition?.left ?? 0,
-                      top: quickPanelPosition?.top ?? 0,
-                      // 首次渲染还没量到尺寸，先藏起来，避免在错误位置闪一下。
-                      visibility: quickPanelPosition ? 'visible' : 'hidden',
-                    }}
-                    className="fixed z-[1200] w-72 rounded-lg border border-border-dark bg-surface-dark p-2 shadow-2xl">
-                    <div className="flex items-center justify-between px-1 pb-1.5">
-                      <span className="text-[11px] font-medium text-text-dark">{t('textNodeEdit.quickPhrases')}</span>
-                      <button type="button" onClick={toggleQuickEditing} className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-text-muted transition-colors hover:bg-bg-dark hover:text-text-dark">
-                        {quickEditing ? <><Check className="h-3 w-3" />{t('textNodeEdit.quickPhrasesDone')}</> : <><Pencil className="h-3 w-3" />{t('textNodeEdit.quickPhrasesEdit')}</>}
-                      </button>
-                    </div>
-                    <div className="ui-scrollbar max-h-56 space-y-1 overflow-y-auto">
-                      {quickPhrases.length === 0 && <p className="px-1 py-2 text-[11px] text-text-muted">{t('textNodeEdit.quickPhrasesEmpty')}</p>}
-                      {quickPhrases.map((phrase, index) => (quickEditing ? (
-                        <div key={`phrase-edit-${index}`} className="flex items-center gap-1">
-                          <UiInput value={phrase} onChange={(event) => updateQuickPhraseAt(index, event.target.value)} placeholder={t('textNodeEdit.quickPhrasesPlaceholder')} spellCheck={false} className="h-7 px-2 py-1 text-xs" />
-                          <button type="button" onClick={() => removeQuickPhrase(index)} title={t('textNodeEdit.quickPhrasesRemove')} className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded border border-white/15 text-text-muted transition-colors hover:bg-bg-dark hover:text-red-300"><Trash2 className="h-3 w-3" /></button>
-                        </div>
-                      ) : (
-                        <button key={`phrase-${index}`} type="button" onClick={() => applyQuickPhrase(phrase)} title={phrase} className="block w-full truncate rounded px-1.5 py-1 text-left text-[11px] text-text-dark transition-colors hover:bg-bg-dark">{phrase}</button>
-                      )))}
-                    </div>
-                    <div className="mt-1.5 flex items-center justify-between border-t border-border-dark pt-1.5">
-                      <button type="button" onClick={addQuickPhrase} className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-text-muted transition-colors hover:bg-bg-dark hover:text-text-dark"><Plus className="h-3 w-3" />{t('textNodeEdit.quickPhrasesAdd')}</button>
-                      {!quickEditing && <span className="text-[10px] text-text-muted">{t('textNodeEdit.quickPhrasesHint')}</span>}
-                    </div>
-                  </div>,
-                  document.body,
-                )}
+        <div className="grid gap-3 lg:h-[min(640px,calc(100vh-15rem))] lg:grid-cols-[minmax(0,1fr)_360px]">
+          {/* 左侧：修改预览。原文 / 修改稿左右对照，应用前不会写回文本节点。 */}
+          <div className="flex h-[360px] min-h-0 flex-col overflow-hidden rounded-lg border border-white/10 bg-bg-dark/25 lg:h-auto">
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 px-3 py-1.5">
+              <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-text-dark">
+                <Sparkles className="h-3.5 w-3.5 text-accent" />
+                {t('textNodeEdit.previewPanel')}
+              </span>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span
+                  className={`hidden min-w-0 truncate text-[11px] sm:block ${
+                    isGenerating ? 'text-accent' : aiResult ? 'text-emerald-300' : 'text-text-muted'
+                  }`}
+                >
+                  {isGenerating ? (
+                    <span className="flex items-center gap-1.5">
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      <span className="truncate">
+                        {t('textNodeEdit.generating')} · {progressDetail}
+                      </span>
+                    </span>
+                  ) : aiResult ? (
+                    t('textNodeEdit.previewNotApplied')
+                  ) : session?.messages.length ? (
+                    t('textNodeEdit.appliedHint')
+                  ) : (
+                    t('textNodeEdit.previewHint')
+                  )}
+                </span>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => undoTextAiEdit(node.id)}
+                    disabled={!canUndo}
+                    title={t('textNodeEdit.undoTitle')}
+                    aria-label={t('textNodeEdit.undoTitle')}
+                    className="inline-flex items-center gap-1 rounded-md border border-white/10 px-1.5 py-1 text-[11px] text-text-muted transition-colors hover:bg-bg-dark hover:text-text-dark disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <Undo2 className="h-3 w-3" />
+                    {t('textNodeEdit.undo')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => redoTextAiEdit(node.id)}
+                    disabled={!canRedo}
+                    title={t('textNodeEdit.redoTitle')}
+                    aria-label={t('textNodeEdit.redoTitle')}
+                    className="inline-flex items-center gap-1 rounded-md border border-white/10 px-1.5 py-1 text-[11px] text-text-muted transition-colors hover:bg-bg-dark hover:text-text-dark disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <Redo2 className="h-3 w-3" />
+                    {t('textNodeEdit.redo')}
+                  </button>
+                </div>
               </div>
-            </label>
-            <label className="space-y-1.5"><span className="block text-xs text-text-muted">{t('textNodeEdit.model')}</span><UiSelect value={selectedModelKey} onChange={(event) => { const nextKey = event.target.value; setSelectedModelKey(nextKey); const nextModel = chatModels.find((option) => option.key === nextKey); if (nextModel) setTextNodeAiSelection({ provider: nextModel.providerId, model: nextModel.model }); }} disabled={chatModels.length === 0} aria-label={t('textNodeEdit.model')}>
-              {chatModels.length === 0 ? <option value="">{t('textNodeEdit.noModel')}</option> : chatModels.map((option) => <option key={option.key} value={option.key}>{option.providerName} / {option.model}</option>)}
-            </UiSelect></label>
+            </div>
+            <div className="grid min-h-0 flex-1 md:grid-cols-2">
+              <section className="flex min-h-0 flex-col border-b border-white/10 md:border-b-0 md:border-r md:border-white/10">
+                <div className="shrink-0 px-3 pt-2 text-[11px] font-medium text-text-muted">{t('textNodeEdit.original')}</div>
+                <div className="ui-scrollbar min-h-[150px] flex-1 overflow-auto whitespace-pre-wrap break-words p-3 text-xs leading-5 text-text-muted">
+                  {text || t('node.textAnnotation.empty')}
+                </div>
+              </section>
+              <section className="flex min-h-0 flex-col">
+                <div className="shrink-0 px-3 pt-2 text-[11px] font-medium text-text-muted">{t('textNodeEdit.preview')}</div>
+                <div className={`ui-scrollbar min-h-[150px] flex-1 overflow-auto whitespace-pre-wrap break-words p-3 text-xs leading-5 ${aiResult ? 'text-text-dark' : 'text-text-muted'}`}>
+                  {aiResult?.text || t('textNodeEdit.previewHint')}
+                </div>
+              </section>
+            </div>
           </div>
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-bg-dark/35 px-3 py-2">
-            <label className="flex items-center gap-2 text-xs text-text-muted"><UiCheckbox checked={preserveMarkdown} onCheckedChange={setPreserveMarkdown} />{t('textNodeEdit.preserveMarkdown')}</label>
-            <UiButton variant="primary" size="sm" disabled={isGenerating || !instruction.trim() || !selectedModel} onClick={() => void handleGenerate()}><Sparkles className="h-3.5 w-3.5" />{isGenerating ? t('textNodeEdit.generating') : t('textNodeEdit.run')}</UiButton>
-          </div>
-          {(error || aiTask?.error) ? <div className="flex gap-2 rounded-lg border border-red-400/30 bg-red-400/10 p-2.5 text-xs text-red-200"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{error || aiTask?.error}</div> : null}
-          <div className="grid gap-3 md:grid-cols-2">
-            <section className="min-w-0"><h3 className="mb-1.5 text-xs font-medium text-text-muted">{t('textNodeEdit.original')}</h3><div className="ui-scrollbar h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-white/10 bg-bg-dark/35 p-3 text-xs leading-5 text-text-muted">{text || t('node.textAnnotation.empty')}</div></section>
-            <section className="min-w-0"><h3 className="mb-1.5 text-xs font-medium text-text-muted">{t('textNodeEdit.preview')}</h3><div className="ui-scrollbar h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-accent/30 bg-accent/5 p-3 text-xs leading-5 text-text-dark">{aiResult?.text || t('textNodeEdit.previewHint')}</div></section>
-          </div>
-          {aiResult ? <div className="space-y-2 rounded-lg border border-white/10 p-3 text-xs"><div className="flex items-center gap-2 text-emerald-300"><CheckCircle2 className="h-4 w-4" />{aiResult.assessment || t('textNodeEdit.assessed')}</div>{aiResult.issues.length > 0 ? <div className="text-amber-200">{t('textNodeEdit.issues')}: {aiResult.issues.join('；')}</div> : null}{aiResult.changes.length > 0 ? <div className="text-text-muted">{t('textNodeEdit.changes')}: {aiResult.changes.join('；')}</div> : null}</div> : null}
+
+          {/* 右侧：多轮修改对话。历史与上下文按节点保留，关窗重开还在。 */}
+          <section className="flex h-[420px] min-h-0 flex-col overflow-hidden rounded-lg border border-border-dark bg-bg-dark/35 lg:h-auto">
+            <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border-dark px-3 py-2">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-text-dark">
+                <Bot className="h-3.5 w-3.5 text-accent" />
+                {t('textNodeEdit.chatTitle')}
+              </span>
+              <button
+                type="button"
+                onClick={handleNewConversation}
+                disabled={isGenerating || messages.length === 0}
+                title={t('textNodeEdit.newChatTitle')}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-text-muted transition-colors hover:bg-bg-dark hover:text-text-dark disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <RotateCcw className="h-3 w-3" />
+                {t('textNodeEdit.newChat')}
+              </button>
+            </header>
+
+            <div ref={chatScrollRef} className="ui-scrollbar min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+              {messages.length === 0 ? (
+                <div className="space-y-2 rounded-lg bg-surface-dark px-3 py-2 text-xs leading-relaxed text-text-dark">
+                  <p>{t('textNodeEdit.chatEmpty')}</p>
+                  <p className="text-text-muted">{t('textNodeEdit.chatHint')}</p>
+                </div>
+              ) : (
+                messages.map((message) => (
+                  <div
+                    key={message.id}
+                    className={`rounded-lg px-3 py-2 text-xs leading-relaxed ${
+                      message.role === 'user'
+                        ? 'ml-auto max-w-[88%] whitespace-pre-wrap break-words bg-accent text-white'
+                        : 'w-full bg-surface-dark text-text-dark'
+                    }`}
+                  >
+                    {message.role === 'user' ? (
+                      message.content
+                    ) : message.status === 'pending' ? (
+                      <span className="flex items-start gap-2 text-text-muted">
+                        <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                        <span className="min-w-0">
+                          {t('textNodeEdit.assistantThinking')}
+                          {progressDetail ? <span className="mt-0.5 block text-[11px]">{progressDetail}</span> : null}
+                        </span>
+                      </span>
+                    ) : message.status === 'error' ? (
+                      <span className="flex gap-1.5 text-red-300">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span className="min-w-0 break-words">{message.error || session?.error || t('textNodeEdit.aiInvalidResult')}</span>
+                      </span>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div className="flex items-start gap-1.5 text-emerald-300">
+                          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span className="min-w-0 break-words">{message.summary?.assessment || t('textNodeEdit.assessed')}</span>
+                        </div>
+                        {message.summary?.issues.length ? (
+                          <div className="break-words text-amber-200">{t('textNodeEdit.issues')}: {message.summary.issues.join('；')}</div>
+                        ) : null}
+                        {message.summary?.changes.length ? (
+                          <div className="break-words text-text-muted">{t('textNodeEdit.changes')}: {message.summary.changes.join('；')}</div>
+                        ) : null}
+                        <div className="text-[10px] text-text-muted">{t('textNodeEdit.previewUpdated')}</div>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="shrink-0 border-t border-border-dark p-2.5">
+              <div className="rounded-lg border border-border-dark bg-surface-dark px-2 py-1.5">
+                <textarea
+                  value={instruction}
+                  onChange={(event) => setInstruction(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      void handleSend();
+                    }
+                  }}
+                  placeholder={t('textNodeEdit.instructionPlaceholder')}
+                  rows={3}
+                  className="min-h-[64px] max-h-40 w-full resize-none overflow-y-auto bg-transparent py-1 text-xs leading-relaxed text-text-dark outline-none placeholder:text-text-muted"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex min-w-0 cursor-pointer items-center gap-1.5 text-[11px] text-text-muted">
+                    <UiCheckbox checked={preserveMarkdown} onCheckedChange={setPreserveMarkdown} />
+                    <span className="truncate">{t('textNodeEdit.preserveMarkdown')}</span>
+                  </label>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {/* 快捷句式：常用修改要求一键追加，句式由用户自己维护；紧挨发送按钮左侧 */}
+                    <button
+                      ref={quickButtonRef}
+                      type="button"
+                      aria-label={t('textNodeEdit.quickPhrases')}
+                      title={t('textNodeEdit.quickPhrases')}
+                      onClick={() => (quickPanelOpen ? closeQuickPanel() : setQuickPanelOpen(true))}
+                      className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${quickPanelOpen ? 'border-accent/60 bg-accent/20 text-accent' : 'border-white/15 text-text-muted hover:bg-bg-dark hover:text-text-dark'}`}
+                    >
+                      <Zap className="h-3.5 w-3.5" />
+                    </button>
+                    {isGenerating ? (
+                      <UiButton
+                        variant="ghost"
+                        size="sm"
+                        className="shrink-0 gap-1 px-2.5 text-[11px]"
+                        onClick={() => cancelTextAiEdit(node.id)}
+                      >
+                        <Square className="h-3 w-3" />
+                        {t('textNodeEdit.cancelGeneration')}
+                      </UiButton>
+                    ) : (
+                      <UiButton
+                        variant="primary"
+                        size="sm"
+                        className="shrink-0 gap-1 px-2.5 text-[11px]"
+                        disabled={!instruction.trim() || !selectedModel}
+                        onClick={() => void handleSend()}
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        {t('textNodeEdit.send')}
+                      </UiButton>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <span className="shrink-0 text-[11px] text-text-muted">{t('textNodeEdit.model')}</span>
+                <UiSelect
+                  value={selectedModelKey}
+                  onChange={(event) => {
+                    const nextKey = event.target.value;
+                    setSelectedModelKey(nextKey);
+                    const nextModel = chatModels.find((option) => option.key === nextKey);
+                    if (nextModel) setTextNodeAiSelection({ provider: nextModel.providerId, model: nextModel.model });
+                  }}
+                  disabled={chatModels.length === 0 || isGenerating}
+                  aria-label={t('textNodeEdit.model')}
+                  className="min-w-0 flex-1"
+                >
+                  {chatModels.length === 0 ? <option value="">{t('textNodeEdit.noModel')}</option> : chatModels.map((option) => <option key={option.key} value={option.key}>{option.providerName} / {option.model}</option>)}
+                </UiSelect>
+              </div>
+            </div>
+
+            {quickPanelOpen && typeof document !== 'undefined' && createPortal(
+              <div
+                ref={quickPanelRef}
+                style={{
+                  left: quickPanelPosition?.left ?? 0,
+                  top: quickPanelPosition?.top ?? 0,
+                  // 首次渲染还没量到尺寸，先藏起来，避免在错误位置闪一下。
+                  visibility: quickPanelPosition ? 'visible' : 'hidden',
+                }}
+                className="fixed z-[1200] w-72 rounded-lg border border-border-dark bg-surface-dark p-2 shadow-2xl"
+              >
+                <div className="flex items-center justify-between px-1 pb-1.5">
+                  <span className="text-[11px] font-medium text-text-dark">{t('textNodeEdit.quickPhrases')}</span>
+                  <button type="button" onClick={toggleQuickEditing} className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-text-muted transition-colors hover:bg-bg-dark hover:text-text-dark">
+                    {quickEditing ? <><Check className="h-3 w-3" />{t('textNodeEdit.quickPhrasesDone')}</> : <><Pencil className="h-3 w-3" />{t('textNodeEdit.quickPhrasesEdit')}</>}
+                  </button>
+                </div>
+                <div className="ui-scrollbar max-h-56 space-y-1 overflow-y-auto">
+                  {quickPhrases.length === 0 && <p className="px-1 py-2 text-[11px] text-text-muted">{t('textNodeEdit.quickPhrasesEmpty')}</p>}
+                  {quickPhrases.map((phrase, index) => (quickEditing ? (
+                    <div key={`phrase-edit-${index}`} className="flex items-center gap-1">
+                      <UiInput value={phrase} onChange={(event) => updateQuickPhraseAt(index, event.target.value)} placeholder={t('textNodeEdit.quickPhrasesPlaceholder')} spellCheck={false} className="h-7 px-2 py-1 text-xs" />
+                      <button type="button" onClick={() => removeQuickPhrase(index)} title={t('textNodeEdit.quickPhrasesRemove')} className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded border border-white/15 text-text-muted transition-colors hover:bg-bg-dark hover:text-red-300"><Trash2 className="h-3 w-3" /></button>
+                    </div>
+                  ) : (
+                    <button key={`phrase-${index}`} type="button" onClick={() => applyQuickPhrase(phrase)} title={phrase} className="block w-full truncate rounded px-1.5 py-1 text-left text-[11px] text-text-dark transition-colors hover:bg-bg-dark">{phrase}</button>
+                  )))}
+                </div>
+                <div className="mt-1.5 flex items-center justify-between border-t border-border-dark pt-1.5">
+                  <button type="button" onClick={addQuickPhrase} className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-text-muted transition-colors hover:bg-bg-dark hover:text-text-dark"><Plus className="h-3 w-3" />{t('textNodeEdit.quickPhrasesAdd')}</button>
+                  {!quickEditing && <span className="text-[10px] text-text-muted">{t('textNodeEdit.quickPhrasesHint')}</span>}
+                </div>
+              </div>,
+              document.body,
+            )}
+          </section>
         </div>
       ) : (
         <div className="space-y-3">

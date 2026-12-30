@@ -43,6 +43,31 @@ export function guessEpisodeFromVideoName(path: string): number {
   return 1;
 }
 
+/**
+ * 画布「扒视频」单集模式的输出目录。
+ *
+ * 文件名里能识别出明确集号时沿用默认目录（视频旁的「剧本/第N集.txt」）；
+ * 哈希/uuid 命名的视频全部兜底成第 1 集，如果还共用同一个「剧本」目录，
+ * 同时扒多个视频会并发写同一个 `第1集.txt`，读回时可能拿到别人的剧本。
+ * 这类视频按文件名各自分一个子目录，既并发安全，也不会互相覆盖。
+ */
+export function quickExtractOutputDir(videoPath: string, episodeRecognized: boolean): string | null {
+  if (episodeRecognized) return null;
+  const normalized = videoPath.trim();
+  if (!normalized) return null;
+  const cut = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'));
+  const sep = normalized.includes('\\') ? '\\' : '/';
+  const dir = cut >= 0 ? normalized.slice(0, cut) : '';
+  const fileName = normalized.slice(cut + 1);
+  const stem = fileName
+    .replace(/\.[^.]*$/, '')
+    .trim()
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/[. ]+$/g, '');
+  if (!stem) return null;
+  return [dir, '剧本', stem].filter((part) => part.length > 0).join(sep);
+}
+
 /** 单集模式下「集号」留空时，界面提示用：把识别过程与结果讲清楚。 */
 export function describeEpisodeGuess(path: string): { episode: number; recognized: boolean } {
   const episode = guessEpisodeFromVideoName(path);

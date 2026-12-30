@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { describeEpisodeGuess, guessEpisodeFromVideoName } from './pajubenEpisode';
+import {
+  describeEpisodeGuess,
+  guessEpisodeFromVideoName,
+  quickExtractOutputDir,
+} from './pajubenEpisode';
 
 describe('guessEpisodeFromVideoName', () => {
   it('认显式集号写法', () => {
@@ -47,5 +51,12 @@ describe('guessEpisodeFromVideoName', () => {
       episode: 1,
       recognized: false,
     });
+  });
+
+  it('未识别集号时按视频名分目录，避免并发写同一个第1集.txt', () => {
+    expect(quickExtractOutputDir('D:\\素材\\a-uuid.mp4', false)).toBe('D:\\素材\\剧本\\a-uuid');
+    expect(quickExtractOutputDir('/mnt/v/a uuid.mov', false)).toBe('/mnt/v/剧本/a uuid');
+    // 明确集号的视频沿用原目录，不改变既有落盘路径。
+    expect(quickExtractOutputDir('D:/剧集/第07集.mp4', true)).toBeNull();
   });
 });

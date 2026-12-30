@@ -523,6 +523,71 @@ pub async fn chat_completion(
         .map_err(|error| error.to_string())
 }
 
+/// 与 `chat_completion` 相同，但把流式生成进度按 request_id 推给前端。
+#[tauri::command]
+pub async fn chat_completion_with_progress(
+    app: AppHandle,
+    request_id: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    messages: Vec<ChatMessageDto>,
+) -> Result<String, String> {
+    let mapped: Vec<(String, serde_json::Value)> = messages
+        .into_iter()
+        .map(|message| (message.role, message.content))
+        .collect();
+    let progress_request_id = request_id.clone();
+    let result = OpenAICompatibleProvider::chat_completion_with_progress(
+        &base_url,
+        &api_key,
+        &model,
+        &mapped,
+        |chars, elapsed_ms| {
+            let _ = app.emit(
+                "text-chat-progress",
+                serde_json::json!({
+                    "requestId": progress_request_id,
+                    "chars": chars,
+                    "elapsedMs": elapsed_ms,
+                }),
+            );
+        },
+        || chat_cancel_requested(&request_id),
+    )
+    .await;
+    chat_clear_cancel(&request_id);
+    result.map_err(|error| error.to_string())
+}
+
+static CHAT_CANCEL_REQUESTS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn chat_cancel_set() -> &'static std::sync::Mutex<HashSet<String>> {
+    CHAT_CANCEL_REQUESTS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn chat_cancel_requested(request_id: &str) -> bool {
+    chat_cancel_set()
+        .lock()
+        .map(|set| set.contains(request_id))
+        .unwrap_or(false)
+}
+
+fn chat_clear_cancel(request_id: &str) {
+    if let Ok(mut set) = chat_cancel_set().lock() {
+        set.remove(request_id);
+    }
+}
+
+/// 取消正在等待的文本 Chat 请求：后端会在下一次轮询时中止连接并返回“已取消”。
+#[tauri::command]
+pub fn cancel_chat_completion(request_id: String) {
+    if let Ok(mut set) = chat_cancel_set().lock() {
+        set.insert(request_id);
+    }
+}
+
 /// Probe only metadata/capability endpoints. This command never submits a
 /// generation task, so protocol detection cannot create a billable job.
 #[tauri::command]

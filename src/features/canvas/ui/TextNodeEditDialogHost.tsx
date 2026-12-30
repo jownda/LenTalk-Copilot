@@ -2,6 +2,7 @@ import { memo, useEffect } from 'react';
 
 import { isTextAnnotationNode } from '@/features/canvas/domain/canvasNodes';
 import { useCanvasStore } from '@/stores/canvasStore';
+import { useTextAiEditStore } from '@/stores/textAiEditStore';
 import { TextNodeEditDialog } from './TextNodeEditDialog';
 
 /**
@@ -22,14 +23,16 @@ export const TextNodeEditDialogHost = memo(() => {
       : null,
   );
   const closeTextEditDialog = useCanvasStore((state) => state.closeTextEditDialog);
+  const clearTextAiEdit = useTextAiEditStore((state) => state.clear);
   const isOpen = Boolean(node && isTextAnnotationNode(node));
 
-  // 目标节点被删除、被撤销掉，或不再是文本节点时，自动收起弹窗。
+  // 目标节点被删除、被撤销掉，或不再是文本节点时，自动收起弹窗并丢弃它的修改对话。
   useEffect(() => {
     if (dialog && !isOpen) {
+      clearTextAiEdit(dialog.nodeId);
       closeTextEditDialog();
     }
-  }, [closeTextEditDialog, dialog, isOpen]);
+  }, [clearTextAiEdit, closeTextEditDialog, dialog, isOpen]);
 
   if (!dialog || !node || !isOpen) {
     return null;
